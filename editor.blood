@@ -1,0 +1,342 @@
+namespace crimson
+
+/// UTF-8-aware multi-line prompt input buffer with cursor movement and history.
+pub struct PromptEditor {
+    pub text: str = ""
+    pub cursor: u64 = 0
+    pub history: Vec<str> = []
+    pub history_idx: Option<u64> = .None
+}
+
+pub fn PromptEditor.new() -> PromptEditor {
+    PromptEditor {}
+}
+
+priv fn push_utf8_scalar(mut b: std.bytes.Bytes, code: u32) {
+    if code < 0x80u32 {
+        b.push_byte(code.to_u8())
+    } else if code < 0x800u32 {
+        b.push_byte((0xC0u32 | (code >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    } else if code < 0x10000u32 {
+        b.push_byte((0xE0u32 | (code >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    } else if code <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (code >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((code >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn prev_char_boundary(s: str, pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let i: u64 = if pos > s.len() { s.len() } else { pos }
+    i -= 1
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1
+    }
+    i
+}
+
+priv fn next_char_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n { return n }
+    let i: u64 = pos + 1
+    while i < n && !s.is_char_boundary(i) {
+        i += 1
+    }
+    i
+}
+
+pub fn PromptEditor.insert_text(mut ed: PromptEditor, snippet: str) {
+    if snippet.is_empty() { return }
+    let pos = ed.text.floor_char_boundary(if ed.cursor > ed.text.len() { ed.text.len() } else { ed.cursor })
+    let out = std.bytes.Bytes.with_capacity(ed.text.len() + snippet.len())
+    let left: view str = ed.text[0..pos]
+    let right: view str = ed.text[pos..]
+    out.push_str(left.to_owned())
+    out.push_str(snippet)
+    out.push_str(right.to_owned())
+    ed.text = out.to_str() ?? ed.text.clone()
+    ed.cursor = pos + snippet.len()
+    ed.history_idx = .None
+}
+
+pub fn PromptEditor.insert_newline(mut ed: PromptEditor) {
+    ed.insert_text("\n")
+}
+
+pub fn PromptEditor.insert_scalar(mut ed: PromptEditor, code: u32) {
+    if code < 32u32 || code == 127u32 { return }
+    let b = std.bytes.Bytes.with_capacity(4)
+    push_utf8_scalar(mut b, code)
+    let ch = b.to_str() ?? ""
+    ed.insert_text(ch)
+}
+
+pub fn PromptEditor.backspace(mut ed: PromptEditor) {
+    if ed.cursor == 0 || ed.text.is_empty() { return }
+    let end = ed.text.floor_char_boundary(if ed.cursor > ed.text.len() { ed.text.len() } else { ed.cursor })
+    let start = prev_char_boundary(ed.text, end)
+    let out = std.bytes.Bytes.with_capacity(ed.text.len())
+    let left: view str = ed.text[0..start]
+    let right: view str = ed.text[end..]
+    out.push_str(left.to_owned())
+    out.push_str(right.to_owned())
+    ed.text = out.to_str() ?? ""
+    ed.cursor = start
+    ed.history_idx = .None
+}
+
+pub fn PromptEditor.delete_forward(mut ed: PromptEditor) {
+    let n = ed.text.len()
+    if ed.cursor >= n { return }
+    let start = ed.text.floor_char_boundary(ed.cursor)
+    let end = next_char_boundary(ed.text, start)
+    let out = std.bytes.Bytes.with_capacity(n)
+    let left: view str = ed.text[0..start]
+    let right: view str = ed.text[end..]
+    out.push_str(left.to_owned())
+    out.push_str(right.to_owned())
+    ed.text = out.to_str() ?? ""
+    ed.cursor = start
+    ed.history_idx = .None
+}
+
+pub fn PromptEditor.move_left(mut ed: PromptEditor) {
+    ed.cursor = prev_char_boundary(ed.text, ed.cursor)
+}
+
+pub fn PromptEditor.move_right(mut ed: PromptEditor) {
+    ed.cursor = next_char_boundary(ed.text, ed.cursor)
+}
+
+pub fn PromptEditor.move_home(mut ed: PromptEditor) {
+    ed.cursor = 0
+}
+
+pub fn PromptEditor.move_end(mut ed: PromptEditor) {
+    ed.cursor = ed.text.len()
+}
+
+pub fn PromptEditor.clear(mut ed: PromptEditor) {
+    ed.text = ""
+    ed.cursor = 0
+    ed.history_idx = .None
+}
+
+pub fn PromptEditor.submit(mut ed: PromptEditor) -> str {
+    let val = ed.text.trim()
+    if !val.is_empty() {
+        ed.history.push(val.clone())
+    }
+    ed.clear()
+    val
+}
+
+pub fn PromptEditor.history_prev(mut ed: PromptEditor) {
+    if ed.history.is_empty() { return }
+    let next_idx: u64 = match ed.history_idx {
+        .None => ed.history.len() - 1
+        .Some(i) => if i > 0 { i - 1 } else { 0 }
+    }
+    ed.history_idx = .Some(next_idx)
+    ed.text = ed.history[next_idx].clone()
+    ed.cursor = ed.text.len()
+}
+
+pub fn PromptEditor.history_next(mut ed: PromptEditor) {
+    let .Some(i) = ed.history_idx else { return }
+    if i + 1 < ed.history.len() {
+        ed.history_idx = .Some(i + 1)
+        ed.text = ed.history[i + 1].clone()
+        ed.cursor = ed.text.len()
+    } else {
+        ed.clear()
+    }
+}
+
+/// Number of visual lines currently in the prompt buffer (at least 1).
+pub fn PromptEditor.line_count(ed: PromptEditor) -> u16 {
+    let lines: u16 = 1
+    for i in 0..ed.text.len() {
+        if ed.text.byte(i) == '\n' && lines < 6 {
+            lines += 1
+        }
+    }
+    lines
+}
+
+/// Returns `(cursor_row, cursor_col)` for multi-line `View.input_box`.
+pub fn PromptEditor.cursor_pos(ed: PromptEditor) -> (u32, u32) {
+    let pos = ed.text.floor_char_boundary(if ed.cursor > ed.text.len() { ed.text.len() } else { ed.cursor })
+    let prefix: view str = ed.text[0..pos]
+    let row: u32 = 0
+    let col: u32 = 0
+    for c in prefix.to_owned().chars() {
+        if c == 10u32 {
+            row += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    (row, col)
+}
+
+/// Built-in slash commands entered in the prompt box.
+@derive(Eq)
+pub enum SlashCommand {
+    Help
+    NewSession
+    ClearChat
+    Compact
+    Rename { title: str }
+    DeleteSession
+    Export { path: str }
+    OpenFiles
+    SaveConfig
+    Login { provider: str }
+    Logout { provider: str }
+    AuthStatus
+    SetMode { mode: AgentMode }
+    SetApproval { auto_approve: bool }
+    SetProvider { preset: str }
+    SetModel { model: str }
+    SetUrl { url: str }
+    SetKey { key: str }
+    Quit
+    Unknown { raw: str }
+}
+
+/// Parses a `/command ...` prompt string. Returns `.None` for normal chat prompts.
+pub fn parse_slash_command(input: str) -> Option<SlashCommand> {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("/") {
+        return .None
+    }
+    // Multiline input starting with '/' is treated as normal text unless single-line
+    if trimmed.contains("\n") {
+        return .None
+    }
+    let body: view str = trimmed[1..]
+    let body_str = body.to_owned()
+    let cmd: str = ""
+    let arg: str = ""
+    if (try body_str.find(" ")) is .Ok(sp) {
+        let c: view str = body_str[0..sp]
+        let c_owned = c.to_owned()
+        cmd = std.text.ascii_lower_str(c_owned.trim())
+        let a: view str = body_str[(sp + 1)..]
+        let a_owned = a.to_owned()
+        arg = a_owned.trim()
+    } else {
+        cmd = std.text.ascii_lower_str(body_str.trim())
+    }
+
+    if cmd == "help" || cmd == "?" {
+        .Some(.Help)
+    } else if cmd == "new" {
+        .Some(.NewSession)
+    } else if cmd == "clear" {
+        .Some(.ClearChat)
+    } else if cmd == "compact" {
+        .Some(.Compact)
+    } else if cmd == "files" {
+        .Some(.OpenFiles)
+    } else if cmd == "save" {
+        .Some(.SaveConfig)
+    } else if cmd == "login" || cmd == "connect" {
+        .Some(.Login { provider: if arg.is_empty() { "openrouter" } else { arg } })
+    } else if cmd == "logout" {
+        .Some(.Logout { provider: if arg.is_empty() { "all" } else { arg } })
+    } else if cmd == "auth" {
+        .Some(.AuthStatus)
+    } else if cmd == "delete" {
+        .Some(.DeleteSession)
+    } else if cmd == "rename" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /rename <new title>" })
+        } else {
+            .Some(.Rename { title: arg })
+        }
+    } else if cmd == "export" {
+        .Some(.Export { path: if arg.is_empty() { "crimson-session.md" } else { arg } })
+    } else if cmd == "quit" || cmd == "exit" || cmd == "q" {
+        .Some(.Quit)
+    } else if cmd == "mode" {
+        let low = std.text.ascii_lower_str(arg)
+        if low == "plan" {
+            .Some(.SetMode { mode: .Plan })
+        } else if low == "build" {
+            .Some(.SetMode { mode: .Build })
+        } else {
+            .Some(.Unknown { raw: "Usage: /mode build | /mode plan" })
+        }
+    } else if cmd == "approve" {
+        let low = std.text.ascii_lower_str(arg)
+        if low == "auto" {
+            .Some(.SetApproval { auto_approve: true })
+        } else if low == "ask" {
+            .Some(.SetApproval { auto_approve: false })
+        } else {
+            .Some(.Unknown { raw: "Usage: /approve auto | /approve ask" })
+        }
+    } else if cmd == "provider" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /provider ollama | lmstudio | openai | openrouter | gemini" })
+        } else {
+            .Some(.SetProvider { preset: arg })
+        }
+    } else if cmd == "model" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /model <model-name>" })
+        } else {
+            .Some(.SetModel { model: arg })
+        }
+    } else if cmd == "url" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /url <base-url>" })
+        } else {
+            .Some(.SetUrl { url: arg })
+        }
+    } else if cmd == "key" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /key <api-key>" })
+        } else {
+            .Some(.SetKey { key: arg })
+        }
+    } else {
+        .Some(.Unknown { raw: "Unknown command '/$cmd'. Type /help for available commands." })
+    }
+}
+
+test "prompt editor handles multiline cursor editing and history" {
+    let ed = PromptEditor.new()
+    ed.insert_text("line 1")
+    ed.insert_newline()
+    ed.insert_text("abc")
+    assert ed.line_count() == 2
+    let (row, col) = ed.cursor_pos()
+    assert row == 1
+    assert col == 3
+    ed.move_left()
+    ed.insert_scalar('Z')
+    assert ed.text == "line 1\nabZc"
+    ed.backspace()
+    assert ed.text == "line 1\nabc"
+    let sent = ed.submit()
+    assert sent == "line 1\nabc"
+    ed.history_prev()
+    assert ed.text == "line 1\nabc"
+}
+
+test "slash command parser recognizes extended commands" {
+    assert parse_slash_command("hello world") == .None
+    assert parse_slash_command("/compact") == .Some(.Compact)
+    assert parse_slash_command("/approve ask") == .Some(.SetApproval { auto_approve: false })
+    assert parse_slash_command("/rename Auth Refactor") == .Some(.Rename { title: "Auth Refactor" })
+    assert parse_slash_command("/export notes.md") == .Some(.Export { path: "notes.md" })
+}

@@ -1,0 +1,358 @@
+namespace crimson
+
+/// Conversation message roles persisted in SQLite and rendered in the TUI.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+pub fn role_to_str(r: Role) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+pub fn role_from_str(s: str) -> Role {
+    if s == "system" {
+        .System
+    } else if s == "user" {
+        .User
+    } else if s == "tool" {
+        .Tool
+    } else {
+        .Assistant
+    }
+}
+
+/// Token accounting for a session or single turn.
+@derive(Copy, Eq, Show)
+pub struct TokenUsage {
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+}
+
+/// One message in a Crimson chat session.
+/// Assistant messages may carry `thinking` (reasoning stream) and `tool_calls_json`
+/// (native tool call list for multi-turn OpenAI/Gemini wire protocols).
+@derive(Eq)
+pub struct ChatMessage {
+    pub id: i64 = 0
+    pub session_id: i64 = 0
+    pub role: Role = .User
+    pub content: str = ""
+    pub thinking: str = ""
+    pub tool_name: str = ""
+    pub tool_call_id: str = ""
+    pub tool_calls_json: str = ""
+    pub created_at: i64 = 0
+}
+
+/// Summary row shown in the left sessions sidebar.
+@derive(Eq, sql.Row)
+pub struct SessionSummary {
+    pub id: i64
+    pub title: str
+    pub provider: str
+    pub model: str
+    pub prompt_tokens: i64
+    pub completion_tokens: i64
+    pub updated_at: i64
+}
+
+@derive(sql.Row)
+priv struct MessageRow {
+    id: i64
+    session_id: i64
+    role: str
+    content: str
+    thinking: str
+    tool_name: str
+    tool_call_id: str
+    tool_calls_json: str
+    created_at: i64
+}
+
+@derive(Copy, sql.Row)
+priv struct IdRow {
+    id: i64
+}
+
+/// Creates or migrates the SQLite schema safely.
+pub fn init_session_db() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    thinking TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL DEFAULT '',
+    tool_call_id TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+""")?
+
+    // Migrate v0.1 databases gracefully if new columns are absent
+    let migrations: Vec<str> = [
+        "ALTER TABLE sessions ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN thinking TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT ''",
+    ]
+    for stmt in migrations {
+        let _ = try {
+            sql.exec(stmt, [])?
+        } catch {
+            sql.Error.Syntax { .. } | sql.Error.Usage | sql.Error.Internal | sql.Error.Constraint => 0i64
+            err => fail err
+        }
+    }
+}
+
+/// Creates a new session and returns its ID.
+pub fn create_session(title: str, provider: str, model: str, now_s: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO sessions(title, provider, model, prompt_tokens, completion_tokens, created_at, updated_at) VALUES(?, ?, ?, 0, 0, ?, ?)",
+        [sql.text(title), sql.text(provider), sql.text(model), sql.int(now_s), sql.int(now_s)],
+    )?
+    let row = sql.query_one<IdRow>("SELECT last_insert_rowid() AS id", [])?
+    row.id
+}
+
+/// Lists sessions ordered by most recently updated first.
+pub fn list_sessions() -> Vec<SessionSummary> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SessionSummary>(
+        "SELECT id, title, provider, model, prompt_tokens, completion_tokens, updated_at FROM sessions ORDER BY updated_at DESC, id DESC LIMIT 50",
+        [],
+    )?
+}
+
+/// Loads all messages for `session_id` in chronological order.
+pub fn load_messages(session_id: i64) -> Vec<ChatMessage> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<MessageRow>(
+        "SELECT id, session_id, role, content, thinking, tool_name, tool_call_id, tool_calls_json, created_at FROM messages WHERE session_id = ? ORDER BY id ASC",
+        [sql.int(session_id)],
+    )?
+    let out: Vec<ChatMessage> = []
+    for r in rows {
+        out.push(ChatMessage {
+            id: r.id,
+            session_id: r.session_id,
+            role: role_from_str(r.role),
+            content: r.content.clone(),
+            thinking: r.thinking.clone(),
+            tool_name: r.tool_name.clone(),
+            tool_call_id: r.tool_call_id.clone(),
+            tool_calls_json: r.tool_calls_json.clone(),
+            created_at: r.created_at,
+        })
+    }
+    out
+}
+
+/// Appends a `ChatMessage` to its session and bumps `sessions.updated_at`.
+pub fn append_message(msg: ChatMessage) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO messages(session_id, role, content, thinking, tool_name, tool_call_id, tool_calls_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.int(msg.session_id),
+            sql.text(role_to_str(msg.role)),
+            sql.text(msg.content),
+            sql.text(msg.thinking),
+            sql.text(msg.tool_name),
+            sql.text(msg.tool_call_id),
+            sql.text(msg.tool_calls_json),
+            sql.int(msg.created_at),
+        ],
+    )?
+    let row = sql.query_one<IdRow>("SELECT last_insert_rowid() AS id", [])?
+    let _ = sql.exec(
+        "UPDATE sessions SET updated_at = ? WHERE id = ?",
+        [sql.int(msg.created_at), sql.int(msg.session_id)],
+    )?
+    row.id
+}
+
+/// Updates a session's title and provider/model metadata.
+pub fn update_session_meta(session_id: i64, title: str, provider: str, model: str, now_s: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE sessions SET title = ?, provider = ?, model = ?, updated_at = ? WHERE id = ?",
+        [sql.text(title), sql.text(provider), sql.text(model), sql.int(now_s), sql.int(session_id)],
+    )?
+}
+
+/// Accumulates token usage into `sessions`.
+pub fn record_session_usage(session_id: i64, usage: TokenUsage, now_s: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE sessions SET prompt_tokens = prompt_tokens + ?, completion_tokens = completion_tokens + ?, updated_at = ? WHERE id = ?",
+        [
+            sql.int(usage.prompt_tokens.to_i64()),
+            sql.int(usage.completion_tokens.to_i64()),
+            sql.int(now_s),
+            sql.int(session_id),
+        ],
+    )?
+}
+
+/// Deletes a session and its messages.
+pub fn delete_session(session_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM messages WHERE session_id = ?", [sql.int(session_id)])?
+    let _ = sql.exec("DELETE FROM sessions WHERE id = ?", [sql.int(session_id)])?
+}
+
+/// Builds a short single-line title from the first user prompt.
+pub fn derive_session_title(prompt: str) -> str {
+    let clean = prompt.trim().replace("\r", " ").replace("\n", " ")
+    if clean.is_empty() {
+        return "New Session"
+    }
+    if clean.len() <= 36 {
+        return clean
+    }
+    let cut = clean.floor_char_boundary(33)
+    let head: view str = clean[0..cut]
+    "${head}..."
+}
+
+/// Exports a session transcript as clean Markdown.
+pub fn export_session_markdown(title: str, messages: Vec<ChatMessage>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# ")
+    out.push_str(title)
+    out.push_str("\n\n")
+    for m in messages {
+        match m.role {
+            .User => {
+                out.push_str("## User\n\n")
+                out.push_str(m.content)
+                out.push_str("\n\n")
+            }
+            .Assistant => {
+                out.push_str("## Crimson\n\n")
+                if !m.thinking.is_empty() {
+                    out.push_str("<details><summary>Thinking</summary>\n\n")
+                    out.push_str(m.thinking)
+                    out.push_str("\n\n</details>\n\n")
+                }
+                if !m.content.is_empty() {
+                    out.push_str(m.content)
+                    out.push_str("\n\n")
+                }
+            }
+            .Tool => {
+                out.push_str("### Tool: `")
+                out.push_str(m.tool_name)
+                out.push_str("`\n\n```\n")
+                out.push_str(m.content)
+                out.push_str("\n```\n\n")
+            }
+            .System => {
+                out.push_str("> ")
+                out.push_str(m.content)
+                out.push_str("\n\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Compacts older tool outputs and verbose turns while preserving the most recent context.
+pub fn compact_history(messages: Vec<ChatMessage>, keep_recent: u64) -> Vec<ChatMessage> {
+    let n = messages.len()
+    if n <= keep_recent {
+        return messages.clone()
+    }
+    let cutoff = n - keep_recent
+    let out: Vec<ChatMessage> = []
+    let summary = std.bytes.Bytes.new()
+    summary.push_str("[Compacted earlier conversation: ")
+    summary.push_u64(cutoff)
+    summary.push_str(" messages summarized]\n")
+    for i in 0..cutoff {
+        let m = messages[i]
+        if m.role == .User {
+            let line = derive_session_title(m.content)
+            summary.push_str("- User asked: ")
+            summary.push_str(line)
+            summary.push_byte('\n')
+        } else if m.role == .Tool {
+            summary.push_str("- Tool ")
+            summary.push_str(m.tool_name)
+            summary.push_str(" ran\n")
+        }
+    }
+    out.push(ChatMessage {
+        role: .User,
+        content: summary.to_str() ?? "[Compacted earlier turns]",
+    })
+    for i in cutoff..n {
+        let m = messages[i]
+        if m.role == .Tool && m.content.len() > 2000 {
+            let cut = m.content.floor_char_boundary(2000)
+            let head: view str = m.content[0..cut]
+            out.push(ChatMessage {
+                id: m.id,
+                session_id: m.session_id,
+                role: m.role,
+                content: "${head}\n... [compacted]",
+                thinking: "",
+                tool_name: m.tool_name.clone(),
+                tool_call_id: m.tool_call_id.clone(),
+                tool_calls_json: m.tool_calls_json.clone(),
+                created_at: m.created_at,
+            })
+        } else {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+test "sqlite session store persists thinking tool_calls usage and exports markdown" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_session_db()?
+        let sid = create_session("First Chat", "openai-compat", "qwen2.5-coder:7b", 100)?
+        let _ = append_message(ChatMessage { session_id: sid, role: .User, content: "hello crimson", created_at: 101 })?
+        let _ = append_message(ChatMessage {
+            session_id: sid,
+            role: .Assistant,
+            content: "hello human!",
+            thinking: "pondering...",
+            tool_calls_json: "[]",
+            created_at: 102,
+        })?
+        record_session_usage(sid, TokenUsage { prompt_tokens: 120, completion_tokens: 45, total_tokens: 165 }, 103)?
+
+        let sessions = list_sessions()?
+        assert sessions.len() == 1
+        assert sessions[0].prompt_tokens == 120
+        assert sessions[0].completion_tokens == 45
+
+        let msgs = load_messages(sid)?
+        assert msgs.len() == 2
+        assert msgs[1].thinking == "pondering..."
+
+        let exported = export_session_markdown("First Chat", msgs)
+        assert exported.contains("# First Chat")
+        assert exported.contains("hello human!")
+    }
+}

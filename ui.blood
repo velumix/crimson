@@ -1,0 +1,1655 @@
+namespace crimson
+
+/// Semantic color palette for Crimson's OpenCode-inspired dark TUI.
+priv struct CrimsonPalette {
+    bg: ui.tokens.PackedColor
+    sidebar: ui.tokens.PackedColor
+    card: ui.tokens.PackedColor
+    code_bg: ui.tokens.PackedColor
+    think_bg: ui.tokens.PackedColor
+    input_bg: ui.tokens.PackedColor
+    border: ui.tokens.PackedColor
+    crimson: ui.tokens.PackedColor
+    crimson_dim: ui.tokens.PackedColor
+    text: ui.tokens.PackedColor
+    muted: ui.tokens.PackedColor
+    ok: ui.tokens.PackedColor
+    warn: ui.tokens.PackedColor
+    info: ui.tokens.PackedColor
+    danger: ui.tokens.PackedColor
+    purple: ui.tokens.PackedColor
+    orange: ui.tokens.PackedColor
+    diff_add_bg: ui.tokens.PackedColor
+    diff_del_bg: ui.tokens.PackedColor
+}
+
+priv fn crimson_palette() -> CrimsonPalette {
+    CrimsonPalette {
+        bg: ui.tokens.PackedColor.rgb(12, 12, 17),
+        sidebar: ui.tokens.PackedColor.rgb(18, 18, 25),
+        card: ui.tokens.PackedColor.rgb(24, 24, 34),
+        code_bg: ui.tokens.PackedColor.rgb(16, 16, 23),
+        think_bg: ui.tokens.PackedColor.rgb(20, 18, 28),
+        input_bg: ui.tokens.PackedColor.rgb(21, 21, 30),
+        border: ui.tokens.PackedColor.rgb(48, 48, 66),
+        crimson: ui.tokens.PackedColor.rgb(225, 29, 72),
+        crimson_dim: ui.tokens.PackedColor.rgb(136, 19, 55),
+        text: ui.tokens.PackedColor.rgb(241, 245, 249),
+        muted: ui.tokens.PackedColor.rgb(148, 163, 184),
+        ok: ui.tokens.PackedColor.rgb(52, 211, 153),
+        warn: ui.tokens.PackedColor.rgb(251, 191, 36),
+        info: ui.tokens.PackedColor.rgb(56, 189, 248),
+        danger: ui.tokens.PackedColor.rgb(248, 113, 113),
+        purple: ui.tokens.PackedColor.rgb(192, 132, 252),
+        orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+        diff_add_bg: ui.tokens.PackedColor.rgb(14, 36, 28),
+        diff_del_bg: ui.tokens.PackedColor.rgb(44, 16, 22),
+    }
+}
+
+priv struct PaletteEntry {
+    label: str
+    hint: str
+    msg: AppMsg
+}
+
+priv fn default_palette_entries() -> Vec<PaletteEntry> {
+    [
+        PaletteEntry { label: "Sign in with OAuth: OpenRouter", hint: "/login openrouter", msg: .StartOAuthLogin { provider: "openrouter" } },
+        PaletteEntry { label: "Sign in with OAuth: Google Gemini", hint: "/login google", msg: .StartOAuthLogin { provider: "google" } },
+        PaletteEntry { label: "Show OAuth account status", hint: "/auth", msg: .ShowAuthStatus },
+        PaletteEntry { label: "Sign out (OAuth logout)", hint: "/logout", msg: .LogoutOAuth { provider: "all" } },
+        PaletteEntry { label: "New session", hint: "Ctrl+N / /new", msg: .NewSession },
+        PaletteEntry { label: "Pick @file to mention", hint: "Ctrl+P / /files", msg: .OpenFilePicker },
+        PaletteEntry { label: "Toggle Build / Plan mode", hint: "Tab", msg: .ToggleMode },
+        PaletteEntry { label: "Toggle Auto / Ask tool approval", hint: "Ctrl+A", msg: .ToggleApproval },
+        PaletteEntry { label: "Toggle Thinking blocks", hint: "Ctrl+O", msg: .ToggleThinking },
+        PaletteEntry { label: "Toggle Expanded tool output", hint: "Ctrl+T", msg: .ToggleExpandTools },
+        PaletteEntry { label: "Toggle sessions sidebar", hint: "Ctrl+B", msg: .ToggleSidebar },
+        PaletteEntry { label: "Compact conversation context", hint: "/compact", msg: .CompactSession },
+        PaletteEntry { label: "Export session to Markdown", hint: "/export", msg: .ExportSession },
+        PaletteEntry { label: "Save config to .crimson/config.json", hint: "/save", msg: .SaveConfig },
+        PaletteEntry { label: "Use provider: Ollama (local)", hint: "localhost:11434", msg: .RunPreset { preset: "ollama" } },
+        PaletteEntry { label: "Use provider: LM Studio (local)", hint: "localhost:1234", msg: .RunPreset { preset: "lmstudio" } },
+        PaletteEntry { label: "Use provider: Google Gemini", hint: "gemini-2.5-flash", msg: .RunPreset { preset: "gemini" } },
+        PaletteEntry { label: "Use provider: OpenAI", hint: "gpt-4o-mini", msg: .RunPreset { preset: "openai" } },
+        PaletteEntry { label: "Use provider: OpenRouter", hint: "openrouter.ai", msg: .RunPreset { preset: "openrouter" } },
+        PaletteEntry { label: "Delete active session", hint: "/delete", msg: .DeleteActiveSession },
+        PaletteEntry { label: "Clear current transcript view", hint: "/clear", msg: .ClearChat },
+        PaletteEntry { label: "Quit Crimson", hint: "Ctrl+C", msg: .QuitApp },
+    ]
+}
+
+/// Pending interactive tool approval request shown in ASK mode.
+@derive(Eq)
+pub struct PendingApproval {
+    pub request_id: u64
+    pub name: str
+    pub preview: str
+}
+
+/// Full mutable TUI state owned by `tui.run`.
+pub struct AppState {
+    pub cfg: Config
+    pub workspace_ctx: str = ""
+    pub git_branch: str = ""
+    pub workspace_files: Vec<str> = []
+    pub sessions: Vec<SessionSummary> = []
+    pub active_session_id: i64 = 0
+    pub active_title: str = "New Session"
+    pub session_tokens: u64 = 0
+    pub messages: Vec<ChatMessage> = []
+    pub editor: PromptEditor = PromptEditor.new()
+    pub streaming: bool = false
+    pub streaming_text: str = ""
+    pub streaming_thinking: str = ""
+    pub status_activity: str = "ready"
+    pub active_request_id: u64 = 0
+    pub next_request_id: u64 = 1
+    pub pending_approval: Option<PendingApproval> = .None
+    pub oauth_prompt: Option<OAuthPromptInfo> = .None
+    pub oauth_request_id: u64 = 0
+    pub scroll_y: u32 = 0
+    pub show_sidebar: bool = true
+    pub show_palette: bool = false
+    pub palette_query: str = ""
+    pub palette_selected: u64 = 0
+    pub show_file_picker: bool = false
+    pub file_query: str = ""
+    pub file_selected: u64 = 0
+    pub notice: str = ""
+    pub db_enabled: bool = true
+}
+
+pub fn AppState.new(cfg: Config) -> AppState {
+    AppState { cfg: cfg.clone() }
+}
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000).to_i64()
+}
+
+priv fn format_tokens(n: u64) -> str {
+    if n >= 1000 {
+        let k = n / 1000
+        let tenths = (n % 1000) / 100
+        "${k}.${tenths}k tok"
+    } else {
+        "${n} tok"
+    }
+}
+
+/// Loads sessions from SQLite or initializes the first session.
+pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Clock } {
+    if !s.db_enabled { return }
+    try {
+        init_session_db()?
+    } catch {
+        err => {
+            s.notice = "DB init warning: $err"
+            return
+        }
+    }
+    let loaded = list_sessions() ?? []
+    if loaded.is_empty() {
+        let now_s = now_unix_s()
+        let sid = create_session("New Session", provider_label(s.cfg.provider), s.cfg.model, now_s) ?? 0
+        s.active_session_id = sid
+        s.active_title = "New Session"
+        s.session_tokens = 0
+        s.sessions = list_sessions() ?? []
+        s.messages = []
+    } else {
+        s.sessions = loaded
+        s.active_session_id = s.sessions[0].id
+        s.active_title = s.sessions[0].title.clone()
+        s.session_tokens = (s.sessions[0].prompt_tokens + s.sessions[0].completion_tokens).to_u64()
+        s.messages = load_messages(s.active_session_id) ?? []
+    }
+}
+
+priv fn start_new_session(mut s: AppState) needs { sql.Db, std.sys.Clock } {
+    s.streaming = false
+    s.streaming_text = ""
+    s.streaming_thinking = ""
+    s.pending_approval = .None
+    s.status_activity = "ready"
+    s.scroll_y = 0
+    s.messages = []
+    s.session_tokens = 0
+    s.active_title = "New Session"
+    if s.db_enabled {
+        let now_s = now_unix_s()
+        let sid = create_session("New Session", provider_label(s.cfg.provider), s.cfg.model, now_s) ?? 0
+        s.active_session_id = sid
+        s.sessions = list_sessions() ?? []
+    }
+    s.notice = "Started a new session."
+}
+
+priv fn select_session_by_id(mut s: AppState, sid: i64) needs { sql.Db } {
+    if !s.db_enabled { return }
+    s.active_session_id = sid
+    s.streaming = false
+    s.streaming_text = ""
+    s.streaming_thinking = ""
+    s.pending_approval = .None
+    s.status_activity = "ready"
+    s.scroll_y = 0
+    s.messages = load_messages(sid) ?? []
+    s.session_tokens = 0
+    for item in s.sessions {
+        if item.id == sid {
+            s.active_title = item.title.clone()
+            s.session_tokens = (item.prompt_tokens + item.completion_tokens).to_u64()
+            break
+        }
+    }
+    s.notice = "Loaded session: ${s.active_title}"
+}
+
+priv fn persist_message(mut s: AppState, move raw_msg: ChatMessage) needs { sql.Db, std.sys.Clock } {
+    let now_s = now_unix_s()
+    let msg = ChatMessage {
+        id: raw_msg.id,
+        session_id: s.active_session_id,
+        role: raw_msg.role,
+        content: raw_msg.content,
+        thinking: raw_msg.thinking,
+        tool_name: raw_msg.tool_name,
+        tool_call_id: raw_msg.tool_call_id,
+        tool_calls_json: raw_msg.tool_calls_json,
+        created_at: now_s,
+    }
+    let is_user = msg.role == .User
+    let user_text = if is_user { msg.content.clone() } else { "" }
+    s.messages.push(msg.clone())
+    if s.db_enabled && s.active_session_id > 0 {
+        try {
+            let _ = append_message(msg)?
+            if is_user && s.active_title == "New Session" {
+                let new_title = derive_session_title(user_text)
+                s.active_title = new_title.clone()
+                update_session_meta(
+                    s.active_session_id,
+                    new_title,
+                    provider_label(s.cfg.provider),
+                    s.cfg.model,
+                    now_s,
+                )?
+                s.sessions = list_sessions() ?? s.sessions.clone()
+            }
+        } catch {
+            err => s.notice = "Session save warning: $err"
+        }
+    }
+}
+
+priv fn filtered_palette_indices(query: str) -> Vec<u64> {
+    let entries = default_palette_entries()
+    let out: Vec<u64> = []
+    let q = query.trim()
+    for i in 0..entries.len() {
+        if q.is_empty() {
+            out.push(i)
+        } else if tui.fuzzy_score(q, entries[i].label) is .Some(_) || tui.fuzzy_score(q, entries[i].hint) is .Some(_) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn filtered_file_indices(files: Vec<str>, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = query.trim()
+    for i in 0..files.len() {
+        if q.is_empty() || tui.fuzzy_score(q, files[i]) is .Some(_) {
+            out.push(i)
+            if out.len() >= 14 { break }
+        }
+    }
+    out
+}
+
+priv fn tone_color(tone: syntax.Tone, pal: CrimsonPalette) -> ui.tokens.PackedColor {
+    match tone {
+        .Keyword => pal.crimson
+        .StringLit => pal.ok
+        .Comment => pal.muted
+        .Number | .Constant => pal.orange
+        .Type => pal.warn
+        .Function => pal.info
+        .Property | .Parameter => pal.purple
+        .Addition => pal.ok
+        .Deletion => pal.danger
+        .Info => pal.info
+        _ => pal.text
+    }
+}
+
+/// Renders one syntax-highlighted code line via Blood's first-party `syntax` lexer.
+priv fn draw_syntax_code_line(mut v: tui.View<AppMsg>, mut lexer: syntax.Lexer, line: str, pal: CrimsonPalette) {
+    if line.is_empty() {
+        v.text(" ", .{ background: pal.code_bg, width: .Fill })
+        return
+    }
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    if spans.is_empty() {
+        v.text(line, .{ foreground: pal.text, background: pal.code_bg, width: .Fill, wrap: true })
+        return
+    }
+    v.rich(.{ background: pal.code_bg, width: .Fill, wrap: true }) { mut v =>
+        let pos: u64 = 0
+        for sp in spans {
+            if sp.start > pos && sp.start <= line.len() && line.is_char_boundary(pos) && line.is_char_boundary(sp.start) {
+                let gap: view str = line[pos..sp.start]
+                v.span(gap.to_owned(), .{ foreground: pal.text, background: pal.code_bg })
+            }
+            if sp.end > sp.start && sp.end <= line.len() && line.is_char_boundary(sp.start) && line.is_char_boundary(sp.end) {
+                let seg: view str = line[sp.start..sp.end]
+                let is_kw = sp.tone == .Keyword
+                let is_cmt = sp.tone == .Comment
+                v.span(seg.to_owned(), .{
+                    foreground: tone_color(sp.tone, pal),
+                    background: pal.code_bg,
+                    bold: is_kw,
+                    italic: is_cmt,
+                })
+                pos = sp.end
+            }
+        }
+        if pos < line.len() && line.is_char_boundary(pos) {
+            let tail: view str = line[pos..]
+            v.span(tail.to_owned(), .{ foreground: pal.text, background: pal.code_bg })
+        }
+    }
+}
+
+/// Renders Markdown assistant output with syntax-highlighted fenced code blocks and headings.
+priv fn draw_markdown_lines(mut v: tui.View<AppMsg>, text: str, pal: CrimsonPalette) {
+    let lines = text.lines()
+    let in_code = false
+    let lexer = syntax.start("text")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            if in_code {
+                let lang_v: view str = trimmed[3..]
+                let lang = lang_v.to_owned().trim()
+                let header = if lang.is_empty() { "code" } else { lang.clone() }
+                lexer = syntax.start(if lang.is_empty() { "blood" } else { lang })
+                v.text("─── $header ───", .{ foreground: pal.crimson, dim: true })
+            } else {
+                v.text("──────────────", .{ foreground: pal.border, dim: true })
+            }
+            continue
+        }
+        if in_code {
+            draw_syntax_code_line(mut v, mut lexer, line, pal)
+        } else if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            v.text(line, .{ foreground: pal.crimson, bold: true, wrap: true })
+        } else if trimmed.starts_with("> ") {
+            v.text(line, .{ foreground: pal.muted, italic: true, wrap: true })
+        } else {
+            v.text(line, .{ foreground: pal.text, wrap: true })
+        }
+    }
+}
+
+/// Renders tool output with colorized unified diffs when `+`/`-`/`@@` lines are present.
+priv fn draw_tool_output_body(mut v: tui.View<AppMsg>, text: str, expanded: bool, pal: CrimsonPalette) {
+    let lines = text.lines()
+    let limit: u64 = if expanded { 80 } else { 10 }
+    let shown: u64 = 0
+    for i in 0..lines.len() {
+        if shown >= limit {
+            let rem = lines.len() - shown
+            v.text("... (+$rem more lines; press Ctrl+T to toggle full tool output)", .{ foreground: pal.muted, dim: true })
+            break
+        }
+        let line = lines[i]
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            v.text(line, .{ foreground: pal.text, bold: true, background: pal.code_bg, width: .Fill })
+        } else if line.starts_with("@@ ") {
+            v.text(line, .{ foreground: pal.info, background: pal.code_bg, width: .Fill })
+        } else if line.starts_with("+") {
+            v.text(line, .{ foreground: pal.ok, background: pal.diff_add_bg, width: .Fill, wrap: true })
+        } else if line.starts_with("-") {
+            v.text(line, .{ foreground: pal.danger, background: pal.diff_del_bg, width: .Fill, wrap: true })
+        } else {
+            v.text(line, .{ foreground: pal.muted, wrap: true })
+        }
+        shown += 1
+    }
+}
+
+priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: CrimsonPalette) {
+    v.col(tui.Box { padding: .xy(2, 1), gap: 1, width: .Fill }) { mut v =>
+        v.text("◆  C R I M S O N  v0.2", .{ foreground: pal.crimson, bold: true })
+        v.text("100% Pure-Blood Coding Agent  •  10 Tools  •  Syntax & Diffs  •  Zero GC", .{ foreground: pal.muted })
+        v.divider(.{ foreground: pal.border })
+        let branch_str = if s.git_branch.is_empty() { "" } else { "  •  git:${s.git_branch}" }
+        v.text("Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}", .{ foreground: pal.text, bold: true })
+        v.text("Endpoint: ${s.cfg.base_url}   •   Approval: ${approval_label(s.cfg.auto_approve)}", .{ foreground: pal.muted })
+        v.text("Workspace: ${s.cfg.workspace} (${s.workspace_files.len()} files indexed)", .{ foreground: pal.muted })
+        v.divider(.{ foreground: pal.border })
+        v.text("Power features:", .{ foreground: pal.crimson, bold: true })
+        v.text("  • Type @path/to/file (or press Ctrl+P) to attach workspace files to any prompt", .{ foreground: pal.text })
+        v.text("  • Shift+Enter / Alt+Enter for multi-line prompts  •  Esc to cancel live stream", .{ foreground: pal.text })
+        v.text("  • Tab = BUILD/PLAN   Ctrl+A = AUTO/ASK approvals   Ctrl+O = Thinking   Ctrl+T = Tool diffs", .{ foreground: pal.text })
+        v.text("  • /login openrouter|google|custom  •  /auth  •  /logout  •  /save  •  /help", .{ foreground: pal.muted })
+    }
+}
+
+priv fn draw_message_card(mut v: tui.View<AppMsg>, idx: u64, m: ChatMessage, s: AppState, pal: CrimsonPalette) {
+    v.indexed(idx) { mut v =>
+        match m.role {
+            .User => {
+                v.col(tui.Box {
+                    background: pal.card,
+                    border: .LeftThick,
+                    border_color: pal.crimson,
+                    padding: .xy(2, 0),
+                    width: .Fill,
+                }) { mut v =>
+                    v.text("YOU", .{ foreground: pal.crimson, bold: true })
+                    v.text(m.content, .{ foreground: pal.text, wrap: true })
+                }
+            }
+            .Assistant => {
+                if !m.thinking.is_empty() {
+                    v.col(tui.Box {
+                        background: pal.think_bg,
+                        border: .LeftThin,
+                        border_color: pal.purple,
+                        padding: .xy(2, 0),
+                        width: .Fill,
+                    }) { mut v =>
+                        if s.cfg.show_thinking {
+                            v.text("◈ THINKING", .{ foreground: pal.purple, bold: true })
+                            v.text(m.thinking, .{ foreground: pal.muted, italic: true, wrap: true })
+                        } else {
+                            v.text("◈ Thinking (${m.thinking.len()} bytes — press Ctrl+O to expand)", .{ foreground: pal.purple, dim: true })
+                        }
+                    }
+                }
+                if !m.content.is_empty() {
+                    v.col(tui.Box {
+                        border: .LeftThin,
+                        border_color: pal.border,
+                        padding: .xy(2, 0),
+                        width: .Fill,
+                    }) { mut v =>
+                        v.text("CRIMSON", .{ foreground: pal.muted, bold: true })
+                        draw_markdown_lines(mut v, m.content, pal)
+                    }
+                }
+            }
+            .Tool => {
+                let border_col = if m.content.starts_with("✗") { pal.danger } else { pal.info }
+                v.col(tui.Box {
+                    background: pal.code_bg,
+                    border: .LeftThin,
+                    border_color: border_col,
+                    padding: .xy(2, 0),
+                    width: .Fill,
+                }) { mut v =>
+                    v.text("⚙ ${m.tool_name}", .{ foreground: border_col, bold: true })
+                    draw_tool_output_body(mut v, m.content, s.cfg.expand_tools, pal)
+                }
+            }
+            .System => {
+                v.col(tui.Box { padding: .xy(2, 0), width: .Fill }) { mut v =>
+                    v.text(m.content, .{ foreground: pal.warn, wrap: true })
+                }
+            }
+        }
+    }
+}
+
+/// Top-level declarative Blood TUI render function for Crimson v0.2.
+pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
+    let pal = crimson_palette()
+    let mode_color = match s.cfg.mode {
+        .Build => pal.crimson
+        .Plan => pal.warn
+    }
+    let appr_color = if s.cfg.auto_approve { pal.ok } else { pal.orange }
+    let status_dot = if s.streaming { "● ${s.status_activity} (Esc stop)" } else { "○ ready" }
+    let status_color = if s.streaming { pal.ok } else { pal.muted }
+
+    v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill }) { mut v =>
+        // 1. Header bar
+        v.row(tui.Box {
+            background: pal.sidebar,
+            padding: .x(1),
+            gap: 2,
+            width: .Fill,
+            height: .Fixed(1),
+            align: .Center,
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.row(tui.Box { gap: 2, align: .Center }) { mut v =>
+                v.text("◆ CRIMSON", .{ foreground: pal.crimson, bold: true })
+                v.text(s.active_title, .{ foreground: pal.text, bold: true })
+                if !s.git_branch.is_empty() {
+                    v.text("⎇ ${s.git_branch}", .{ foreground: pal.info })
+                }
+            }
+            v.row(tui.Box { gap: 1, align: .Center }) { mut v =>
+                v.badge(mode_label(s.cfg.mode), .{ foreground: pal.bg, background: mode_color, bold: true })
+                v.badge(approval_label(s.cfg.auto_approve), .{ foreground: pal.bg, background: appr_color, bold: true })
+                v.text("${provider_label(s.cfg.provider)}/${s.cfg.model}", .{ foreground: pal.muted })
+                v.text(format_tokens(s.session_tokens), .{ foreground: pal.muted, dim: true })
+                v.text(status_dot, .{ foreground: status_color, bold: s.streaming })
+            }
+        }
+
+        v.divider(.{ foreground: pal.border })
+
+        // 2. Main split: Sidebar + Transcript/Composer
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            if s.show_sidebar {
+                v.col(tui.Box {
+                    background: pal.sidebar,
+                    border: .SplitThick,
+                    border_color: pal.border,
+                    padding: .xy(1, 1),
+                    gap: 1,
+                    width: .Fixed(28),
+                    height: .Fill,
+                }) { mut v =>
+                    v.button("new_sess", "+ New Session", .NewSession, .{
+                        foreground: pal.text,
+                        background: pal.crimson_dim,
+                        width: .Fill,
+                        bold: true,
+                    })
+                    v.text("SESSIONS (${s.sessions.len()})", .{ foreground: pal.muted, bold: true })
+                    v.scroll("sessions_list", tui.Scroll { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+                        if s.sessions.is_empty() {
+                            v.text("(no saved sessions)", .{ foreground: pal.muted, dim: true })
+                        } else {
+                            for i in 0..s.sessions.len() {
+                                let item = s.sessions[i]
+                                let active = item.id == s.active_session_id
+                                let prefix = if active { "▸ " } else { "  " }
+                                v.indexed(i) { mut v =>
+                                    v.button("sess", "${prefix}${item.title}", .SelectSession { id: item.id }, .{
+                                        foreground: if active { pal.crimson } else { pal.text },
+                                        background: if active { pal.card } else { pal.sidebar },
+                                        width: .Fill,
+                                        bold: active,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    v.divider(.{ foreground: pal.border })
+                    let auth_state = if !s.cfg.auth_profile.is_empty() {
+                        "auth: ${s.cfg.auth_profile} (oauth)"
+                    } else if !s.cfg.api_key.is_empty() {
+                        "auth: api key"
+                    } else {
+                        "auth: local (/login)"
+                    }
+                    v.text("dir: ${s.cfg.workspace}", .{ foreground: pal.muted, dim: true })
+                    v.text("files: ${s.workspace_files.len()}  tools: 10", .{ foreground: pal.muted, dim: true })
+                    v.text(auth_state, .{ foreground: if !s.cfg.auth_profile.is_empty() { pal.ok } else { pal.muted }, dim: s.cfg.auth_profile.is_empty() })
+                }
+            }
+
+            // Right side: Transcript + Notice + Multi-line Composer
+            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                v.scroll("transcript", tui.Scroll {
+                    background: pal.bg,
+                    padding: .xy(1, 1),
+                    offset_y: s.scroll_y,
+                    width: .Fill,
+                    height: .Fill,
+                    gap: 1,
+                }) { mut v =>
+                    if s.messages.is_empty() && !s.streaming {
+                        draw_welcome(mut v, s, pal)
+                    } else {
+                        for i in 0..s.messages.len() {
+                            draw_message_card(mut v, i, s.messages[i], s, pal)
+                        }
+                        if s.streaming {
+                            if !s.streaming_thinking.is_empty() && s.cfg.show_thinking {
+                                v.col(tui.Box {
+                                    background: pal.think_bg,
+                                    border: .LeftThin,
+                                    border_color: pal.purple,
+                                    padding: .xy(2, 0),
+                                    width: .Fill,
+                                }) { mut v =>
+                                    v.text("◈ THINKING...", .{ foreground: pal.purple, bold: true })
+                                    v.text(s.streaming_thinking, .{ foreground: pal.muted, italic: true, wrap: true })
+                                }
+                            }
+                            v.col(tui.Box {
+                                border: .LeftThin,
+                                border_color: pal.crimson,
+                                padding: .xy(2, 0),
+                                width: .Fill,
+                            }) { mut v =>
+                                v.text("CRIMSON  ● ${s.status_activity}", .{ foreground: pal.crimson, bold: true })
+                                if s.streaming_text.is_empty() {
+                                    v.text("thinking...", .{ foreground: pal.muted, italic: true })
+                                } else {
+                                    draw_markdown_lines(mut v, "${s.streaming_text}▍", pal)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !s.notice.is_empty() {
+                    v.row(tui.Box {
+                        background: pal.card,
+                        padding: .x(2),
+                        width: .Fill,
+                        height: .Fixed(1),
+                    }) { mut v =>
+                        v.text(s.notice, .{ foreground: pal.warn })
+                    }
+                }
+
+                // Multi-line prompt composer (auto-grows 3..8 rows)
+                let box_h = s.editor.line_count() + 2u16
+                let (crow, ccol) = s.editor.cursor_pos()
+                v.col(tui.Box {
+                    background: pal.input_bg,
+                    border: .Rounded,
+                    border_color: if s.streaming { pal.border } else { pal.crimson },
+                    padding: .x(1),
+                    width: .Fill,
+                    height: .Fixed(box_h),
+                }) { mut v =>
+                    let is_empty = s.editor.text.is_empty()
+                    let shown = if is_empty {
+                        "Ask Crimson... (@file to attach, Shift+Enter newline, Enter send, /help)"
+                    } else {
+                        s.editor.text.clone()
+                    }
+                    v.input_box("prompt", shown, .{
+                        foreground: if is_empty { pal.muted } else { pal.text },
+                        background: pal.input_bg,
+                        placeholder_color: pal.muted,
+                        cursor_col: if is_empty { 0 } else { ccol },
+                        cursor_row: if is_empty { 0 } else { crow },
+                        width: .Fill,
+                        multiline: true,
+                        is_placeholder: is_empty,
+                    })
+                }
+            }
+        }
+
+        // 3. Footer status bar
+        tui.kit.status_bar(
+            mut v,
+            "footer",
+            "Tab Mode  Ctrl+P @File  Ctrl+K Cmds  Ctrl+A Approve  Ctrl+O Think  Ctrl+T Tools  Esc Stop  Ctrl+C Quit",
+            "${s.messages.len()} msgs  |  ${format_tokens(s.session_tokens)}",
+        )
+
+        // 4. Interactive Tool Approval modal (ASK mode)
+        if s.pending_approval is .Some(pa) {
+            tui.kit.modal(mut v, "approval", "Approve Mutating Tool?", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.orange,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(64),
+                anchor: .Center,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                v.text("Tool: ${pa.name}", .{ foreground: pal.crimson, bold: true })
+                v.text(pa.preview, .{ foreground: pal.text, background: pal.code_bg, width: .Fill, wrap: true })
+                v.row(tui.Box { gap: 2, justify: .End, width: .Fill }) { mut v =>
+                    v.button("approve_yes", "[Y] Approve", .ApproveTool { approved: true }, .{
+                        foreground: pal.bg,
+                        background: pal.ok,
+                        bold: true,
+                    })
+                    v.button("approve_no", "[N] Deny", .ApproveTool { approved: false }, .{
+                        foreground: pal.bg,
+                        background: pal.danger,
+                        bold: true,
+                    })
+                }
+            }
+        }
+
+        // 4b. Live OAuth Browser / Device Sign-In modal
+        if s.oauth_prompt is .Some(info) {
+            tui.kit.modal(mut v, "oauth_modal", "OAuth Sign-In: ${info.provider_name} (Esc to cancel)", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.crimson,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(72),
+                anchor: .Center,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                v.text(info.message, .{ foreground: pal.text, bold: true, wrap: true })
+                if !info.user_code.is_empty() {
+                    v.text("Verification code: ${info.user_code}", .{ foreground: pal.warn, bold: true })
+                }
+                if !info.auth_url.is_empty() {
+                    v.text("Browser opened automatically (or open this URL manually):", .{ foreground: pal.muted })
+                    v.text(info.auth_url, .{ foreground: pal.info, background: pal.code_bg, width: .Fill, wrap: true })
+                }
+                v.text("Waiting for browser sign-in... Press Esc to skip (use local Ollama or /login later).", .{ foreground: pal.muted, italic: true })
+            }
+        }
+
+        // 5. Fuzzy File Picker modal (Ctrl+P)
+        if s.show_file_picker {
+            let matches = filtered_file_indices(s.workspace_files, s.file_query)
+            tui.kit.modal(mut v, "file_picker", "Attach Workspace File (@file) — Esc to close", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.info,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(64),
+                anchor: .TopCenter,
+                offset_y: 3,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                let q_empty = s.file_query.is_empty()
+                v.input_box("file_input", if q_empty { "Type filename to fuzzy-search..." } else { s.file_query.clone() }, .{
+                    foreground: if q_empty { pal.muted } else { pal.text },
+                    background: pal.input_bg,
+                    border: .Single,
+                    border_color: pal.border,
+                    padding: .x(1),
+                    width: .Fill,
+                    is_placeholder: q_empty,
+                })
+                if matches.is_empty() {
+                    v.text("No matching files in workspace.", .{ foreground: pal.muted, dim: true })
+                } else {
+                    for i in 0..matches.len() {
+                        let path = s.workspace_files[matches[i]]
+                        let sel = i == s.file_selected
+                        let mark = if sel { "▸ @" } else { "  @" }
+                        v.indexed(i) { mut v =>
+                            v.row(tui.Box {
+                                background: if sel { pal.crimson_dim } else { pal.card },
+                                padding: .x(1),
+                                width: .Fill,
+                            }) { mut v =>
+                                v.text("${mark}${path}", .{ foreground: pal.text, bold: sel })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Command Palette modal (Ctrl+K)
+        if s.show_palette {
+            let entries = default_palette_entries()
+            let matches = filtered_palette_indices(s.palette_query)
+            tui.kit.modal(mut v, "palette", "Command Palette (Esc to close)", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.crimson,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(64),
+                anchor: .TopCenter,
+                offset_y: 3,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                let q_empty = s.palette_query.is_empty()
+                v.input_box("palette_input", if q_empty { "Type to filter commands..." } else { s.palette_query.clone() }, .{
+                    foreground: if q_empty { pal.muted } else { pal.text },
+                    background: pal.input_bg,
+                    border: .Single,
+                    border_color: pal.border,
+                    padding: .x(1),
+                    width: .Fill,
+                    is_placeholder: q_empty,
+                })
+                if matches.is_empty() {
+                    v.text("No matching commands.", .{ foreground: pal.muted, dim: true })
+                } else {
+                    for i in 0..matches.len() {
+                        let e = entries[matches[i]]
+                        let sel = i == s.palette_selected
+                        let mark = if sel { "▸ " } else { "  " }
+                        v.indexed(i) { mut v =>
+                            v.row(tui.Box {
+                                background: if sel { pal.crimson_dim } else { pal.card },
+                                padding: .x(1),
+                                width: .Fill,
+                                justify: .SpaceBetween,
+                            }) { mut v =>
+                                v.text("${mark}${e.label}", .{ foreground: pal.text, bold: sel })
+                                v.text(e.hint, .{ foreground: pal.muted })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies an `AppMsg` (UI click, background agent event, or OAuth event) to `AppState`.
+pub fn handle_app_msg(
+    mut s: AppState,
+    move msg: AppMsg,
+    dispatch: (move WorkerJob) -> (),
+    on_approve: bool -> (),
+    on_cancel: u64 -> (),
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match msg {
+        .QuitApp => .Quit
+        .NewSession => {
+            s.show_palette = false
+            start_new_session(mut s)
+            .Redraw
+        }
+        .SelectSession { id } => {
+            select_session_by_id(mut s, id)
+            .Redraw
+        }
+        .DeleteActiveSession => {
+            s.show_palette = false
+            if s.db_enabled && s.active_session_id > 0 {
+                try {
+                    delete_session(s.active_session_id)?
+                    let remaining = list_sessions() ?? []
+                    if remaining.is_empty() {
+                        start_new_session(mut s)
+                    } else {
+                        s.sessions = remaining
+                        select_session_by_id(mut s, s.sessions[0].id)
+                    }
+                    s.notice = "Deleted session."
+                } catch {
+                    err => s.notice = "Delete failed: $err"
+                }
+            }
+            .Redraw
+        }
+        .ToggleMode => {
+            s.show_palette = false
+            s.cfg.mode = toggle_mode(s.cfg.mode)
+            s.notice = "Switched to ${mode_label(s.cfg.mode)} mode."
+            .Redraw
+        }
+        .ToggleApproval => {
+            s.show_palette = false
+            s.cfg.auto_approve = !s.cfg.auto_approve
+            s.notice = "Tool approval set to ${approval_label(s.cfg.auto_approve)}."
+            .Redraw
+        }
+        .ToggleThinking => {
+            s.show_palette = false
+            s.cfg.show_thinking = !s.cfg.show_thinking
+            s.notice = if s.cfg.show_thinking { "Thinking blocks visible." } else { "Thinking blocks collapsed." }
+            .Redraw
+        }
+        .ToggleExpandTools => {
+            s.show_palette = false
+            s.cfg.expand_tools = !s.cfg.expand_tools
+            s.notice = if s.cfg.expand_tools { "Tool outputs expanded." } else { "Tool outputs compact." }
+            .Redraw
+        }
+        .ToggleSidebar => {
+            s.show_palette = false
+            s.show_sidebar = !s.show_sidebar
+            .Redraw
+        }
+        .OpenPalette => {
+            s.show_file_picker = false
+            s.show_palette = true
+            s.palette_query = ""
+            s.palette_selected = 0
+            .Redraw
+        }
+        .ClosePalette => {
+            s.show_palette = false
+            .Redraw
+        }
+        .OpenFilePicker => {
+            s.show_palette = false
+            s.workspace_files = collect_workspace_files(s.cfg.workspace, 500)
+            s.show_file_picker = true
+            s.file_query = ""
+            s.file_selected = 0
+            .Redraw
+        }
+        .CloseFilePicker => {
+            s.show_file_picker = false
+            .Redraw
+        }
+        .CompactSession => {
+            s.show_palette = false
+            let before = s.messages.len()
+            s.messages = compact_history(s.messages, 6)
+            s.notice = "Compacted conversation (${before} -> ${s.messages.len()} messages)."
+            .Redraw
+        }
+        .ExportSession => {
+            s.show_palette = false
+            let md = export_session_markdown(s.active_title, s.messages)
+            let out_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                "crimson-session.md"
+            } else {
+                std.path.join(s.cfg.workspace, "crimson-session.md")
+            }
+            try {
+                std.sys.write_text(out_path, md)?
+                s.notice = "Exported session to $out_path"
+            } catch {
+                std.sys.IoError { path, kind } => s.notice = "Export failed ('$path'): $kind"
+            }
+            .Redraw
+        }
+        .SaveConfig => {
+            s.show_palette = false
+            match save_config_file(s.cfg) {
+                .Ok(_) => s.notice = "Saved config to ${s.cfg.config_path}"
+                .Err(e) => s.notice = "Config save failed: $e"
+            }
+            .Redraw
+        }
+        .StartOAuthLogin { provider } => {
+            s.show_palette = false
+            if s.oauth_prompt is .Some(_) {
+                s.notice = "OAuth sign-in already in progress (press Esc to cancel)."
+                return .Redraw
+            }
+            match resolve_oauth_provider(OAuthLookup { provider, clients_path: s.cfg.oauth_clients_path.clone() }) {
+                .Err(err) => {
+                    persist_message(mut s, ChatMessage { role: .System, content: "OAuth setup: $err" })
+                    s.notice = "OAuth provider setup needed (see transcript)."
+                    return .Redraw
+                }
+                .Ok(ocfg) => {
+                    let rid = s.next_request_id
+                    s.next_request_id += 1
+                    s.oauth_request_id = rid
+                    s.oauth_prompt = .Some(OAuthPromptInfo {
+                        provider_name: ocfg.name.clone(),
+                        auth_url: "",
+                        user_code: "",
+                        message: "Starting OAuth PKCE flow for ${ocfg.name}...",
+                    })
+                    s.status_activity = "oauth login..."
+                    dispatch(.OAuthLogin {
+                        request_id: rid,
+                        ocfg,
+                        auth_path: s.cfg.auth_path.clone(),
+                    })
+                    return .Redraw
+                }
+            }
+        }
+        .ShowAuthStatus => {
+            s.show_palette = false
+            let profiles = load_auth_store(s.cfg.auth_path)
+            let summary = format_auth_status(profiles, now_unix_s())
+            persist_message(mut s, ChatMessage { role: .System, content: summary })
+            s.notice = "Listed saved OAuth accounts."
+            .Redraw
+        }
+        .LogoutOAuth { provider } => {
+            s.show_palette = false
+            let profiles = load_auth_store(s.cfg.auth_path)
+            let removed = remove_auth_profile(mut profiles, provider)
+            if removed {
+                let _ = save_auth_store(s.cfg.auth_path, profiles)
+                let target = std.text.ascii_lower_str(provider.trim())
+                if target == "all" || target == std.text.ascii_lower_str(s.cfg.auth_profile) {
+                    s.cfg.api_key = ""
+                    s.cfg.auth_profile = ""
+                    s.cfg.auth_kind = .ApiKey
+                }
+                s.notice = "Signed out of '$provider'."
+            } else {
+                s.notice = "No stored OAuth account matched '$provider'."
+            }
+            .Redraw
+        }
+        .OAuthPrompt { request_id, info } => {
+            if request_id != s.oauth_request_id { return .None }
+            s.oauth_prompt = .Some(info)
+            .Redraw
+        }
+        .OAuthSuccess { request_id, profile } => {
+            if request_id != s.oauth_request_id { return .None }
+            s.oauth_prompt = .None
+            s.oauth_request_id = 0
+            s.status_activity = "ready"
+            apply_auth_profile_to_config(mut s.cfg, profile.clone())
+            let _ = save_config_file(s.cfg)
+            persist_message(mut s, ChatMessage {
+                role: .System,
+                content: "Signed in to ${profile.name} via OAuth (${auth_kind_to_str(profile.auth_kind)}). Active model: ${s.cfg.model}",
+            })
+            s.notice = "OAuth sign-in succeeded (${profile.name})!"
+            .Redraw
+        }
+        .OAuthError { request_id, error } => {
+            if request_id != s.oauth_request_id { return .None }
+            s.oauth_prompt = .None
+            s.oauth_request_id = 0
+            s.status_activity = "ready"
+            persist_message(mut s, ChatMessage { role: .System, content: "OAuth error: $error" })
+            s.notice = "OAuth failed or cancelled."
+            .Redraw
+        }
+        .ClearChat => {
+            s.show_palette = false
+            s.messages = []
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.scroll_y = 0
+            s.notice = "Cleared transcript view."
+            .Redraw
+        }
+        .RunPreset { preset } => {
+            s.show_palette = false
+            if apply_provider_preset(mut s.cfg, preset) {
+                s.notice = "Switched to ${provider_label(s.cfg.provider)} (${s.cfg.model} @ ${s.cfg.base_url})"
+            } else {
+                s.notice = "Unknown provider preset: $preset"
+            }
+            .Redraw
+        }
+        .ApproveTool { approved } => {
+            if s.pending_approval is .Some(_) {
+                s.pending_approval = .None
+                on_approve(approved)
+                s.status_activity = if approved { "running tool..." } else { "denied tool" }
+                return .Redraw
+            }
+            .None
+        }
+        .CancelRequest => {
+            if s.oauth_prompt is .Some(_) {
+                on_cancel(s.oauth_request_id)
+                s.oauth_prompt = .None
+                s.status_activity = "ready"
+                s.notice = "Cancelled OAuth login."
+                return .Redraw
+            }
+            if s.streaming {
+                on_cancel(s.active_request_id)
+                if s.pending_approval is .Some(_) {
+                    s.pending_approval = .None
+                    on_approve(false)
+                }
+                s.status_activity = "cancelling..."
+                s.notice = "Cancelling active request..."
+                return .Redraw
+            }
+            .None
+        }
+        .StreamDelta { request_id, text } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = true
+            s.status_activity = "streaming..."
+            s.streaming_text.push(text)
+            .Redraw
+        }
+        .ThinkingDelta { request_id, text } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = true
+            s.status_activity = "thinking..."
+            s.streaming_thinking.push(text)
+            .Redraw
+        }
+        .UsageUpdate { request_id, session_id, usage } => {
+            if request_id != s.active_request_id { return .None }
+            let added = if usage.total_tokens > 0 { usage.total_tokens } else { usage.prompt_tokens + usage.completion_tokens }
+            s.session_tokens += added
+            if s.db_enabled && session_id > 0 {
+                let now_s = now_unix_s()
+                try {
+                    record_session_usage(session_id, usage, now_s)?
+                    s.sessions = list_sessions() ?? s.sessions.clone()
+                } catch {
+                    err => s.notice = "Usage save warning: $err"
+                }
+            }
+            .Redraw
+        }
+        .AssistantToolTurn { request_id, session_id: _, text, thinking, tool_calls_json } => {
+            if request_id != s.active_request_id { return .None }
+            let saved_text = if !s.streaming_text.is_empty() { s.streaming_text.clone() } else { text }
+            let saved_think = if !s.streaming_thinking.is_empty() { s.streaming_thinking.clone() } else { thinking }
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            persist_message(mut s, ChatMessage {
+                role: .Assistant,
+                content: saved_text,
+                thinking: saved_think,
+                tool_calls_json,
+            })
+            .Redraw
+        }
+        .ApprovalNeeded { request_id, name, preview } => {
+            if request_id != s.active_request_id { return .None }
+            s.status_activity = "awaiting approval"
+            s.pending_approval = .Some(PendingApproval { request_id, name, preview })
+            .Redraw
+        }
+        .ToolStarted { request_id, name, summary } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = true
+            s.status_activity = "tool: $name"
+            s.notice = summary
+            .Redraw
+        }
+        .ToolFinished { request_id, session_id: _, name, call_id, ok, summary, output } => {
+            if request_id != s.active_request_id { return .None }
+            let badge = if ok { "✓" } else { "✗" }
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$badge $summary\n$output",
+                tool_name: name,
+                tool_call_id: call_id,
+            })
+            s.status_activity = "thinking..."
+            .Redraw
+        }
+        .TurnDone { request_id, session_id: _, final_text, final_thinking } => {
+            if request_id != s.active_request_id { return .None }
+            let text_to_save = if !s.streaming_text.is_empty() {
+                s.streaming_text.clone()
+            } else {
+                final_text.clone()
+            }
+            let think_to_save = if !s.streaming_thinking.is_empty() {
+                s.streaming_thinking.clone()
+            } else {
+                final_thinking.clone()
+            }
+            s.streaming = false
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.pending_approval = .None
+            s.status_activity = "ready"
+            if !text_to_save.is_empty() || !think_to_save.is_empty() {
+                persist_message(mut s, ChatMessage {
+                    role: .Assistant,
+                    content: text_to_save,
+                    thinking: think_to_save,
+                })
+            }
+            .Redraw
+        }
+        .TurnCancelled { request_id, session_id: _ } => {
+            if request_id != s.active_request_id { return .None }
+            let partial = s.streaming_text.clone()
+            let think = s.streaming_thinking.clone()
+            s.streaming = false
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.pending_approval = .None
+            s.status_activity = "ready"
+            if !partial.is_empty() {
+                persist_message(mut s, ChatMessage {
+                    role: .Assistant,
+                    content: "${partial}\n\n[cancelled]",
+                    thinking: think,
+                })
+            } else {
+                persist_message(mut s, ChatMessage {
+                    role: .System,
+                    content: "Cancelled request.",
+                })
+            }
+            s.notice = "Cancelled."
+            .Redraw
+        }
+        .TurnError { request_id, session_id: _, error } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.pending_approval = .None
+            s.status_activity = "ready"
+            persist_message(mut s, ChatMessage {
+                role: .System,
+                content: "Error: $error",
+            })
+            s.notice = "Request failed (see transcript)."
+            .Redraw
+        }
+    }
+}
+
+/// Submits the current prompt (executes slash commands or dispatches an LLM request with `@file` expansion).
+pub fn submit_prompt(
+    mut s: AppState,
+    dispatch: (move WorkerJob) -> (),
+    on_approve: bool -> (),
+    on_cancel: u64 -> (),
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let prompt = s.editor.submit()
+    if prompt.is_empty() { return .None }
+
+    if parse_slash_command(prompt) is .Some(cmd) {
+        return match cmd {
+            .Quit => .Quit
+            .NewSession => handle_app_msg(mut s, .NewSession, dispatch, on_approve, on_cancel)
+            .ClearChat => handle_app_msg(mut s, .ClearChat, dispatch, on_approve, on_cancel)
+            .Compact => handle_app_msg(mut s, .CompactSession, dispatch, on_approve, on_cancel)
+            .DeleteSession => handle_app_msg(mut s, .DeleteActiveSession, dispatch, on_approve, on_cancel)
+            .OpenFiles => handle_app_msg(mut s, .OpenFilePicker, dispatch, on_approve, on_cancel)
+            .SaveConfig => handle_app_msg(mut s, .SaveConfig, dispatch, on_approve, on_cancel)
+            .Login { provider } => handle_app_msg(mut s, .StartOAuthLogin { provider }, dispatch, on_approve, on_cancel)
+            .Logout { provider } => handle_app_msg(mut s, .LogoutOAuth { provider }, dispatch, on_approve, on_cancel)
+            .AuthStatus => handle_app_msg(mut s, .ShowAuthStatus, dispatch, on_approve, on_cancel)
+            .Rename { title } => {
+                s.active_title = title.clone()
+                if s.db_enabled && s.active_session_id > 0 {
+                    let now_s = now_unix_s()
+                    try {
+                        update_session_meta(
+                            s.active_session_id,
+                            title,
+                            provider_label(s.cfg.provider),
+                            s.cfg.model,
+                            now_s,
+                        )?
+                        s.sessions = list_sessions() ?? s.sessions.clone()
+                    } catch {
+                        err => s.notice = "Rename warning: $err"
+                    }
+                }
+                s.notice = "Renamed session to '${s.active_title}'."
+                .Redraw
+            }
+            .Export { path } => {
+                let md = export_session_markdown(s.active_title, s.messages)
+                match resolve_workspace_path(s.cfg.workspace, path) {
+                    .Ok(target) => {
+                        try {
+                            std.sys.write_text(target, md)?
+                            s.notice = "Exported session to $path"
+                        } catch {
+                            std.sys.IoError { path: p, kind } => s.notice = "Export failed ('$p'): $kind"
+                        }
+                    }
+                    .Err(e) => s.notice = "Export denied: $e"
+                }
+                .Redraw
+            }
+            .Help => {
+                persist_message(mut s, ChatMessage {
+                    role: .System,
+                    content: "Commands: /login [openrouter|google|custom], /logout [provider], /auth, /new, /clear, /compact, /rename <title>, /delete, /export [file.md], /files, /save, /mode build|plan, /approve auto|ask, /provider <preset>, /model <id>, /url <base>, /key <secret>, /quit",
+                })
+                .Redraw
+            }
+            .SetMode { mode } => {
+                s.cfg.mode = mode
+                s.notice = "Mode set to ${mode_label(mode)}."
+                .Redraw
+            }
+            .SetApproval { auto_approve } => {
+                s.cfg.auto_approve = auto_approve
+                s.notice = "Tool approval set to ${approval_label(auto_approve)}."
+                .Redraw
+            }
+            .SetProvider { preset } => handle_app_msg(mut s, .RunPreset { preset }, dispatch, on_approve, on_cancel)
+            .SetModel { model } => {
+                s.cfg.model = model.clone()
+                s.notice = "Model set to $model."
+                .Redraw
+            }
+            .SetUrl { url } => {
+                s.cfg.base_url = url.clone()
+                s.notice = "Base URL set to $url."
+                .Redraw
+            }
+            .SetKey { key } => {
+                s.cfg.api_key = key
+                s.cfg.auth_kind = .ApiKey
+                s.cfg.auth_profile = ""
+                s.notice = "API key updated in memory for this session."
+                .Redraw
+            }
+            .Unknown { raw } => {
+                s.notice = raw
+                .Redraw
+            }
+        }
+    }
+
+    if s.streaming {
+        s.notice = "Request already running — press Esc to cancel first."
+        return .Redraw
+    }
+
+    let (expanded_prompt, attached_n) = expand_at_file_mentions(s.cfg.workspace, prompt)
+    persist_message(mut s, ChatMessage { role: .User, content: prompt })
+
+    let llm_history = s.messages.clone()
+    if attached_n > 0 && !llm_history.is_empty() {
+        let last_idx = llm_history.len() - 1
+        llm_history[last_idx].content = expanded_prompt
+    }
+
+    let rid = s.next_request_id
+    s.next_request_id += 1
+    s.active_request_id = rid
+    s.streaming = true
+    s.streaming_text = ""
+    s.streaming_thinking = ""
+    s.status_activity = "connecting..."
+    s.notice = if attached_n > 0 { "Attached $attached_n @file mention(s)." } else { "" }
+
+    dispatch(.Chat {
+        req: AgentRequest {
+            request_id: rid,
+            session_id: s.active_session_id,
+            cfg: s.cfg.clone(),
+            workspace_ctx: s.workspace_ctx.clone(),
+            git_branch: s.git_branch.clone(),
+            history: llm_history,
+        },
+    })
+    .Redraw
+}
+
+/// Handles raw keyboard, paste, and mouse events forwarded from `tui.run`.
+pub fn handle_app_event(
+    mut s: AppState,
+    ev: terminal.Event,
+    raw_bytes: [u8],
+    dispatch: (move WorkerJob) -> (),
+    on_approve: bool -> (),
+    on_cancel: u64 -> (),
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match ev {
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end <= raw_bytes.len() {
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(raw_bytes[start..end])
+                let pasted = (b.to_str() ?? "").replace("\r\n", "\n").replace("\r", "\n")
+                if s.show_palette {
+                    s.palette_query.push(pasted.replace("\n", " "))
+                    s.palette_selected = 0
+                } else if s.show_file_picker {
+                    s.file_query.push(pasted.replace("\n", " "))
+                    s.file_selected = 0
+                } else {
+                    s.editor.insert_text(pasted)
+                }
+                return .Redraw
+            }
+            .None
+        }
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+
+            // OAuth modal captures Esc / Ctrl+C
+            if s.oauth_prompt is .Some(_) {
+                if code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .CancelRequest, dispatch, on_approve, on_cancel)
+                } else if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C') {
+                    return .Quit
+                }
+                return .None
+            }
+
+            // Interactive tool approval modal captures keys first
+            if s.pending_approval is .Some(_) {
+                if code == 'y' || code == 'Y' || code == terminal.KEY_ENTER {
+                    return handle_app_msg(mut s, .ApproveTool { approved: true }, dispatch, on_approve, on_cancel)
+                } else if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .ApproveTool { approved: false }, dispatch, on_approve, on_cancel)
+                } else if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C') {
+                    return .Quit
+                }
+                return .None
+            }
+
+            // Global Ctrl shortcuts
+            if (mods & terminal.MOD_CTRL) != 0 {
+                if code == 'c' || code == 'C' {
+                    return .Quit
+                } else if code == 'k' || code == 'K' {
+                    if s.show_palette {
+                        s.show_palette = false
+                    } else {
+                        s.show_file_picker = false
+                        s.show_palette = true
+                        s.palette_query = ""
+                        s.palette_selected = 0
+                    }
+                    return .Redraw
+                } else if code == 'p' || code == 'P' {
+                    if s.show_file_picker {
+                        s.show_file_picker = false
+                        return .Redraw
+                    } else {
+                        return handle_app_msg(mut s, .OpenFilePicker, dispatch, on_approve, on_cancel)
+                    }
+                } else if code == 'b' || code == 'B' {
+                    return handle_app_msg(mut s, .ToggleSidebar, dispatch, on_approve, on_cancel)
+                } else if code == 'a' || code == 'A' {
+                    return handle_app_msg(mut s, .ToggleApproval, dispatch, on_approve, on_cancel)
+                } else if code == 'o' || code == 'O' {
+                    return handle_app_msg(mut s, .ToggleThinking, dispatch, on_approve, on_cancel)
+                } else if code == 't' || code == 'T' {
+                    return handle_app_msg(mut s, .ToggleExpandTools, dispatch, on_approve, on_cancel)
+                } else if code == 'n' || code == 'N' {
+                    return handle_app_msg(mut s, .NewSession, dispatch, on_approve, on_cancel)
+                } else if code == 'u' || code == 'U' {
+                    s.editor.clear()
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // File picker modal keys
+            if s.show_file_picker {
+                if code == terminal.KEY_ESCAPE {
+                    s.show_file_picker = false
+                    return .Redraw
+                } else if code == terminal.KEY_UP {
+                    if s.file_selected > 0 { s.file_selected -= 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_DOWN {
+                    let matches = filtered_file_indices(s.workspace_files, s.file_query)
+                    if s.file_selected + 1 < matches.len() { s.file_selected += 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_ENTER {
+                    let matches = filtered_file_indices(s.workspace_files, s.file_query)
+                    if s.file_selected < matches.len() {
+                        let chosen = s.workspace_files[matches[s.file_selected]]
+                        s.editor.insert_text("@${chosen} ")
+                    }
+                    s.show_file_picker = false
+                    return .Redraw
+                } else if code == terminal.KEY_BACKSPACE {
+                    if !s.file_query.is_empty() {
+                        let ed = PromptEditor { text: s.file_query.clone(), cursor: s.file_query.len() }
+                        ed.backspace()
+                        s.file_query = ed.text
+                        s.file_selected = 0
+                    }
+                    return .Redraw
+                } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                    let ed = PromptEditor { text: s.file_query.clone(), cursor: s.file_query.len() }
+                    ed.insert_scalar(code)
+                    s.file_query = ed.text
+                    s.file_selected = 0
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Command palette modal keys
+            if s.show_palette {
+                if code == terminal.KEY_ESCAPE {
+                    s.show_palette = false
+                    return .Redraw
+                } else if code == terminal.KEY_UP {
+                    if s.palette_selected > 0 { s.palette_selected -= 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_DOWN {
+                    let matches = filtered_palette_indices(s.palette_query)
+                    if s.palette_selected + 1 < matches.len() { s.palette_selected += 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_ENTER {
+                    let matches = filtered_palette_indices(s.palette_query)
+                    if s.palette_selected < matches.len() {
+                        let entries = default_palette_entries()
+                        let chosen = entries[matches[s.palette_selected]].msg.clone()
+                        return handle_app_msg(mut s, move chosen, dispatch, on_approve, on_cancel)
+                    }
+                    s.show_palette = false
+                    return .Redraw
+                } else if code == terminal.KEY_BACKSPACE {
+                    if !s.palette_query.is_empty() {
+                        let ed = PromptEditor { text: s.palette_query.clone(), cursor: s.palette_query.len() }
+                        ed.backspace()
+                        s.palette_query = ed.text
+                        s.palette_selected = 0
+                    }
+                    return .Redraw
+                } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                    let ed = PromptEditor { text: s.palette_query.clone(), cursor: s.palette_query.len() }
+                    ed.insert_scalar(code)
+                    s.palette_query = ed.text
+                    s.palette_selected = 0
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Esc cancels active streaming request
+            if code == terminal.KEY_ESCAPE {
+                if s.streaming {
+                    return handle_app_msg(mut s, .CancelRequest, dispatch, on_approve, on_cancel)
+                }
+                return .None
+            }
+
+            // Main prompt & navigation keys
+            if code == terminal.KEY_TAB {
+                return handle_app_msg(mut s, .ToggleMode, dispatch, on_approve, on_cancel)
+            } else if code == terminal.KEY_F1 {
+                return handle_app_msg(mut s, .OpenPalette, dispatch, on_approve, on_cancel)
+            } else if code == terminal.KEY_ENTER {
+                if (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0 {
+                    s.editor.insert_newline()
+                    return .Redraw
+                }
+                return submit_prompt(mut s, dispatch, on_approve, on_cancel)
+            } else if code == terminal.KEY_BACKSPACE {
+                s.editor.backspace()
+                return .Redraw
+            } else if code == terminal.KEY_DELETE {
+                s.editor.delete_forward()
+                return .Redraw
+            } else if code == terminal.KEY_LEFT {
+                s.editor.move_left()
+                return .Redraw
+            } else if code == terminal.KEY_RIGHT {
+                s.editor.move_right()
+                return .Redraw
+            } else if code == terminal.KEY_HOME {
+                s.editor.move_home()
+                return .Redraw
+            } else if code == terminal.KEY_END {
+                s.editor.move_end()
+                return .Redraw
+            } else if code == terminal.KEY_UP {
+                s.editor.history_prev()
+                return .Redraw
+            } else if code == terminal.KEY_DOWN {
+                s.editor.history_next()
+                return .Redraw
+            } else if code == terminal.KEY_PAGE_UP {
+                s.scroll_y = if s.scroll_y >= 6 { s.scroll_y - 6 } else { 0 }
+                return .Redraw
+            } else if code == terminal.KEY_PAGE_DOWN {
+                s.scroll_y += 6
+                return .Redraw
+            } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                s.editor.insert_scalar(code)
+                return .Redraw
+            }
+            .None
+        }
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP {
+                s.scroll_y = if s.scroll_y >= 3 { s.scroll_y - 3 } else { 0 }
+                return .Redraw
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                s.scroll_y += 3
+                return .Redraw
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+test "crimson tui renders syntax code diffs thinking approval modal oauth and file picker" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.write_text("main.blood", "pub fn main() -> u8 { 0u8 }\n")?
+        let s = AppState.new(Config {})
+        s.git_branch = "main"
+        s.workspace_files = collect_workspace_files(".", 50)
+        init_app_sessions(mut s)
+
+        let app = tui.TestApp.new<AppMsg>(120, 34)
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("CRIMSON")
+        assert app.contains("git:main")
+
+        // Trigger OAuth login via /login openrouter and verify OAuth modal renders
+        let oauth_jobs: u64 = 0
+        s.editor.insert_text("/login openrouter")
+        let _ = submit_prompt(mut s, { move _ => oauth_jobs += 1 }, { _ => () }, { _ => () })
+        assert oauth_jobs == 1
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("OAuth Sign-In: openrouter")
+        let _ = handle_app_msg(mut s, .OAuthSuccess {
+            request_id: s.oauth_request_id,
+            profile: AuthProfile {
+                name: "openrouter",
+                provider: .OpenAiCompat,
+                auth_kind: .ApiKey,
+                access_token: "sk-or-test",
+                base_url: "https://openrouter.ai/api/v1",
+                model: "anthropic/claude-sonnet-4",
+            },
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.auth_profile == "openrouter"
+
+        // Submit prompt with @main.blood attachment
+        s.editor.insert_text("Check @main.blood")
+        let sent_count: u64 = 0
+        let _ = submit_prompt(mut s, { move _ => sent_count += 1 }, { _ => () }, { _ => () })
+        assert sent_count == 1
+        assert s.streaming
+
+        // Stream thinking + code block + usage
+        let rid = s.active_request_id
+        let _ = handle_app_msg(mut s, .ThinkingDelta { request_id: rid, text: "Inspecting entry point" }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = handle_app_msg(mut s, .StreamDelta { request_id: rid, text: "```blood\npub fn hi() {}\n```" }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = handle_app_msg(mut s, .UsageUpdate {
+            request_id: rid,
+            session_id: s.active_session_id,
+            usage: TokenUsage { prompt_tokens: 200, completion_tokens: 50, total_tokens: 250 },
+        }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("THINKING")
+        assert app.contains("pub fn hi()")
+        assert app.contains("250 tok")
+
+        // Tool approval modal
+        let approved_val = false
+        let _ = handle_app_msg(mut s, .ApprovalNeeded {
+            request_id: rid,
+            name: "edit_file",
+            preview: "path: main.blood",
+        }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("Approve Mutating Tool?")
+        let _ = handle_app_msg(mut s, .ApproveTool { approved: true }, { move _ => () }, { a => approved_val = a }, { _ => () })
+        assert approved_val
+
+        // Finish turn + open Ctrl+P file picker
+        let _ = handle_app_msg(mut s, .TurnDone {
+            request_id: rid,
+            session_id: s.active_session_id,
+            final_text: "",
+            final_thinking: "",
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.streaming
+
+        let _ = handle_app_msg(mut s, .OpenFilePicker, { move _ => () }, { _ => () }, { _ => () })
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("@main.blood")
+    }
+}

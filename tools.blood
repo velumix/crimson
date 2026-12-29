@@ -1,0 +1,971 @@
+namespace crimson
+
+/// A tool invocation requested by an LLM.
+@derive(Eq)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args_json: str
+}
+
+/// Result returned to the LLM and displayed in the TUI tool card.
+@derive(Eq)
+pub struct ToolOutput {
+    pub ok: bool
+    pub summary: str
+    pub body: str
+}
+
+/// Returns `true` for tools that modify workspace state or execute arbitrary commands.
+pub fn is_mutating_tool(name: str) -> bool {
+    name == "write_file" || name == "edit_file" || name == "delete_file" || name == "run_command"
+}
+
+/// Encodes a list of `ToolCall`s to compact JSON for SQLite persistence and multi-turn replay.
+pub fn encode_tool_calls_json(calls: Vec<ToolCall>) -> str {
+    if calls.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..calls.len() {
+        if i > 0 { out.push_byte(',') }
+        let tc = calls[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, tc.id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, tc.name)
+        out.push_str(",\"args_json\":")
+        std.json.push_str(mut out, if tc.args_json.is_empty() { "{}" } else { tc.args_json })
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+/// Decodes persisted `tool_calls_json` back into `Vec<ToolCall>`.
+pub fn decode_tool_calls_json(raw: str) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    if raw.trim().is_empty() { return out }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(raw)
+    let cur = std.json.Cursor.new(buf.view_of())
+    while (cur.next_elem() ?? .None) is .Some(item) {
+        let id = item.str_or("id", "") ?? ""
+        let name = item.str_or("name", "") ?? ""
+        let args_json = item.str_or("args_json", "{}") ?? "{}"
+        if !name.is_empty() {
+            out.push(ToolCall { id, name, args_json })
+        }
+    }
+    out
+}
+
+/// Normalizes a user/agent-supplied path inside `workspace` and rejects `..` escapes.
+pub fn resolve_workspace_path(workspace: str, rel_path: str) -> Result<str, str> {
+    let raw = rel_path.trim()
+    if raw.is_empty() || raw == "." {
+        return .Ok(std.path.normalize(workspace))
+    }
+    if raw.starts_with("/") || raw.starts_with("\\") {
+        return .Err("Absolute paths are not allowed; pass a path relative to the workspace.")
+    }
+    if raw.len() >= 2 && raw.byte(1) == ':' {
+        return .Err("Drive-qualified paths are not allowed; pass a path relative to the workspace.")
+    }
+    let norm_rel = std.path.normalize(raw)
+    if norm_rel == ".." || norm_rel.starts_with("../") || norm_rel.starts_with("..\\") {
+        return .Err("Path escapes workspace root: $rel_path")
+    }
+    if workspace == "." || workspace.is_empty() {
+        .Ok(norm_rel)
+    } else {
+        .Ok(std.path.join(workspace, norm_rel))
+    }
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".crimson" || name == "target" || name == "node_modules" || name == ".blood" || name == "dist" || name == ".venv"
+}
+
+priv fn trunc_output(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_bytes)
+    let head: view str = text[0..cut]
+    "${head}\n... [truncated, ${text.len()} total bytes]"
+}
+
+/// Simple wildcard matcher (`*`, `?`) for glob_files and file_pattern filtering.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p_bytes = std.bytes.Bytes.new()
+    p_bytes.push_str(std.text.ascii_lower_str(pattern))
+    let t_bytes = std.bytes.Bytes.new()
+    t_bytes.push_str(std.text.ascii_lower_str(text))
+    let p = p_bytes.view_of()
+    let t = t_bytes.view_of()
+
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+/// Counts non-overlapping occurrences of `needle` in `haystack`.
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        if (try haystack.find_from(needle, pos)) is .Ok(found) {
+            count += 1
+            pos = found + needle.len()
+        } else {
+            break
+        }
+    }
+    count
+}
+
+/// Builds a compact colorizable unified diff preview between `old_text` and `new_text`.
+pub fn format_inline_diff(rel_path: str, old_text: str, new_text: str) -> str {
+    let old_lines = old_text.lines()
+    let new_lines = new_text.lines()
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- a/")
+    out.push_str(rel_path)
+    out.push_str("\n+++ b/")
+    out.push_str(rel_path)
+    out.push_byte('\n')
+
+    // Find first and last differing line bounds
+    let prefix: u64 = 0
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let old_end = old_lines.len()
+    let new_end = new_lines.len()
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+
+    if prefix == old_end && prefix == new_end {
+        out.push_str("(no textual changes)\n")
+        return out.to_str() ?? ""
+    }
+
+    let ctx_start = if prefix >= 2 { prefix - 2 } else { 0 }
+    let old_ctx_end = if old_end + 2 <= old_lines.len() { old_end + 2 } else { old_lines.len() }
+    let new_ctx_end = if new_end + 2 <= new_lines.len() { new_end + 2 } else { new_lines.len() }
+
+    out.push_str("@@ -")
+    out.push_u64(ctx_start + 1)
+    out.push_byte(',')
+    out.push_u64(old_ctx_end - ctx_start)
+    out.push_str(" +")
+    out.push_u64(ctx_start + 1)
+    out.push_byte(',')
+    out.push_u64(new_ctx_end - ctx_start)
+    out.push_str(" @@\n")
+
+    let emitted: u64 = 0
+    for i in ctx_start..prefix {
+        out.push_str(" ")
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    for i in prefix..old_end {
+        if emitted >= 40 {
+            out.push_str("... [diff truncated]\n")
+            return out.to_str() ?? ""
+        }
+        out.push_str("-")
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    for i in prefix..new_end {
+        if emitted >= 40 {
+            out.push_str("... [diff truncated]\n")
+            return out.to_str() ?? ""
+        }
+        out.push_str("+")
+        out.push_str(new_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    for i in old_end..old_ctx_end {
+        if emitted >= 44 { break }
+        out.push_str(" ")
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn collect_files_rec(
+    dir: str,
+    prefix: str,
+    depth: u64,
+    max_files: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 7 || out.len() >= max_files { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if out.len() >= max_files { return }
+        if should_skip_dir(e.name) { continue }
+        let full = std.path.join(dir, e.name)
+        let shown = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => collect_files_rec(full, shown, depth + 1, max_files, mut out)
+            .File => out.push(shown)
+            _ => ()
+        }
+    }
+}
+
+/// Collects up to `max_files` workspace-relative file paths for Ctrl+P picker and glob_files.
+pub fn collect_workspace_files(workspace: str, max_files: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    collect_files_rec(workspace, "", 0, max_files, mut out)
+    out
+}
+
+/// Expands `@relative/path` mentions in a user prompt by appending referenced file contents.
+pub fn expand_at_file_mentions(workspace: str, prompt: str) -> (str, u64) needs { std.sys.Fs } {
+    let attached = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let words = prompt.split(" ")
+    for w in words {
+        let token = w.trim()
+        if !token.starts_with("@") || token.len() <= 1 { continue }
+        let raw_ref: view str = token[1..]
+        let cleaned = raw_ref.to_owned().replace(",", "").replace(";", "").replace(")", "").replace("]", "")
+        if cleaned.is_empty() || cleaned.contains("://") { continue }
+        let target = match resolve_workspace_path(workspace, cleaned) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        let text = std.sys.Fs.read_text(target) ?? ""
+        if !text.is_empty() {
+            attached.push_str("\n\n--- Referenced file: @")
+            attached.push_str(cleaned)
+            attached.push_str(" ---\n")
+            attached.push_str(trunc_output(text, 12_000))
+            count += 1
+            if count >= 4 { break }
+        }
+    }
+    if count == 0 {
+        (prompt.clone(), 0)
+    } else {
+        let extra = attached.to_str() ?? ""
+        ("${prompt}${extra}", count)
+    }
+}
+
+/// Strips HTML tags/scripts/styles into clean readable plain text for `web_fetch`.
+priv fn html_to_readable_text(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(raw)
+    let data = bytes.view_of()
+    let in_tag = false
+    let prev_space = false
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == '<' {
+            in_tag = true
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+                if !prev_space {
+                    out.push_byte(if b == '\n' { '\n' } else { ' ' })
+                    prev_space = true
+                }
+            } else {
+                out.push_byte(b)
+                prev_space = false
+            }
+        }
+    }
+    (out.to_str() ?? "").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+}
+
+priv fn list_tree_rec(
+    dir: str,
+    prefix: str,
+    depth: u64,
+    max_entries: u64,
+    mut count: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if depth > 4 || count >= max_entries { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if count >= max_entries { return }
+        if should_skip_dir(e.name) { continue }
+        let shown = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => {
+                out.push_str("[dir]  ")
+                out.push_str(shown)
+                out.push_byte('\n')
+                count += 1
+                let full = std.path.join(dir, e.name)
+                list_tree_rec(full, shown, depth + 1, max_entries, mut count, mut out)
+            }
+            _ => {
+                out.push_str("[file] ")
+                out.push_str(shown)
+                out.push_byte('\n')
+                count += 1
+            }
+        }
+    }
+}
+
+priv fn run_list_files(workspace: str, args: std.json.Cursor) -> ToolOutput needs { std.sys.Fs } {
+    let rel = args.str_or("path", ".") ?? "."
+    let recursive = args.bool_or("recursive", false) ?? false
+    let max_entries = args.u64_or("max_entries", 200) ?? 200
+    let target = match resolve_workspace_path(workspace, rel) {
+        .Ok(p) => p
+        .Err(e) => return ToolOutput { ok: false, summary: "list_files($rel) denied", body: e }
+    }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    if recursive {
+        list_tree_rec(target, if rel == "." { "" } else { rel }, 0, max_entries, mut count, mut out)
+    } else {
+        let entries = try {
+            std.sys.Fs.list(target)?
+        } catch {
+            std.sys.IoError { path, kind } => return ToolOutput {
+                ok: false,
+                summary: "list_files($rel) failed",
+                body: "Failed to list '$path': $kind",
+            }
+        }
+        for e in entries {
+            if count >= max_entries { break }
+            let tag = match e.kind {
+                .Dir => "[dir]  "
+                _ => "[file] "
+            }
+            out.push_str(tag)
+            out.push_str(e.name)
+            out.push_byte('\n')
+            count += 1
+        }
+    }
+    let body = out.to_str() ?? ""
+    ToolOutput {
+        ok: true,
+        summary: "list_files($rel) -> $count entries",
+        body: if body.is_empty() { "(empty directory)" } else { trunc_output(body, 16_000) },
+    }
+}
+
+priv fn run_glob_files(workspace: str, args: std.json.Cursor) -> ToolOutput needs { std.sys.Fs } {
+    let pattern = args.str_or("pattern", "*") ?? "*"
+    let rel = args.str_or("path", ".") ?? "."
+    let target = match resolve_workspace_path(workspace, rel) {
+        .Ok(p) => p
+        .Err(e) => return ToolOutput { ok: false, summary: "glob_files denied", body: e }
+    }
+    let all_files = collect_workspace_files(target, 1000)
+    let out = std.bytes.Bytes.new()
+    let matched: u64 = 0
+    for f in all_files {
+        if glob_match(pattern, f) {
+            out.push_str(f)
+            out.push_byte('\n')
+            matched += 1
+            if matched >= 200 { break }
+        }
+    }
+    let body = out.to_str() ?? ""
+    ToolOutput {
+        ok: true,
+        summary: "glob_files('$pattern') -> $matched files",
+        body: if body.is_empty() { "No files matched pattern '$pattern'." } else { trunc_output(body, 16_000) },
+    }
+}
+
+priv fn run_read_file(workspace: str, args: std.json.Cursor) -> ToolOutput needs { std.sys.Fs } {
+    let rel = args.str_or("path", "") ?? ""
+    if rel.is_empty() {
+        return ToolOutput { ok: false, summary: "read_file missing path", body: "Missing required argument 'path'." }
+    }
+    let start_line = args.u64_or("start_line", 1) ?? 1
+    let end_line = args.u64_or("end_line", 0) ?? 0
+    let target = match resolve_workspace_path(workspace, rel) {
+        .Ok(p) => p
+        .Err(e) => return ToolOutput { ok: false, summary: "read_file($rel) denied", body: e }
+    }
+    let content = try {
+        std.sys.Fs.read_text(target)?
+    } catch {
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "read_file($rel) failed",
+            body: "Failed to read '$path': $kind",
+        }
+        std.Malformed { .. } => return ToolOutput {
+            ok: false,
+            summary: "read_file($rel) non-UTF8",
+            body: "File '$rel' is not valid UTF-8 text.",
+        }
+    }
+    let lines = content.lines()
+    let total = lines.len()
+    let s_idx: u64 = if start_line > 1 { start_line - 1 } else { 0 }
+    let e_idx: u64 = if end_line == 0 || end_line > total { total } else { end_line }
+    let out = std.bytes.Bytes.new()
+    if s_idx < e_idx {
+        for i in s_idx..e_idx {
+            out.push_u64(i + 1)
+            out.push_str(" | ")
+            out.push_str(lines[i])
+            out.push_byte('\n')
+            if out.len() > 28_000 { break }
+        }
+    }
+    let body = out.to_str() ?? ""
+    ToolOutput {
+        ok: true,
+        summary: "read_file($rel) (${s_idx + 1}..${e_idx} of $total lines)",
+        body: trunc_output(body, 28_000),
+    }
+}
+
+priv struct SearchSpec {
+    query: str
+    file_pattern: str
+    re_opt: Option<regex.Matcher>
+}
+
+priv fn search_dir_recursive(
+    dir: str,
+    prefix: str,
+    spec: SearchSpec,
+    depth: u64,
+    mut hits: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if depth > 7 || hits >= 100 || out.len() >= 20_000 { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if hits >= 100 || out.len() >= 20_000 { return }
+        if should_skip_dir(e.name) { continue }
+        let full = std.path.join(dir, e.name)
+        let shown = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => search_dir_recursive(full, shown, spec, depth + 1, mut hits, mut out)
+            .File => {
+                if !spec.file_pattern.is_empty() && !glob_match(spec.file_pattern, shown) { continue }
+                let text = std.sys.Fs.read_text(full) ?? ""
+                if text.is_empty() { continue }
+                let lines = text.lines()
+                for i in 0..lines.len() {
+                    if hits >= 100 { break }
+                    let matched = match spec.re_opt {
+                        .Some(m) => {
+                            let lb = std.bytes.Bytes.new()
+                            lb.push_str(lines[i])
+                            m.find_bytes_at(lb.view_of(), 0) is .Some(_)
+                        }
+                        .None => lines[i].contains(spec.query)
+                    }
+                    if matched {
+                        out.push_str(shown)
+                        out.push_byte(':')
+                        out.push_u64(i + 1)
+                        out.push_str(": ")
+                        out.push_str(lines[i].trim())
+                        out.push_byte('\n')
+                        hits += 1
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn run_search_files(workspace: str, args: std.json.Cursor) -> ToolOutput needs { std.sys.Fs } {
+    let query = args.str_or("query", "") ?? ""
+    let rel = args.str_or("path", ".") ?? "."
+    let is_regex = args.bool_or("is_regex", false) ?? false
+    let file_pattern = args.str_or("file_pattern", "") ?? ""
+    if query.is_empty() {
+        return ToolOutput { ok: false, summary: "search_files missing query", body: "Missing required argument 'query'." }
+    }
+    let target = match resolve_workspace_path(workspace, rel) {
+        .Ok(p) => p
+        .Err(e) => return ToolOutput { ok: false, summary: "search_files denied", body: e }
+    }
+    let re_opt: Option<regex.Matcher> = if is_regex {
+        match try regex.Matcher.compile(query, regex.CompileOptions {}) {
+            .Ok(m) => .Some(m)
+            .Err(err) => return ToolOutput {
+                ok: false,
+                summary: "search_files invalid regex",
+                body: "Invalid regex pattern '$query': $err",
+            }
+        }
+    } else {
+        .None
+    }
+
+    let spec = SearchSpec { query: query.clone(), file_pattern, re_opt }
+    let hits: u64 = 0
+    let out = std.bytes.Bytes.new()
+    search_dir_recursive(target, if rel == "." { "" } else { rel }, spec, 0, mut hits, mut out)
+    let body = out.to_str() ?? ""
+    let mode_tag = if is_regex { "regex" } else { "text" }
+    ToolOutput {
+        ok: true,
+        summary: "search_files($mode_tag '$query') -> $hits matches",
+        body: if body.is_empty() { "No matches found for '$query'." } else { trunc_output(body, 20_000) },
+    }
+}
+
+priv fn run_write_file(workspace: str, mode: AgentMode, args: std.json.Cursor) -> ToolOutput needs { std.sys.Fs } {
+    if mode == .Plan {
+        return ToolOutput {
+            ok: false,
+            summary: "write_file blocked in PLAN mode",
+            body: "PLAN mode is read-only. Switch to BUILD mode (Tab or /mode build) to write files.",
+        }
+    }
+    let rel = args.str_or("path", "") ?? ""
+    let content = args.str_or("content", "") ?? ""
+    if rel.is_empty() {
+        return ToolOutput { ok: false, summary: "write_file missing path", body: "Missing required argument 'path'." }
+    }
+    let target = match resolve_workspace_path(workspace, rel) {
+        .Ok(p) => p
+        .Err(e) => return ToolOutput { ok: false, summary: "write_file($rel) denied", body: e }
+    }
+    let prev = std.sys.Fs.read_text(target) ?? ""
+    let parent = std.path.parent(target) ?? ""
+    if !parent.is_empty() && parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path, kind } => return ToolOutput {
+                ok: false,
+                summary: "write_file($rel) mkdir failed",
+                body: "Failed to create directory '$path': $kind",
+            }
+        }
+    }
+    try {
+        std.sys.write_text(target, content)?
+    } catch {
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "write_file($rel) failed",
+            body: "Failed to write '$path': $kind",
+        }
+    }
+    let diff = format_inline_diff(rel, prev, content)
+    ToolOutput {
+        ok: true,
+        summary: "write_file($rel) (${content.len()} bytes)",
+        body: diff,
+    }
+}
+
+priv fn run_edit_file(workspace: str, mode: AgentMode, args: std.json.Cursor) -> ToolOutput needs { std.sys.Fs } {
+    if mode == .Plan {
+        return ToolOutput {
+            ok: false,
+            summary: "edit_file blocked in PLAN mode",
+            body: "PLAN mode is read-only. Switch to BUILD mode (Tab or /mode build) to edit files.",
+        }
+    }
+    let rel = args.str_or("path", "") ?? ""
+    let old_text = args.str_or("target", "") ?? ""
+    let new_text = args.str_or("replacement", "") ?? ""
+    let replace_all = args.bool_or("replace_all", false) ?? false
+    if rel.is_empty() || old_text.is_empty() {
+        return ToolOutput {
+            ok: false,
+            summary: "edit_file missing arguments",
+            body: "Arguments 'path' and 'target' are required.",
+        }
+    }
+    let target = match resolve_workspace_path(workspace, rel) {
+        .Ok(p) => p
+        .Err(e) => return ToolOutput { ok: false, summary: "edit_file($rel) denied", body: e }
+    }
+    let current = try {
+        std.sys.Fs.read_text(target)?
+    } catch {
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "edit_file($rel) read failed",
+            body: "Failed to read '$path': $kind",
+        }
+        std.Malformed { .. } => return ToolOutput {
+            ok: false,
+            summary: "edit_file($rel) non-UTF8",
+            body: "File '$rel' is not valid UTF-8 text.",
+        }
+    }
+    let hits = count_occurrences(current, old_text)
+    if hits == 0 {
+        return ToolOutput {
+            ok: false,
+            summary: "edit_file($rel) target not found",
+            body: "Target snippet was not found in '$rel'. Read the file first to verify exact text.",
+        }
+    }
+    if hits > 1 && !replace_all {
+        return ToolOutput {
+            ok: false,
+            summary: "edit_file($rel) ambiguous ($hits matches)",
+            body: "Target snippet matched $hits times in '$rel'. Provide more surrounding context or pass replace_all: true.",
+        }
+    }
+    let updated = current.replace(old_text, new_text)
+    try {
+        std.sys.write_text(target, updated)?
+    } catch {
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "edit_file($rel) write failed",
+            body: "Failed to write '$path': $kind",
+        }
+    }
+    let diff = format_inline_diff(rel, current, updated)
+    ToolOutput {
+        ok: true,
+        summary: "edit_file($rel) ($hits replacement(s))",
+        body: diff,
+    }
+}
+
+priv fn run_delete_file(workspace: str, mode: AgentMode, args: std.json.Cursor) -> ToolOutput needs { std.sys.Fs } {
+    if mode == .Plan {
+        return ToolOutput {
+            ok: false,
+            summary: "delete_file blocked in PLAN mode",
+            body: "PLAN mode is read-only. Switch to BUILD mode (Tab or /mode build) to delete files.",
+        }
+    }
+    let rel = args.str_or("path", "") ?? ""
+    if rel.is_empty() {
+        return ToolOutput { ok: false, summary: "delete_file missing path", body: "Missing required argument 'path'." }
+    }
+    let target = match resolve_workspace_path(workspace, rel) {
+        .Ok(p) => p
+        .Err(e) => return ToolOutput { ok: false, summary: "delete_file($rel) denied", body: e }
+    }
+    try {
+        std.sys.Fs.remove(target)?
+    } catch {
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "delete_file($rel) failed",
+            body: "Failed to delete '$path': $kind",
+        }
+    }
+    ToolOutput {
+        ok: true,
+        summary: "delete_file($rel) removed",
+        body: "Deleted '$rel'.",
+    }
+}
+
+priv fn run_shell_tool(workspace: str, mode: AgentMode, args: std.json.Cursor) -> ToolOutput needs { std.sys.Process } {
+    if mode == .Plan {
+        return ToolOutput {
+            ok: false,
+            summary: "run_command blocked in PLAN mode",
+            body: "PLAN mode is read-only. Switch to BUILD mode (Tab or /mode build) to run shell commands.",
+        }
+    }
+    let script = args.str_or("command", "") ?? ""
+    let timeout_sec = args.u64_or("timeout_sec", 45) ?? 45
+    if script.is_empty() {
+        return ToolOutput { ok: false, summary: "run_command missing command", body: "Missing required argument 'command'." }
+    }
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("powershell.exe")
+        c.args = ["-NoProfile", "-Command", script]
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", script]
+        c
+    }
+    cmd.cwd = workspace.clone()
+    cmd.timeout_ns = (if timeout_sec > 300 { 300 } else { timeout_sec }) * 1_000_000_000
+    let result = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            let code = match output.status {
+                .Code { code } => code.to_u64()
+                _ => 1
+            }
+            let combined = "${output.stdout}${output.stderr}"
+            return ToolOutput {
+                ok: false,
+                summary: "run_command exited $code (${output.elapsed_ms}ms)",
+                body: trunc_output("Exit code: $code\n$combined", 20_000),
+            }
+        }
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "run_command error",
+            body: "Failed to execute '$path': $kind",
+        }
+    }
+    let combined = "${result.stdout}${result.stderr}"
+    ToolOutput {
+        ok: true,
+        summary: "run_command ok (${result.elapsed_ms}ms)",
+        body: if combined.is_empty() { "(command succeeded with no output)" } else { trunc_output(combined, 20_000) },
+    }
+}
+
+priv fn run_git_status(workspace: str, args: std.json.Cursor) -> ToolOutput needs { std.sys.Process } {
+    let show_diff = args.bool_or("show_diff", false) ?? false
+    let st_cmd = std.sys.command("git")
+    st_cmd.args = ["status", "--short", "--branch"]
+    st_cmd.cwd = workspace.clone()
+    st_cmd.timeout_ns = 10_000_000_000
+    let st = try {
+        std.sys.Process.run(st_cmd)?
+    } catch {
+        std.sys.Nonzero { output, .. } => return ToolOutput {
+            ok: false,
+            summary: "git_status failed",
+            body: "${output.stdout}${output.stderr}",
+        }
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "git_status error",
+            body: "Failed to run '$path': $kind",
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(st.stdout)
+    if show_diff {
+        let diff_cmd = std.sys.command("git")
+        diff_cmd.args = ["diff"]
+        diff_cmd.cwd = workspace.clone()
+        diff_cmd.timeout_ns = 10_000_000_000
+        try {
+            let d = std.sys.Process.run(diff_cmd)?
+            if !d.stdout.is_empty() {
+                out.push_str("\n--- git diff ---\n")
+                out.push_str(d.stdout)
+            }
+        } catch {
+            std.sys.Nonzero { output, .. } => {
+                if !output.stdout.is_empty() {
+                    out.push_str("\n--- git diff ---\n")
+                    out.push_str(output.stdout)
+                }
+            }
+            std.sys.IoError { path, kind } => {
+                out.push_str("\n--- git diff unavailable ($path: $kind) ---\n")
+            }
+        }
+    }
+    let body = out.to_str() ?? ""
+    ToolOutput {
+        ok: true,
+        summary: if show_diff { "git_status + diff" } else { "git_status" },
+        body: if body.trim().is_empty() { "(clean git working tree)" } else { trunc_output(body, 20_000) },
+    }
+}
+
+priv fn run_web_fetch(args: std.json.Cursor) -> ToolOutput needs { http.Client } {
+    let url = args.str_or("url", "") ?? ""
+    if url.is_empty() {
+        return ToolOutput { ok: false, summary: "web_fetch missing url", body: "Missing required argument 'url'." }
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return ToolOutput { ok: false, summary: "web_fetch invalid url", body: "URL must start with http:// or https://." }
+    }
+    let req = http.ClientRequest.get(url)
+    let res = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return ToolOutput {
+            ok: false,
+            summary: "web_fetch failed",
+            body: "HTTP fetch failed for '$url': ${err.describe()}",
+        }
+    }
+    let text = res.text() ?? ""
+    let cleaned = if text.contains("<html") || text.contains("<HTML") || text.contains("<body") {
+        html_to_readable_text(text)
+    } else {
+        text
+    }
+    ToolOutput {
+        ok: res.is_ok(),
+        summary: "web_fetch($url) -> HTTP ${res.status}",
+        body: trunc_output(cleaned, 20_000),
+    }
+}
+
+/// Builds a concise preview string for the interactive approval modal.
+pub fn describe_tool_call(call: ToolCall) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(if call.args_json.is_empty() { "{}" } else { call.args_json })
+    let args = std.json.Cursor.new(raw.view_of())
+    if call.name == "run_command" {
+        let cmd = args.str_or("command", "") ?? ""
+        "command: $cmd"
+    } else if call.name == "write_file" || call.name == "edit_file" || call.name == "delete_file" {
+        let p = args.str_or("path", "") ?? ""
+        "path: $p"
+    } else {
+        trunc_output(call.args_json, 120)
+    }
+}
+
+/// Dispatches any of Crimson's 10 coding agent tools.
+pub fn execute_tool(
+    workspace: str,
+    mode: AgentMode,
+    call: ToolCall,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, http.Client } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(if call.args_json.is_empty() { "{}" } else { call.args_json })
+    let args = std.json.Cursor.new(raw.view_of())
+
+    if call.name == "list_files" {
+        run_list_files(workspace, args)
+    } else if call.name == "glob_files" {
+        run_glob_files(workspace, args)
+    } else if call.name == "read_file" {
+        run_read_file(workspace, args)
+    } else if call.name == "search_files" {
+        run_search_files(workspace, args)
+    } else if call.name == "write_file" {
+        run_write_file(workspace, mode, args)
+    } else if call.name == "edit_file" {
+        run_edit_file(workspace, mode, args)
+    } else if call.name == "delete_file" {
+        run_delete_file(workspace, mode, args)
+    } else if call.name == "run_command" {
+        run_shell_tool(workspace, mode, args)
+    } else if call.name == "git_status" {
+        run_git_status(workspace, args)
+    } else if call.name == "web_fetch" {
+        run_web_fetch(args)
+    } else {
+        ToolOutput {
+            ok: false,
+            summary: "unknown tool '${call.name}'",
+            body: "Unknown tool '${call.name}'. Available: list_files, glob_files, read_file, search_files, write_file, edit_file, delete_file, run_command, git_status, web_fetch.",
+        }
+    }
+}
+
+test "tools support regex search glob diff uniqueness check and delete" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig {}) } {
+        let w = execute_tool(".", .Build, ToolCall {
+            id: "1",
+            name: "write_file",
+            args_json: "{\"path\":\"src/app.blood\",\"content\":\"fn alpha() {} \\nfn beta() {}\\nfn alpha() {}\\n\"}",
+        })
+        assert w.ok
+        assert w.body.contains("+fn alpha()")
+
+        let g = execute_tool(".", .Plan, ToolCall {
+            id: "2",
+            name: "glob_files",
+            args_json: "{\"pattern\":\"*.blood\"}",
+        })
+        assert g.ok
+        assert g.body.contains("src/app.blood")
+
+        let re = execute_tool(".", .Plan, ToolCall {
+            id: "3",
+            name: "search_files",
+            args_json: "{\"query\":\"fn [a-z]+\\\\(\",\"is_regex\":true,\"file_pattern\":\"*.blood\"}",
+        })
+        assert re.ok
+        assert re.body.contains("src/app.blood:2:")
+
+        // Ambiguous edit without replace_all must be refused
+        let amb = execute_tool(".", .Build, ToolCall {
+            id: "4",
+            name: "edit_file",
+            args_json: "{\"path\":\"src/app.blood\",\"target\":\"alpha\",\"replacement\":\"gamma\"}",
+        })
+        assert !amb.ok
+        assert amb.summary.contains("ambiguous")
+
+        // Targeted unique edit produces inline diff
+        let ed = execute_tool(".", .Build, ToolCall {
+            id: "5",
+            name: "edit_file",
+            args_json: "{\"path\":\"src/app.blood\",\"target\":\"beta\",\"replacement\":\"delta\"}",
+        })
+        assert ed.ok
+        assert ed.body.contains("-fn beta()")
+        assert ed.body.contains("+fn delta()")
+
+        // @file mention expansion
+        let (expanded, n) = expand_at_file_mentions(".", "review @src/app.blood please")
+        assert n == 1
+        assert expanded.contains("fn delta()")
+
+        // Plan mode blocks delete; Build mode deletes
+        let del_plan = execute_tool(".", .Plan, ToolCall {
+            id: "6",
+            name: "delete_file",
+            args_json: "{\"path\":\"src/app.blood\"}",
+        })
+        assert !del_plan.ok
+
+        let del_ok = execute_tool(".", .Build, ToolCall {
+            id: "7",
+            name: "delete_file",
+            args_json: "{\"path\":\"src/app.blood\"}",
+        })
+        assert del_ok.ok
+    }
+}

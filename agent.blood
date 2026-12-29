@@ -1,0 +1,294 @@
+namespace crimson
+
+/// Work item dispatched from the TUI to the background agent worker.
+pub struct AgentRequest {
+    pub request_id: u64
+    pub session_id: i64
+    pub cfg: Config
+    pub workspace_ctx: str
+    pub git_branch: str
+    pub history: Vec<ChatMessage>
+}
+
+/// Jobs handled by Crimson's background worker task (LLM turns + OAuth PKCE/Device logins).
+pub enum WorkerJob {
+    Chat { req: AgentRequest }
+    OAuthLogin { request_id: u64, ocfg: OAuthProviderConfig, auth_path: str }
+}
+
+/// Unified message type for `tui.Runtime<AppMsg>` (UI clicks + background agent + OAuth events).
+@derive(Eq)
+pub enum AppMsg {
+    NewSession
+    SelectSession { id: i64 }
+    DeleteActiveSession
+    ToggleMode
+    ToggleApproval
+    ToggleThinking
+    ToggleExpandTools
+    ToggleSidebar
+    OpenPalette
+    ClosePalette
+    OpenFilePicker
+    CloseFilePicker
+    CompactSession
+    ExportSession
+    SaveConfig
+    StartOAuthLogin { provider: str }
+    ShowAuthStatus
+    LogoutOAuth { provider: str }
+    ClearChat
+    RunPreset { preset: str }
+    ApproveTool { approved: bool }
+    CancelRequest
+    QuitApp
+    StreamDelta { request_id: u64, text: str }
+    ThinkingDelta { request_id: u64, text: str }
+    UsageUpdate { request_id: u64, session_id: i64, usage: TokenUsage }
+    AssistantToolTurn { request_id: u64, session_id: i64, text: str, thinking: str, tool_calls_json: str }
+    ApprovalNeeded { request_id: u64, name: str, preview: str }
+    ToolStarted { request_id: u64, name: str, summary: str }
+    ToolFinished { request_id: u64, session_id: i64, name: str, call_id: str, ok: bool, summary: str, output: str }
+    TurnDone { request_id: u64, session_id: i64, final_text: str, final_thinking: str }
+    TurnCancelled { request_id: u64, session_id: i64 }
+    TurnError { request_id: u64, session_id: i64, error: str }
+    OAuthPrompt { request_id: u64, info: OAuthPromptInfo }
+    OAuthSuccess { request_id: u64, profile: AuthProfile }
+    OAuthError { request_id: u64, error: str }
+}
+
+priv fn emit_msg(tx: std.sync.Channel<AppMsg>, waker: terminal.Waker, move msg: AppMsg) needs { terminal.TermWakeSys } {
+    let _ = tx.send(move msg)
+    let _ = waker.wake()
+}
+
+priv fn is_cancelled(cancel_flag: Shared<Atomic<u64>>, rid: u64) -> bool {
+    Shared.with(cancel_flag, { a => a.load(.SeqCst) == rid })
+}
+
+/// Executes one full multi-turn agentic loop with automatic OAuth refresh, streaming, thinking, cancellation, and tool approval.
+pub fn run_agent_request(
+    req: AgentRequest,
+    tx: std.sync.Channel<AppMsg>,
+    approval_ch: std.sync.Channel<bool>,
+    cancel_flag: Shared<Atomic<u64>>,
+    waker: terminal.Waker,
+) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let working_cfg = req.cfg.clone()
+    let working_history = req.history.clone()
+    let rid = req.request_id
+    let sid = req.session_id
+    let max_turns = if working_cfg.max_tool_turns == 0 { 1 } else { working_cfg.max_tool_turns }
+
+    // Transparently refresh OAuth access token if near expiry
+    if ensure_fresh_config_auth(mut working_cfg) is .Err(refresh_err) {
+        emit_msg(tx, waker, .TurnError {
+            request_id: rid,
+            session_id: sid,
+            error: "OAuth token refresh failed: $refresh_err (try /login ${working_cfg.auth_profile})",
+        })
+        return
+    }
+
+    for turn_idx in 0..max_turns {
+        if is_cancelled(cancel_flag, rid) {
+            emit_msg(tx, waker, .TurnCancelled { request_id: rid, session_id: sid })
+            return
+        }
+
+        let turn_res = stream_llm_turn(
+            working_cfg,
+            working_history,
+            req.workspace_ctx,
+            req.git_branch,
+            { delta => emit_msg(tx, waker, .StreamDelta { request_id: rid, text: delta.clone() }) },
+            { thought => emit_msg(tx, waker, .ThinkingDelta { request_id: rid, text: thought.clone() }) },
+            { => is_cancelled(cancel_flag, rid) },
+        )
+
+        let turn = match turn_res {
+            .Ok(t) => t
+            .Err(err) => {
+                if is_cancelled(cancel_flag, rid) {
+                    emit_msg(tx, waker, .TurnCancelled { request_id: rid, session_id: sid })
+                } else {
+                    emit_msg(tx, waker, .TurnError { request_id: rid, session_id: sid, error: err })
+                }
+                return
+            }
+        }
+
+        if turn.usage.total_tokens > 0 || turn.usage.prompt_tokens > 0 || turn.usage.completion_tokens > 0 {
+            emit_msg(tx, waker, .UsageUpdate {
+                request_id: rid,
+                session_id: sid,
+                usage: turn.usage,
+            })
+        }
+
+        if turn.cancelled || is_cancelled(cancel_flag, rid) {
+            emit_msg(tx, waker, .TurnCancelled { request_id: rid, session_id: sid })
+            return
+        }
+
+        if turn.tool_calls.is_empty() {
+            emit_msg(tx, waker, .TurnDone {
+                request_id: rid,
+                session_id: sid,
+                final_text: turn.text.clone(),
+                final_thinking: turn.thinking.clone(),
+            })
+            return
+        }
+
+        let calls_json = encode_tool_calls_json(turn.tool_calls)
+        working_history.push(ChatMessage {
+            session_id: sid,
+            role: .Assistant,
+            content: turn.text.clone(),
+            thinking: turn.thinking.clone(),
+            tool_calls_json: calls_json.clone(),
+        })
+        emit_msg(tx, waker, .AssistantToolTurn {
+            request_id: rid,
+            session_id: sid,
+            text: turn.text.clone(),
+            thinking: turn.thinking.clone(),
+            tool_calls_json: calls_json,
+        })
+
+        for tc in turn.tool_calls {
+            if is_cancelled(cancel_flag, rid) {
+                emit_msg(tx, waker, .TurnCancelled { request_id: rid, session_id: sid })
+                return
+            }
+
+            let approved = if !working_cfg.auto_approve && working_cfg.mode == .Build && is_mutating_tool(tc.name) {
+                emit_msg(tx, waker, .ApprovalNeeded {
+                    request_id: rid,
+                    name: tc.name.clone(),
+                    preview: describe_tool_call(tc),
+                })
+                try {
+                    approval_ch.recv()?
+                } catch {
+                    std.sync.ChannelClosed {} => false
+                }
+            } else {
+                true
+            }
+
+            if is_cancelled(cancel_flag, rid) {
+                emit_msg(tx, waker, .TurnCancelled { request_id: rid, session_id: sid })
+                return
+            }
+
+            let out = if !approved {
+                ToolOutput {
+                    ok: false,
+                    summary: "${tc.name} denied by user",
+                    body: "User declined permission to run '${tc.name}'. Ask for a different approach or explain why it is needed.",
+                }
+            } else {
+                emit_msg(tx, waker, .ToolStarted {
+                    request_id: rid,
+                    name: tc.name.clone(),
+                    summary: "running ${tc.name}...",
+                })
+                execute_tool(working_cfg.workspace, working_cfg.mode, tc)
+            }
+
+            emit_msg(tx, waker, .ToolFinished {
+                request_id: rid,
+                session_id: sid,
+                name: tc.name.clone(),
+                call_id: tc.id.clone(),
+                ok: out.ok,
+                summary: out.summary.clone(),
+                output: out.body.clone(),
+            })
+            working_history.push(ChatMessage {
+                session_id: sid,
+                role: .Tool,
+                content: out.body.clone(),
+                tool_name: tc.name.clone(),
+                tool_call_id: tc.id.clone(),
+            })
+        }
+
+        if turn_idx + 1 >= max_turns {
+            emit_msg(tx, waker, .TurnDone {
+                request_id: rid,
+                session_id: sid,
+                final_text: "(Reached max tool turns: $max_turns)",
+                final_thinking: "",
+            })
+            return
+        }
+    }
+}
+
+priv fn run_oauth_job(
+    rid: u64,
+    ocfg: OAuthProviderConfig,
+    auth_path: str,
+    tx: std.sync.Channel<AppMsg>,
+    cancel_flag: Shared<Atomic<u64>>,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Fs,
+    std.tasks.Tasks,
+    http.Client,
+    terminal.TermWakeSys,
+} {
+    let res = run_oauth_login(
+        ocfg,
+        { info => emit_msg(tx, waker, .OAuthPrompt { request_id: rid, info: info.clone() }) },
+        { => is_cancelled(cancel_flag, rid) },
+    )
+    match res {
+        .Ok(profile) => {
+            let profiles = load_auth_store(auth_path)
+            upsert_auth_profile(mut profiles, profile.clone())
+            let _ = save_auth_store(auth_path, profiles)
+            emit_msg(tx, waker, .OAuthSuccess { request_id: rid, profile })
+        }
+        .Err(err) => {
+            emit_msg(tx, waker, .OAuthError { request_id: rid, error: err })
+        }
+    }
+}
+
+/// Long-lived worker loop executed inside `fork { ... }` alongside `tui.run`.
+pub fn agent_worker_loop(
+    job_ch: std.sync.Channel<WorkerJob>,
+    tx_ch: std.sync.Channel<AppMsg>,
+    approval_ch: std.sync.Channel<bool>,
+    cancel_flag: Shared<Atomic<u64>>,
+    waker: terminal.Waker,
+) needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    loop {
+        let job = try {
+            job_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match job {
+            .Chat { req } => run_agent_request(req, tx_ch, approval_ch, cancel_flag, waker)
+            .OAuthLogin { request_id, ocfg, auth_path } => run_oauth_job(request_id, ocfg, auth_path, tx_ch, cancel_flag, waker)
+        }
+    }
+}

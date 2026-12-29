@@ -1,0 +1,15 @@
+.blood/
+.crimson/
+target/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.db
+*.db-wal
+*.db-shm
+crimson-session.md
+/crimson

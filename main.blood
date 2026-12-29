@@ -1,0 +1,268 @@
+namespace crimson
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        err => std.sys.Stdio.eprintln("crimson: stdout error: $err")
+    }
+}
+
+priv fn run_cli_auth_login(
+    mut cfg: Config,
+    provider: str,
+    client_id: str,
+    client_secret: str,
+) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let ocfg = match resolve_oauth_provider(OAuthLookup {
+        provider: provider.clone(),
+        clients_path: cfg.oauth_clients_path.clone(),
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+    }) {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Stdio.eprintln("crimson auth login: $e")
+            return 1u8
+        }
+    }
+    print_out("Starting OAuth login for '${ocfg.name}'...\n")
+    let res = run_oauth_login(
+        ocfg,
+        { info =>
+            print_out("${info.message}\n")
+            if !info.user_code.is_empty() {
+                print_out("Verification code: ${info.user_code}\n")
+            }
+            if !info.auth_url.is_empty() {
+                print_out("Open URL: ${info.auth_url}\n")
+            }
+        },
+        { => false },
+    )
+    match res {
+        .Ok(profile) => {
+            let profiles = load_auth_store(cfg.auth_path)
+            upsert_auth_profile(mut profiles, profile.clone())
+            match save_auth_store(cfg.auth_path, profiles) {
+                .Ok(_) => ()
+                .Err(e) => std.sys.Stdio.eprintln("crimson auth login: warning saving store: $e")
+            }
+            apply_auth_profile_to_config(mut cfg, profile)
+            let _ = save_config_file(cfg)
+            print_out("Signed in to '${profile.name}' (${auth_kind_to_str(profile.auth_kind)}). Credentials saved to ${cfg.auth_path}\n")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("crimson auth login failed: $e")
+            1u8
+        }
+    }
+}
+
+priv fn run_tui_with_db(mut state: AppState) -> u8 needs {
+    std.sys.Host,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.tasks.Tasks,
+    terminal.HostSys,
+    terminal.TermWakeSys,
+    terminal.TermWakeCtlSys,
+    http.Client,
+    sql.Db,
+} {
+    state.git_branch = detect_git_branch(state.cfg.workspace)
+    state.workspace_ctx = discover_workspace_context(state.cfg.workspace)
+    state.workspace_files = collect_workspace_files(state.cfg.workspace, 500)
+    init_app_sessions(mut state)
+
+    let config = tui.RunConfig { title: "crimson", alt_screen: true, mouse: true }
+    let rt = tui.Runtime.new<AppMsg>(120, 34, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+
+    let tx_ch = std.sync.Channel.new<AppMsg>(256)
+    defer std.sync.Channel.release(tx_ch)
+    let job_ch = std.sync.Channel.new<WorkerJob>(16)
+    defer std.sync.Channel.release(job_ch)
+    let approval_ch = std.sync.Channel.new<bool>(8)
+    defer std.sync.Channel.release(approval_ch)
+    let cancel_flag = Shared.new_atomic<u64>(0u64)
+    defer Shared.release_atomic(move cancel_flag)
+
+    let status: i32 = 0
+    scope {
+        let worker = fork {
+            let worker_cancel = cancel_flag.share()
+            defer Shared.release_atomic(move worker_cancel)
+            agent_worker_loop(job_ch, tx_ch, approval_ch, worker_cancel, waker)
+        }
+
+        // Automatically start browser OAuth PKCE on unauthenticated startup
+        if should_auto_oauth(state.cfg) is .Some(auto_prov) {
+            let resolved = resolve_oauth_provider(OAuthLookup {
+                provider: auto_prov.clone(),
+                clients_path: state.cfg.oauth_clients_path.clone(),
+            })
+            let chosen: Option<OAuthProviderConfig> = match resolved {
+                .Ok(c) => .Some(c)
+                .Err(_) => {
+                    // Fallback to zero-config OpenRouter PKCE if Google Client ID isn't configured yet
+                    match resolve_oauth_provider(OAuthLookup {
+                        provider: "openrouter",
+                        clients_path: state.cfg.oauth_clients_path.clone(),
+                    }) {
+                        .Ok(or_cfg) => .Some(or_cfg)
+                        .Err(_) => .None
+                    }
+                }
+            }
+            if chosen is .Some(ocfg) {
+                let rid = state.next_request_id
+                state.next_request_id += 1
+                state.oauth_request_id = rid
+                state.status_activity = "oauth login..."
+                state.oauth_prompt = .Some(OAuthPromptInfo {
+                    provider_name: ocfg.name.clone(),
+                    auth_url: "",
+                    user_code: "",
+                    message: "Opening your browser to sign in with ${ocfg.name}...",
+                })
+                let _ = job_ch.send(.OAuthLogin {
+                    request_id: rid,
+                    ocfg,
+                    auth_path: state.cfg.auth_path.clone(),
+                })
+            }
+        }
+
+        status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            tx_ch,
+            { s, mut v => draw_app(s, mut v) },
+            { mut s, move msg => handle_app_msg(
+                mut s,
+                move msg,
+                { move job => let _ = job_ch.send(move job) },
+                { approved => let _ = approval_ch.send(approved) },
+                { rid => Shared.with(cancel_flag, { a => a.store(rid, .SeqCst) }) },
+            ) },
+            { mut s, ev, raw => handle_app_event(
+                mut s,
+                ev,
+                raw,
+                { move job => let _ = job_ch.send(move job) },
+                { approved => let _ = approval_ch.send(approved) },
+                { rid => Shared.with(cancel_flag, { a => a.store(rid, .SeqCst) }) },
+            ) },
+        )
+        let stop_id = if state.oauth_request_id > 0 { state.oauth_request_id } else { state.active_request_id }
+        Shared.with(cancel_flag, { a => a.store(stop_id, .SeqCst) })
+        std.sync.Channel.close(approval_ch)
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    if status == 0 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        terminal.HostSys,
+        terminal.TermWakeSys,
+        terminal.TermWakeCtlSys,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+    } {
+        let cfg = load_config_from_env()
+        let action = apply_cli_args(mut cfg, std.os.args())
+        match action {
+            .ShowHelp => {
+                print_out(help_text())
+                return 0u8
+            }
+            .ShowVersion => {
+                print_out("crimson 0.2.0 (pure Blood + OAuth 2.0 PKCE)\n")
+                return 0u8
+            }
+            .AuthLogin { provider, client_id, client_secret } => {
+                return run_cli_auth_login(mut cfg, provider, client_id, client_secret)
+            }
+            .AuthStatus => {
+                let profiles = load_auth_store(cfg.auth_path)
+                let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+                print_out(format_auth_status(profiles, now_s))
+                return 0u8
+            }
+            .AuthLogout { provider } => {
+                let profiles = load_auth_store(cfg.auth_path)
+                if remove_auth_profile(mut profiles, provider) {
+                    let _ = save_auth_store(cfg.auth_path, profiles)
+                    print_out("Signed out of '$provider'.\n")
+                } else {
+                    print_out("No saved OAuth account matched '$provider'.\n")
+                }
+                return 0u8
+            }
+            .AuthRefresh { provider } => {
+                let profiles = load_auth_store(cfg.auth_path)
+                let .Some(prof) = find_auth_profile(profiles, provider) else {
+                    std.sys.Stdio.eprintln("crimson auth refresh: no saved profile '$provider'")
+                    return 1u8
+                }
+                let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+                match refresh_oauth_profile(prof, now_s) {
+                    .Ok(updated) => {
+                        upsert_auth_profile(mut profiles, updated)
+                        let _ = save_auth_store(cfg.auth_path, profiles)
+                        print_out("Refreshed OAuth token for '$provider'.\n")
+                        return 0u8
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("crimson auth refresh failed: $e")
+                        return 1u8
+                    }
+                }
+            }
+            .RunTui => ()
+        }
+
+        let db_path = cfg.db_path.clone()
+        let state = AppState.new(cfg)
+
+        try {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                run_tui_with_db(mut state)
+            }
+        } catch {
+            err => {
+                state.notice = "SQLite file fallback to memory: $err"
+                try {
+                    provide { sql.sqlite.Memory } {
+                        run_tui_with_db(mut state)
+                    }
+                } catch {
+                    mem_err => {
+                        std.sys.Stdio.eprintln("crimson: failed to initialize session store: $mem_err")
+                        1u8
+                    }
+                }
+            }
+        }
+    }
+}

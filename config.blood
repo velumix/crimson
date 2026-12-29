@@ -1,0 +1,501 @@
+namespace crimson
+
+/// Supported LLM API providers.
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    OpenAiCompat
+    Gemini
+}
+
+/// OpenCode-style agent operating mode.
+/// `Plan` allows read-only workspace tools; `Build` enables file edits and shell commands.
+@derive(Copy, Eq, Show)
+pub enum AgentMode {
+    Build
+    Plan
+}
+
+/// Runtime configuration for Crimson.
+@derive(Eq)
+pub struct Config {
+    pub provider: Provider = .OpenAiCompat
+    pub base_url: str = "http://localhost:11434/v1"
+    pub model: str = "qwen2.5-coder:7b"
+    pub api_key: str = ""
+    pub auth_kind: AuthKind = .ApiKey
+    pub auth_profile: str = ""
+    pub workspace: str = "."
+    pub db_path: str = ".crimson/sessions.db"
+    pub config_path: str = ".crimson/config.json"
+    pub auth_path: str = ".crimson/auth.json"
+    pub oauth_clients_path: str = ".crimson/oauth_clients.json"
+    pub mode: AgentMode = .Build
+    pub auto_approve: bool = true
+    pub auto_login: bool = true
+    pub explicit_local: bool = false
+    pub show_thinking: bool = true
+    pub expand_tools: bool = false
+    pub max_tool_turns: u64 = 16
+}
+
+pub fn provider_label(p: Provider) -> str {
+    match p {
+        .OpenAiCompat => "openai-compat"
+        .Gemini => "gemini"
+    }
+}
+
+pub fn parse_provider(name: str) -> Option<Provider> {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "gemini" || lower == "google" {
+        .Some(.Gemini)
+    } else if lower == "openai" || lower == "openai-compat" || lower == "ollama" || lower == "openrouter" || lower == "lmstudio" || lower == "local" {
+        .Some(.OpenAiCompat)
+    } else {
+        .None
+    }
+}
+
+pub fn mode_label(m: AgentMode) -> str {
+    match m {
+        .Build => "BUILD"
+        .Plan => "PLAN"
+    }
+}
+
+pub fn toggle_mode(m: AgentMode) -> AgentMode {
+    match m {
+        .Build => .Plan
+        .Plan => .Build
+    }
+}
+
+pub fn approval_label(auto_approve: bool) -> str {
+    if auto_approve { "AUTO" } else { "ASK" }
+}
+
+/// Applies a named provider preset (ollama, lmstudio, openai, openrouter, gemini).
+pub fn apply_provider_preset(mut cfg: Config, preset: str) -> bool {
+    let p = std.text.ascii_lower_str(preset.trim())
+    if p == "ollama" || p == "local" {
+        cfg.provider = .OpenAiCompat
+        cfg.base_url = "http://localhost:11434/v1"
+        cfg.model = "qwen2.5-coder:7b"
+        cfg.explicit_local = true
+        true
+    } else if p == "lmstudio" {
+        cfg.provider = .OpenAiCompat
+        cfg.base_url = "http://localhost:1234/v1"
+        cfg.model = "local-model"
+        cfg.explicit_local = true
+        true
+    } else if p == "openai" {
+        cfg.provider = .OpenAiCompat
+        cfg.base_url = "https://api.openai.com/v1"
+        cfg.model = "gpt-4o-mini"
+        cfg.explicit_local = false
+        true
+    } else if p == "openrouter" {
+        cfg.provider = .OpenAiCompat
+        cfg.base_url = "https://openrouter.ai/api/v1"
+        cfg.model = "anthropic/claude-sonnet-4"
+        cfg.explicit_local = false
+        true
+    } else if p == "gemini" || p == "google" {
+        cfg.provider = .Gemini
+        cfg.base_url = "https://generativelanguage.googleapis.com/v1beta"
+        cfg.model = "gemini-2.5-flash"
+        cfg.explicit_local = false
+        true
+    } else {
+        false
+    }
+}
+
+/// Loads saved user preferences from `.crimson/config.json` (API keys stay in env vars unless saved).
+pub fn load_saved_config(mut cfg: Config) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(cfg.config_path) ?? ""
+    if text.is_empty() { return }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(text)
+    let root = std.json.Cursor.new(buf.view_of())
+
+    let prov = root.str_or("provider", "") ?? ""
+    if parse_provider(prov) is .Some(p) {
+        cfg.provider = p
+    }
+    let url = root.str_or("base_url", "") ?? ""
+    if !url.is_empty() { cfg.base_url = url }
+    let model = root.str_or("model", "") ?? ""
+    if !model.is_empty() { cfg.model = model }
+    let mode_s = std.text.ascii_lower_str(root.str_or("mode", "") ?? "")
+    if mode_s == "plan" {
+        cfg.mode = .Plan
+    } else if mode_s == "build" {
+        cfg.mode = .Build
+    }
+    cfg.auto_approve = root.bool_or("auto_approve", cfg.auto_approve) ?? cfg.auto_approve
+    cfg.show_thinking = root.bool_or("show_thinking", cfg.show_thinking) ?? cfg.show_thinking
+    cfg.expand_tools = root.bool_or("expand_tools", cfg.expand_tools) ?? cfg.expand_tools
+    cfg.max_tool_turns = root.u64_or("max_tool_turns", cfg.max_tool_turns) ?? cfg.max_tool_turns
+}
+
+/// Saves non-secret runtime settings to `.crimson/config.json`.
+pub fn save_config_file(cfg: Config) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(cfg.config_path) ?? ""
+    if !parent.is_empty() && parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("Failed to create '$path': $kind")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"provider\": ")
+    std.json.push_str(mut out, provider_label(cfg.provider))
+    out.push_str(",\n  \"base_url\": ")
+    std.json.push_str(mut out, cfg.base_url)
+    out.push_str(",\n  \"model\": ")
+    std.json.push_str(mut out, cfg.model)
+    out.push_str(",\n  \"mode\": ")
+    std.json.push_str(mut out, std.text.ascii_lower_str(mode_label(cfg.mode)))
+    out.push_str(",\n  \"auto_approve\": ")
+    out.push_str(if cfg.auto_approve { "true" } else { "false" })
+    out.push_str(",\n  \"show_thinking\": ")
+    out.push_str(if cfg.show_thinking { "true" } else { "false" })
+    out.push_str(",\n  \"expand_tools\": ")
+    out.push_str(if cfg.expand_tools { "true" } else { "false" })
+    out.push_str(",\n  \"max_tool_turns\": ")
+    out.push_u64(cfg.max_tool_turns)
+    out.push_str("\n}\n")
+
+    let content = out.to_str() ?? "{}"
+    try {
+        std.sys.write_text(cfg.config_path, content)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to write '$path': $kind")
+    }
+    .Ok(())
+}
+
+/// Loads saved config first, then overlays environment variables.
+pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let cfg = Config {}
+    load_saved_config(mut cfg)
+
+    let env_provider = std.sys.Env.var("CRIMSON_PROVIDER") ?? ""
+    let env_base = std.sys.Env.var("CRIMSON_BASE_URL") ?? ""
+    let env_model = std.sys.Env.var("CRIMSON_MODEL") ?? ""
+    let env_key = std.sys.Env.var("CRIMSON_API_KEY") ?? ""
+    let gemini_key = std.sys.Env.var("GEMINI_API_KEY") ?? ""
+    let openai_key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
+    let openrouter_key = std.sys.Env.var("OPENROUTER_API_KEY") ?? ""
+
+    if !env_provider.is_empty() {
+        let _ = apply_provider_preset(mut cfg, env_provider)
+    } else if !gemini_key.is_empty() && openai_key.is_empty() && openrouter_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+        let _ = apply_provider_preset(mut cfg, "gemini")
+    } else if !openrouter_key.is_empty() && openai_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+        let _ = apply_provider_preset(mut cfg, "openrouter")
+    } else if !openai_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+        let _ = apply_provider_preset(mut cfg, "openai")
+    }
+
+    if !env_base.is_empty() {
+        cfg.base_url = env_base
+    }
+    if !env_model.is_empty() {
+        cfg.model = env_model
+    }
+
+    if !env_key.is_empty() {
+        cfg.api_key = env_key
+        cfg.auth_kind = .ApiKey
+    } else {
+        match cfg.provider {
+            .Gemini => {
+                if !gemini_key.is_empty() {
+                    cfg.api_key = gemini_key
+                    cfg.auth_kind = .ApiKey
+                }
+            }
+            .OpenAiCompat => {
+                if cfg.base_url.contains("openrouter.ai") && !openrouter_key.is_empty() {
+                    cfg.api_key = openrouter_key
+                    cfg.auth_kind = .ApiKey
+                } else if !openai_key.is_empty() {
+                    cfg.api_key = openai_key
+                    cfg.auth_kind = .ApiKey
+                } else if !openrouter_key.is_empty() {
+                    cfg.api_key = openrouter_key
+                    cfg.auth_kind = .ApiKey
+                }
+            }
+        }
+    }
+
+    // Load saved OAuth credentials from .crimson/auth.json when no explicit env API key is set
+    if cfg.api_key.is_empty() {
+        let saved_auth = load_auth_store(cfg.auth_path)
+        if !saved_auth.is_empty() {
+            let matched: Option<AuthProfile> = match cfg.provider {
+                .Gemini => find_auth_profile(saved_auth, "google")
+                .OpenAiCompat => {
+                    if cfg.base_url.contains("openrouter.ai") {
+                        find_auth_profile(saved_auth, "openrouter")
+                    } else if cfg.base_url == "http://localhost:11434/v1" {
+                        .Some(saved_auth[0].clone())
+                    } else {
+                        find_auth_profile(saved_auth, "custom")
+                    }
+                }
+            }
+            if matched is .Some(prof) {
+                apply_auth_profile_to_config(mut cfg, prof)
+            }
+        }
+    }
+
+    cfg
+}
+
+/// Detects the active Git branch in `workspace` (or `""` if not a Git repo).
+pub fn detect_git_branch(workspace: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["rev-parse", "--abbrev-ref", "HEAD"]
+    cmd.cwd = workspace.clone()
+    cmd.timeout_ns = 2_000_000_000
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => return ""
+    }
+    out.stdout.trim()
+}
+
+/// Collects project instruction files (`CRIMSON.md`, `AGENTS.md`, `CLAUDE.md`) and top-level layout.
+pub fn discover_workspace_context(workspace: str) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let entries = std.sys.Fs.list(workspace) ?? []
+    if !entries.is_empty() {
+        out.push_str("Top-level entries: ")
+        let shown: u64 = 0
+        for e in entries {
+            if e.name == ".git" || e.name == ".crimson" || e.name == "target" || e.name == "node_modules" { continue }
+            if shown > 0 { out.push_str(", ") }
+            out.push_str(e.name)
+            match e.kind {
+                .Dir => out.push_byte('/')
+                _ => ()
+            }
+            shown += 1
+            if shown >= 30 {
+                out.push_str(", ...")
+                break
+            }
+        }
+        out.push_byte('\n')
+    }
+
+    let doc_names: Vec<str> = ["CRIMSON.md", "AGENTS.md", "CLAUDE.md"]
+    for name in doc_names {
+        let p = if workspace == "." || workspace.is_empty() { name.clone() } else { std.path.join(workspace, name) }
+        let text = std.sys.Fs.read_text(p) ?? ""
+        if !text.is_empty() {
+            out.push_str("\n--- Project instructions (${name}) ---\n")
+            if text.len() > 3500 {
+                let cut = text.floor_char_boundary(3500)
+                let head: view str = text[0..cut]
+                out.push_str(head.to_owned())
+                out.push_str("\n... [truncated]\n")
+            } else {
+                out.push_str(text)
+                out.push_byte('\n')
+            }
+            break
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+/// CLI parse result for `crimson`.
+@derive(Eq)
+pub enum CliAction {
+    RunTui
+    ShowHelp
+    ShowVersion
+    AuthLogin { provider: str, client_id: str, client_secret: str }
+    AuthStatus
+    AuthLogout { provider: str }
+    AuthRefresh { provider: str }
+}
+
+/// Applies command-line flags onto `cfg`.
+pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
+    if !args.is_empty() && args[0] == "auth" {
+        if args.len() < 2 {
+            return .AuthStatus
+        }
+        let sub = std.text.ascii_lower_str(args[1])
+        if sub == "status" {
+            return .AuthStatus
+        } else if sub == "logout" {
+            let target = if args.len() >= 3 { args[2].clone() } else { "all" }
+            return .AuthLogout { provider: target }
+        } else if sub == "refresh" {
+            let target = if args.len() >= 3 { args[2].clone() } else { "google" }
+            return .AuthRefresh { provider: target }
+        } else if sub == "login" {
+            let prov: str = "openrouter"
+            let cid: str = ""
+            let csec: str = ""
+            let j: u64 = 2
+            while j < args.len() {
+                if args[j] == "--client-id" && j + 1 < args.len() {
+                    j += 1
+                    cid = args[j].clone()
+                } else if args[j] == "--client-secret" && j + 1 < args.len() {
+                    j += 1
+                    csec = args[j].clone()
+                } else if !args[j].starts_with("-") {
+                    prov = args[j].clone()
+                }
+                j += 1
+            }
+            return .AuthLogin { provider: prov, client_id: cid, client_secret: csec }
+        }
+        return .ShowHelp
+    }
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .ShowHelp
+        } else if a == "-v" || a == "--version" {
+            return .ShowVersion
+        } else if a == "--plan" {
+            cfg.mode = .Plan
+        } else if a == "--build" {
+            cfg.mode = .Build
+        } else if a == "--ask" {
+            cfg.auto_approve = false
+        } else if a == "--auto" {
+            cfg.auto_approve = true
+        } else if a == "--no-auto-login" {
+            cfg.auto_login = false
+        } else if a == "--provider" && i + 1 < args.len() {
+            i += 1
+            let _ = apply_provider_preset(mut cfg, args[i])
+        } else if a == "--model" && i + 1 < args.len() {
+            i += 1
+            cfg.model = args[i].clone()
+        } else if a == "--base-url" && i + 1 < args.len() {
+            i += 1
+            cfg.base_url = args[i].clone()
+        } else if a == "--workspace" && i + 1 < args.len() {
+            i += 1
+            cfg.workspace = args[i].clone()
+        } else if a == "--db" && i + 1 < args.len() {
+            i += 1
+            cfg.db_path = args[i].clone()
+        }
+        i += 1
+    }
+    .RunTui
+}
+
+pub fn help_text() -> str {
+    """
+crimson 0.2.0 - Pure-Blood OpenCode-style AI coding agent TUI
+
+Usage:
+  crimson [options]
+  crimson auth login [openrouter|google|custom] [--client-id ID] [--client-secret SECRET]
+  crimson auth status
+  crimson auth refresh [provider]
+  crimson auth logout [provider|all]
+
+Options:
+  --provider <preset>   ollama | lmstudio | openai | openrouter | gemini
+  --model <name>        Model ID (e.g. qwen2.5-coder:7b, gpt-4o-mini, gemini-2.5-flash)
+  --base-url <url>      Override API base URL
+  --workspace <dir>     Working directory for agent tools (default: .)
+  --db <path>           SQLite session database path (default: .crimson/sessions.db)
+  --plan                Start in read-only PLAN mode
+  --build               Start in full BUILD mode (default)
+  --ask                 Require interactive approval before mutating tools
+  --auto                Auto-approve tools (default)
+  --no-auto-login       Skip automatic browser OAuth on unauthenticated startup
+  -v, --version         Print version
+  -h, --help            Print this help
+
+Environment variables:
+  CRIMSON_PROVIDER             Default provider preset
+  CRIMSON_BASE_URL             Custom base URL
+  CRIMSON_MODEL                Default model name
+  CRIMSON_API_KEY              API key override
+  CRIMSON_GOOGLE_CLIENT_ID     Google OAuth 2.0 Desktop Client ID (for Gemini OAuth)
+  CRIMSON_GOOGLE_CLIENT_SECRET Google OAuth Client Secret (optional)
+  CRIMSON_OAUTH_AUTH_URL       Custom OAuth 2.0 authorize endpoint
+  CRIMSON_OAUTH_TOKEN_URL      Custom OAuth 2.0 token endpoint
+  CRIMSON_OAUTH_DEVICE_URL     Custom RFC 8628 device authorization endpoint
+  CRIMSON_OAUTH_CLIENT_ID      Custom OAuth 2.0 client ID
+  GEMINI_API_KEY               Google Gemini API key
+  OPENAI_API_KEY               OpenAI API key
+  OPENROUTER_API_KEY           OpenRouter API key
+"""
+}
+
+/// Returns the OAuth provider to launch automatically in the browser on startup, if unauthenticated.
+pub fn should_auto_oauth(cfg: Config) -> Option<str> {
+    if !cfg.auto_login || cfg.explicit_local {
+        return .None
+    }
+    if !cfg.api_key.is_empty() || !cfg.auth_profile.is_empty() {
+        return .None
+    }
+    match cfg.provider {
+        .Gemini => .Some("google")
+        .OpenAiCompat => .Some("openrouter")
+    }
+}
+
+test "provider presets cli flags and config persistence work" {
+    provide { std.sys.MemFs } {
+        let fresh = Config {}
+        assert should_auto_oauth(fresh) == .Some("openrouter")
+
+        let local_cfg = Config {}
+        let _ = apply_provider_preset(mut local_cfg, "ollama")
+        assert should_auto_oauth(local_cfg) == .None
+
+        let no_auto = Config {}
+        let _ = apply_cli_args(mut no_auto, ["--no-auto-login"])
+        assert should_auto_oauth(no_auto) == .None
+
+        let cfg = Config {}
+        assert apply_provider_preset(mut cfg, "gemini")
+        assert cfg.provider == .Gemini
+        assert cfg.model == "gemini-2.5-flash"
+        assert should_auto_oauth(cfg) == .Some("google")
+
+        let action = apply_cli_args(mut cfg, ["--model", "gemini-2.5-pro", "--plan", "--ask", "--workspace", "src"])
+        assert action == .RunTui
+        assert cfg.model == "gemini-2.5-pro"
+        assert cfg.mode == .Plan
+        assert !cfg.auto_approve
+        assert cfg.workspace == "src"
+
+        let saved = save_config_file(cfg)
+        assert saved is .Ok(_)
+
+        let loaded = Config {}
+        load_saved_config(mut loaded)
+        assert loaded.provider == .Gemini
+        assert loaded.model == "gemini-2.5-pro"
+        assert loaded.mode == .Plan
+        assert !loaded.auto_approve
+    }
+}
