@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crimson — 100% Pure-Blood AI Coding Agent TUI</title>
+  <meta name="description" content="Crimson is an OpenCode-style AI coding agent TUI written 100% in Blood. Native binary, zero GC, automatic OAuth 2.0 PKCE, 10 workspace tools, syntax highlighting, inline diffs, and SQLite sessions.">
+  <meta name="theme-color" content="#0c0c11">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark">◆</span>
+        <span class="brand-name">CRIMSON</span>
+        <span class="version-pill">v0.2.0</span>
+      </a>
+      <nav class="topnav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#oauth">OAuth 2.0</a>
+        <a href="#tools">Tools</a>
+        <a href="#tui">TUI &amp; Keys</a>
+        <a href="#architecture">Architecture</a>
+        <a class="nav-cta" href="https://github.com/velumix/crimson" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero container">
+      <div class="hero-copy">
+        <div class="eyebrow">100% PURE BLOOD · ZERO GC · NATIVE BINARY</div>
+        <h1>An OpenCode-style AI coding agent, written <span class="accent">100% in Blood</span>.</h1>
+        <p class="lead">
+          Single native executable with automatic browser OAuth 2.0 PKCE sign-in, live SSE streaming,
+          reasoning blocks, syntax-highlighted code, inline diffs, 10 sandboxed workspace tools, and
+          embedded SQLite session persistence.
+        </p>
+        <div class="hero-actions">
+          <a href="#quickstart" class="btn btn-primary">Get Started</a>
+          <a href="#oauth" class="btn btn-ghost">OAuth 2.0 Guide</a>
+          <a href="https://github.com/velumix/crimson" class="btn btn-ghost" target="_blank" rel="noopener">View Source</a>
+        </div>
+        <div class="hero-stats">
+          <div class="stat"><span class="stat-val">0</span><span class="stat-label">External Runtimes</span></div>
+          <div class="stat"><span class="stat-val">10</span><span class="stat-label">Pure-Blood Tools</span></div>
+          <div class="stat"><span class="stat-val">~10 MB</span><span class="stat-label">Standalone Binary</span></div>
+          <div class="stat"><span class="stat-val">0</span><span class="stat-label">Lint Findings</span></div>
+        </div>
+      </div>
+
+      <!-- Interactive Simulated TUI -->
+      <div class="tui-window" aria-label="Interactive Crimson TUI Preview">
+        <div class="tui-titlebar">
+          <div class="tui-dots"><span></span><span></span><span></span></div>
+          <div class="tui-tabs" role="tablist">
+            <button class="tui-tab active" data-tab="chat" role="tab" aria-selected="true">Live Chat &amp; Diff</button>
+            <button class="tui-tab" data-tab="oauth" role="tab" aria-selected="false">Auto OAuth PKCE</button>
+            <button class="tui-tab" data-tab="approval" role="tab" aria-selected="false">ASK Approval</button>
+            <button class="tui-tab" data-tab="palette" role="tab" aria-selected="false">Ctrl+K Palette</button>
+          </div>
+        </div>
+
+        <div class="tui-screen">
+          <!-- TUI Header -->
+          <div class="tui-header">
+            <div class="tui-header-left">
+              <span class="c-crimson bold">◆ CRIMSON</span>
+              <span class="c-text bold">Refactor auth middleware</span>
+              <span class="c-info">⎇ main</span>
+            </div>
+            <div class="tui-header-right">
+              <span class="pill pill-crimson">BUILD</span>
+              <span class="pill pill-ok">AUTO</span>
+              <span class="c-muted">openrouter/claude-sonnet-4</span>
+              <span class="c-muted">1.4k tok</span>
+              <span class="c-ok bold">● streaming</span>
+            </div>
+          </div>
+
+          <div class="tui-body">
+            <aside class="tui-sidebar">
+              <div class="tui-new-btn">+ New Session</div>
+              <div class="tui-side-label">SESSIONS (3)</div>
+              <div class="tui-sess active">▸ Refactor auth middleware</div>
+              <div class="tui-sess">  Debug SQLite migration</div>
+              <div class="tui-sess">  Write regex tests</div>
+              <div class="tui-side-footer">
+                <div>dir: .</div>
+                <div>files: 16 · tools: 10</div>
+                <div class="c-ok">auth: openrouter (oauth)</div>
+              </div>
+            </aside>
+
+            <div class="tui-main">
+              <!-- Tab 1: Live Chat & Diff -->
+              <div class="tui-pane active" id="pane-chat">
+                <div class="msg msg-user">
+                  <div class="msg-tag c-crimson">YOU</div>
+                  <div>Tighten token expiry checks in <span class="c-info">@auth.blood</span> and run tests.</div>
+                </div>
+                <div class="msg msg-think">
+                  <div class="msg-tag c-purple">◈ THINKING</div>
+                  <div class="c-muted italic">Reading auth.blood around ensure_fresh_config_auth to verify the 60s refresh window...</div>
+                </div>
+                <div class="msg msg-tool">
+                  <div class="msg-tag c-info">⚙ edit_file</div>
+                  <div class="c-muted">✓ edit_file(auth.blood) (1 replacement)</div>
+                  <div class="diff-line diff-hunk">@@ -762,5 +762,5 @@</div>
+                  <div class="diff-line diff-del">-    if now_s &lt; prof.expires_at_s {</div>
+                  <div class="diff-line diff-add">+    if prof.expires_at_s == 0 || now_s + 60 &lt; prof.expires_at_s {</div>
+                </div>
+                <div class="msg msg-assistant">
+                  <div class="msg-tag c-muted">CRIMSON</div>
+                  <div>Updated the refresh buffer to 60 seconds and verified with <code>blood test</code>:</div>
+                  <div class="code-box">
+                    <span class="c-crimson bold">pub fn</span> <span class="c-info">ensure_fresh_config_auth</span>(<span class="c-crimson bold">mut</span> cfg: <span class="c-warn">Config</span>) -&gt; <span class="c-warn">Result</span>&lt;<span class="c-warn">bool</span>, <span class="c-warn">str</span>&gt; <span class="c-crimson bold">needs</span> { ... }
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: Auto OAuth PKCE -->
+              <div class="tui-pane" id="pane-oauth">
+                <div class="tui-modal-sim">
+                  <div class="tui-modal-title c-crimson">OAuth Sign-In: openrouter (Esc to cancel)</div>
+                  <div class="c-text bold">Waiting for browser OAuth callback on http://127.0.0.1:54192/callback...</div>
+                  <div class="c-muted">Browser opened automatically (RFC 7636 PKCE S256):</div>
+                  <div class="tui-url-box">https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A54192%2Fcallback&amp;code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&amp;code_challenge_method=S256</div>
+                  <div class="c-muted italic">Waiting for browser sign-in... Press Esc to skip (use local Ollama or /login later).</div>
+                </div>
+              </div>
+
+              <!-- Tab 3: Interactive ASK Approval -->
+              <div class="tui-pane" id="pane-approval">
+                <div class="tui-modal-sim tui-modal-warn">
+                  <div class="tui-modal-title c-orange">Approve Mutating Tool?</div>
+                  <div class="c-crimson bold">Tool: run_command</div>
+                  <div class="tui-url-box c-text">command: blood test &amp;&amp; blood lint</div>
+                  <div class="tui-modal-btns">
+                    <span class="pill pill-ok">[Y] Approve</span>
+                    <span class="pill pill-danger">[N] Deny</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 4: Command Palette -->
+              <div class="tui-pane" id="pane-palette">
+                <div class="tui-modal-sim">
+                  <div class="tui-modal-title c-crimson">Command Palette (Esc to close)</div>
+                  <div class="tui-search-sim">oauth<span class="cursor">▍</span></div>
+                  <div class="pal-row selected"><span>▸ Sign in with OAuth: OpenRouter</span><span class="c-muted">/login openrouter</span></div>
+                  <div class="pal-row"><span>  Sign in with OAuth: Google Gemini</span><span class="c-muted">/login google</span></div>
+                  <div class="pal-row"><span>  Show OAuth account status</span><span class="c-muted">/auth</span></div>
+                  <div class="pal-row"><span>  Sign out (OAuth logout)</span><span class="c-muted">/logout</span></div>
+                </div>
+              </div>
+
+              <div class="tui-composer">
+                <span>Ask Crimson... (@file to attach, Shift+Enter newline, Enter send, /help)<span class="cursor">▍</span></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tui-footer">
+            <span>Tab Mode · Ctrl+P @File · Ctrl+K Cmds · Ctrl+A Approve · Ctrl+O Think · Ctrl+T Tools · Esc Stop</span>
+            <span>4 msgs | 1.4k tok</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Feature Grid -->
+    <section id="features" class="section container">
+      <div class="section-head">
+        <h2>Built from the Metal Up in Blood</h2>
+        <p>Every subsystem—UI, terminal host, HTTP/TLS streaming, OAuth PKCE, regex search, syntax lexing, and SQLite—is 100% pure Blood.</p>
+      </div>
+      <div class="bento">
+        <article class="card">
+          <div class="card-icon">🔐</div>
+          <h3>Automatic Browser OAuth 2.0</h3>
+          <p>Launches your default browser on first run with RFC 7636 PKCE (<code>S256</code>), a loopback <code>127.0.0.1</code> callback server, RFC 8628 Device Flow, and automatic <code>refresh_token</code> rotation.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">⚡</div>
+          <h3>Native Multi-Turn Streaming</h3>
+          <p>True native tool-calling wire protocols for OpenAI-compatible APIs and Google Gemini, live SSE token streaming, reasoning/thinking blocks, and session token accounting.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">🛠️</div>
+          <h3>10 Sandboxed Agent Tools</h3>
+          <p>Regex search (<code>pkg/regex</code>), globbing, line-numbered reading, uniqueness-checked edits with inline diffs, shell execution, Git status/diff, and HTML-stripped <code>web_fetch</code>.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">🎨</div>
+          <h3>Syntax Highlighting &amp; Diffs</h3>
+          <p>Multi-color syntax-highlighted fenced code blocks via Blood's <code>syntax</code> lexer, emerald/crimson unified diffs, collapsible thinking/tool cards, and multi-line composer.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">🛡️</div>
+          <h3>BUILD / PLAN &amp; ASK / AUTO</h3>
+          <p>Flip between full <code>BUILD</code> and read-only <code>PLAN</code> mode with <code>Tab</code>, gate destructive edits/commands with an interactive approval modal (<code>Ctrl+A</code>), and abort anytime with <code>Esc</code>.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">💾</div>
+          <h3>Pure-Blood SQLite Persistence</h3>
+          <p>Conversations, thinking traces, tool calls, and token totals persist locally via <code>bsqlite</code> with auto-migration, <code>/compact</code> context trimming, and Markdown <code>/export</code>.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Documentation Hub -->
+    <section class="docs-shell container">
+      <aside class="docs-nav" aria-label="Documentation sections">
+        <div class="docs-nav-title">DOCUMENTATION</div>
+        <a href="#quickstart" class="doc-link active">1. Quickstart</a>
+        <a href="#oauth" class="doc-link">2. OAuth 2.0 &amp; Providers</a>
+        <a href="#tools" class="doc-link">3. 10 Agent Tools &amp; Safety</a>
+        <a href="#tui" class="doc-link">4. TUI Keys &amp; Commands</a>
+        <a href="#cli" class="doc-link">5. CLI &amp; Environment</a>
+        <a href="#architecture" class="doc-link">6. Architecture</a>
+        <div class="docs-nav-sep"></div>
+        <a href="https://github.com/velumix/crimson/tree/main/docs" target="_blank" rel="noopener" class="doc-link muted-link">Markdown Docs ↗</a>
+        <a href="https://blood-lang.org/" target="_blank" rel="noopener" class="doc-link muted-link">Blood Language ↗</a>
+      </aside>
+
+      <div class="docs-content">
+        <!-- 1. Quickstart -->
+        <section id="quickstart" class="doc-section">
+          <h2>1. Quickstart</h2>
+          <p>Install the <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood toolchain</a> (<code>v0.0.26+</code>), then clone and build Crimson natively.</p>
+
+          <h3>Windows (PowerShell)</h3>
+          <div class="code-block">
+            <button class="copy-btn" data-copy>Copy</button>
+            <pre><code>git clone https://github.com/velumix/crimson.git
+cd crimson
+blood check
+blood test
+blood build crimson.main -o crimson.exe
+.\crimson.exe</code></pre>
+          </div>
+
+          <h3>macOS &amp; Linux</h3>
+          <div class="code-block">
+            <button class="copy-btn" data-copy>Copy</button>
+            <pre><code>git clone https://github.com/velumix/crimson.git
+cd crimson
+blood check &amp;&amp; blood test &amp;&amp; blood build crimson.main -o crimson
+./crimson</code></pre>
+          </div>
+
+          <div class="callout">
+            <strong>First Run Experience:</strong> Launch <code>crimson</code> with no flags. If no saved OAuth session or API key is present, Crimson starts its loopback server and opens your browser automatically to sign in. Press <code>Esc</code> to skip and use local Ollama instead.
+          </div>
+        </section>
+
+        <!-- 2. OAuth 2.0 & Providers -->
+        <section id="oauth" class="doc-section">
+          <h2>2. OAuth 2.0 &amp; Providers</h2>
+          <p>Crimson implements RFC 7636 PKCE (<code>S256</code>), a loopback callback server on <code>127.0.0.1:0</code>, RFC 8628 Device Flow, and automatic token refresh entirely in pure Blood (<a href="https://github.com/velumix/crimson/blob/main/auth.blood" target="_blank" rel="noopener"><code>auth.blood</code></a>).</p>
+
+          <div class="provider-grid">
+            <div class="provider-card">
+              <h4>OpenRouter <span class="tag-ok">Zero Config</span></h4>
+              <p>Default automatic browser OAuth PKCE flow. Works immediately with zero client ID or secret—grants access to Claude, Gemini, GPT, DeepSeek, and more.</p>
+              <code>crimson auth login openrouter</code>
+            </div>
+            <div class="provider-card">
+              <h4>Google Gemini <span class="tag-info">OAuth + Refresh</span></h4>
+              <p>Google OAuth 2.0 PKCE with <code>Authorization: Bearer</code> and automatic refresh token rotation. Set <code>CRIMSON_GOOGLE_CLIENT_ID</code> or pass <code>--client-id</code>.</p>
+              <code>crimson auth login google</code>
+            </div>
+            <div class="provider-card">
+              <h4>Ollama / LM Studio <span class="tag-muted">Local</span></h4>
+              <p>Skip OAuth completely and point straight at a local OpenAI-compatible inference server with zero cloud traffic.</p>
+              <code>crimson --provider ollama</code>
+            </div>
+            <div class="provider-card">
+              <h4>Custom OIDC / Device Flow <span class="tag-warn">Enterprise</span></h4>
+              <p>Configure any OAuth 2.0 PKCE or RFC 8628 Device Flow endpoint via <code>.crimson/oauth_clients.json</code> or <code>CRIMSON_OAUTH_*</code> env vars.</p>
+              <code>crimson auth login custom</code>
+            </div>
+          </div>
+
+          <h3>Custom OAuth Client Config (<code>.crimson/oauth_clients.json</code>)</h3>
+          <div class="code-block">
+            <button class="copy-btn" data-copy>Copy</button>
+            <pre><code>{
+  "google": {
+    "client_id": "your-desktop-client-id.apps.googleusercontent.com"
+  },
+  "custom": {
+    "auth_url": "https://auth.example.com/oauth/authorize",
+    "token_url": "https://auth.example.com/oauth/token",
+    "client_id": "crimson-cli",
+    "scope": "openid profile",
+    "base_url": "https://llm.example.com/v1",
+    "model": "gpt-4o-mini"
+  }
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- 3. 10 Tools -->
+        <section id="tools" class="doc-section">
+          <h2>3. 10 Sandboxed Coding Tools &amp; Safety</h2>
+          <p>Every filesystem tool is sandboxed to <code>--workspace</code> (blocking absolute paths and <code>..</code> traversal) and respects both <code>BUILD</code>/<code>PLAN</code> mode and <code>AUTO</code>/<code>ASK</code> approval settings.</p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Tool</th><th>Mode</th><th>Capabilities</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>list_files</code></td><td><span class="badge-ro">PLAN + BUILD</span></td><td>Directory listing or recursive tree (skips <code>.git</code>, <code>.crimson</code>, <code>target</code>, <code>node_modules</code>)</td></tr>
+                <tr><td><code>glob_files</code></td><td><span class="badge-ro">PLAN + BUILD</span></td><td>Recursive wildcard matching (<code>*.blood</code>, <code>*test*</code>) across the workspace</td></tr>
+                <tr><td><code>read_file</code></td><td><span class="badge-ro">PLAN + BUILD</span></td><td>Line-numbered UTF-8 file reading with optional <code>start_line</code> / <code>end_line</code></td></tr>
+                <tr><td><code>search_files</code></td><td><span class="badge-ro">PLAN + BUILD</span></td><td>Literal or full regex search (via Blood's <code>regex</code> package) with optional <code>file_pattern</code></td></tr>
+                <tr><td><code>git_status</code></td><td><span class="badge-ro">PLAN + BUILD</span></td><td>Runs <code>git status --short --branch</code> plus optional full <code>git diff</code></td></tr>
+                <tr><td><code>web_fetch</code></td><td><span class="badge-ro">PLAN + BUILD</span></td><td>Fetches HTTP/HTTPS documentation pages and strips HTML into readable text</td></tr>
+                <tr><td><code>write_file</code></td><td><span class="badge-rw">BUILD only</span></td><td>Creates or overwrites a workspace file and renders a unified inline diff</td></tr>
+                <tr><td><code>edit_file</code></td><td><span class="badge-rw">BUILD only</span></td><td>Uniqueness-checked replacement (refuses ambiguous multi-matches unless <code>replace_all: true</code>) + diff</td></tr>
+                <tr><td><code>delete_file</code></td><td><span class="badge-rw">BUILD only</span></td><td>Safely removes a file inside the workspace</td></tr>
+                <tr><td><code>run_command</code></td><td><span class="badge-rw">BUILD only</span></td><td>Runs shell commands (<code>powershell.exe</code> on Windows, <code>/bin/sh</code> on POSIX) with timeout &amp; captured output</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 4. TUI Keys & Slash Commands -->
+        <section id="tui" class="doc-section">
+          <h2>4. TUI Keybindings &amp; Slash Commands</h2>
+          <div class="filter-bar">
+            <input id="cmd-filter" type="search" placeholder="Filter keybindings &amp; slash commands (e.g. oauth, diff, mode, export)..." aria-label="Filter keybindings and slash commands">
+          </div>
+
+          <div class="two-col">
+            <div>
+              <h3>Keybindings</h3>
+              <div class="table-wrap">
+                <table class="filterable-table">
+                  <thead><tr><th>Key</th><th>Action</th></tr></thead>
+                  <tbody>
+                    <tr><td><kbd>Enter</kbd></td><td>Send prompt or confirm modal selection</td></tr>
+                    <tr><td><kbd>Shift+Enter</kbd> / <kbd>Alt+Enter</kbd></td><td>Insert newline in multi-line composer</td></tr>
+                    <tr><td><kbd>Tab</kbd></td><td>Toggle <code>BUILD</code> / <code>PLAN</code> mode</td></tr>
+                    <tr><td><kbd>Ctrl+A</kbd></td><td>Toggle <code>AUTO</code> / <code>ASK</code> tool approvals</td></tr>
+                    <tr><td><kbd>Ctrl+P</kbd></td><td>Fuzzy workspace <code>@file</code> picker</td></tr>
+                    <tr><td><kbd>Ctrl+K</kbd> / <kbd>F1</kbd></td><td>Fuzzy Command Palette</td></tr>
+                    <tr><td><kbd>Ctrl+B</kbd></td><td>Toggle left sessions sidebar</td></tr>
+                    <tr><td><kbd>Ctrl+N</kbd></td><td>Create new SQLite session</td></tr>
+                    <tr><td><kbd>Ctrl+O</kbd></td><td>Expand / collapse Thinking blocks</td></tr>
+                    <tr><td><kbd>Ctrl+T</kbd></td><td>Expand / collapse Tool &amp; diff output</td></tr>
+                    <tr><td><kbd>Ctrl+U</kbd></td><td>Clear prompt buffer</td></tr>
+                    <tr><td><kbd>PgUp</kbd> / <kbd>PgDn</kbd> / Wheel</td><td>Scroll transcript</td></tr>
+                    <tr><td><kbd>Esc</kbd></td><td>Cancel active stream / close modal / skip OAuth</td></tr>
+                    <tr><td><kbd>Ctrl+C</kbd></td><td>Quit Crimson</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3>Slash Commands</h3>
+              <div class="table-wrap">
+                <table class="filterable-table">
+                  <thead><tr><th>Command</th><th>Effect</th></tr></thead>
+                  <tbody>
+                    <tr><td><code>/login [provider]</code></td><td>Start browser OAuth PKCE (<code>openrouter</code>, <code>google</code>, <code>custom</code>)</td></tr>
+                    <tr><td><code>/auth</code></td><td>Show saved OAuth accounts &amp; expiry</td></tr>
+                    <tr><td><code>/logout [provider]</code></td><td>Sign out &amp; clear stored OAuth tokens</td></tr>
+                    <tr><td><code>/provider &lt;preset&gt;</code></td><td>Switch to <code>ollama</code>, <code>lmstudio</code>, <code>gemini</code>, <code>openai</code>, <code>openrouter</code></td></tr>
+                    <tr><td><code>/model &lt;id&gt;</code></td><td>Switch active model ID</td></tr>
+                    <tr><td><code>/url &lt;base_url&gt;</code></td><td>Override API endpoint URL</td></tr>
+                    <tr><td><code>/key &lt;secret&gt;</code></td><td>Set in-memory session API key</td></tr>
+                    <tr><td><code>/mode build|plan</code></td><td>Switch between full &amp; read-only modes</td></tr>
+                    <tr><td><code>/approve auto|ask</code></td><td>Switch tool approval policy</td></tr>
+                    <tr><td><code>/new</code> / <code>/rename &lt;t&gt;</code> / <code>/delete</code></td><td>Manage SQLite chat sessions</td></tr>
+                    <tr><td><code>/compact</code></td><td>Compact older context &amp; tool outputs</td></tr>
+                    <tr><td><code>/export [file.md]</code></td><td>Export session transcript to Markdown</td></tr>
+                    <tr><td><code>/files</code> / <code>/save</code> / <code>/clear</code></td><td>Open file picker, persist config, clear view</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. CLI & Environment -->
+        <section id="cli" class="doc-section">
+          <h2>5. CLI Reference &amp; Environment</h2>
+          <div class="code-block">
+            <button class="copy-btn" data-copy>Copy</button>
+            <pre><code>crimson [options]
+crimson auth login [openrouter|google|custom] [--client-id ID] [--client-secret SECRET]
+crimson auth status
+crimson auth refresh [provider]
+crimson auth logout [provider|all]</code></pre>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Flag / Env Var</th><th>Description</th></tr></thead>
+              <tbody>
+                <tr><td><code>--provider &lt;preset&gt;</code> / <code>CRIMSON_PROVIDER</code></td><td><code>ollama</code>, <code>lmstudio</code>, <code>openai</code>, <code>openrouter</code>, <code>gemini</code></td></tr>
+                <tr><td><code>--model &lt;name&gt;</code> / <code>CRIMSON_MODEL</code></td><td>Override model ID</td></tr>
+                <tr><td><code>--base-url &lt;url&gt;</code> / <code>CRIMSON_BASE_URL</code></td><td>Override API base URL</td></tr>
+                <tr><td><code>--workspace &lt;dir&gt;</code></td><td>Workspace directory for agent tools (default: <code>.</code>)</td></tr>
+                <tr><td><code>--db &lt;path&gt;</code></td><td>SQLite DB path (default: <code>.crimson/sessions.db</code>)</td></tr>
+                <tr><td><code>--plan</code> / <code>--build</code></td><td>Start in read-only <code>PLAN</code> or full <code>BUILD</code> mode</td></tr>
+                <tr><td><code>--ask</code> / <code>--auto</code></td><td>Require interactive confirmation before mutating tools</td></tr>
+                <tr><td><code>--no-auto-login</code></td><td>Skip automatic startup browser OAuth</td></tr>
+                <tr><td><code>CRIMSON_GOOGLE_CLIENT_ID</code></td><td>Google Cloud Desktop OAuth Client ID for Gemini OAuth</td></tr>
+                <tr><td><code>CRIMSON_API_KEY</code> / <code>GEMINI_API_KEY</code> / <code>OPENAI_API_KEY</code> / <code>OPENROUTER_API_KEY</code></td><td>Optional direct API key overrides</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 6. Architecture -->
+        <section id="architecture" class="doc-section">
+          <h2>6. Pure-Blood Architecture</h2>
+          <p>Crimson tracks every host capability explicitly in <code>package.blood</code> and runs a structured-concurrency loop inside Blood's <code>scope</code> / <code>fork</code> primitives:</p>
+          <div class="code-block">
+            <pre><code>  scope {
+    fork { agent_worker_loop(job_ch, tx_ch, approval_ch, cancel_flag, waker) }
+      ├─ Auto-refreshes OAuth tokens (grant_type=refresh_token)
+      ├─ Streams SSE via http.Client.Reactor (open + read_body)
+      ├─ Executes 10 sandboxed tools / pauses on approval_ch in ASK mode
+      └─ Runs 127.0.0.1 loopback PKCE / Device Flow server
+
+    tui.run(mut rt, mut state, config, wake, tx_ch, draw_app, handle_app_msg, handle_app_event)
+      ├─ Declarative View&lt;AppMsg&gt; + syntax-highlighted code + inline diffs
+      ├─ Zero-lock Esc cancellation via Shared&lt;Atomic&lt;u64&gt;&gt;
+      └─ Instant UI wakeup from worker via terminal.Waker
+  }</code></pre>
+          </div>
+          <p class="disclaimer">
+            <strong>Pre-alpha notice:</strong> Blood is early pre-alpha (<code>0.x</code>) and its built-in TLS/crypto libraries are currently unaudited. Crimson is designed for personal/experimental local workflows rather than production-audited security environments.
+          </p>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div><span class="c-crimson bold">◆ CRIMSON</span> · MIT Licensed · Written 100% in <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/velumix/crimson" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/velumix/crimson/tree/main/docs" target="_blank" rel="noopener">Docs</a>
+        <a href="https://github.com/velumix/crimson/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>
