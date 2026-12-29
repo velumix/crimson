@@ -1,65 +1,157 @@
-// Interactive TUI preview tabs
-document.querySelectorAll(".tui-tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const target = btn.getAttribute("data-tab");
-    document.querySelectorAll(".tui-tab").forEach((b) => {
-      b.classList.remove("active");
-      b.setAttribute("aria-selected", "false");
-    });
-    document.querySelectorAll(".tui-pane").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    btn.setAttribute("aria-selected", "true");
-    const pane = document.getElementById(`pane-${target}`);
-    if (pane) pane.classList.add("active");
-  });
-});
+// 1. Install strip tabs + click-to-copy (blood-lang.org style)
+const INSTALL_COMMANDS = {
+  win: "git clone https://github.com/velumix/crimson && cd crimson && blood build crimson.main -o crimson.exe && .\\crimson.exe",
+  unix: "git clone https://github.com/velumix/crimson && cd crimson && blood build crimson.main -o crimson && ./crimson",
+  oauth: ".\\crimson.exe auth login openrouter   # or: .\\crimson.exe auth login google",
+  local: ".\\crimson.exe --provider ollama --model qwen2.5-coder:7b",
+};
 
-// Copy-to-clipboard buttons on code snippets
-document.querySelectorAll("[data-copy]").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const pre = btn.parentElement?.querySelector("pre");
-    if (!pre) return;
-    try {
-      await navigator.clipboard.writeText(pre.innerText);
-      const prev = btn.textContent;
-      btn.textContent = "Copied!";
-      setTimeout(() => {
-        btn.textContent = prev;
-      }, 1500);
-    } catch {
-      btn.textContent = "Select to copy";
+const installText = document.getElementById("bs-install-text");
+const installCmd = document.getElementById("bs-install-cmd");
+const installCopy = document.getElementById("bs-install-copy");
+
+document.querySelectorAll(".bs-install-tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const key = btn.getAttribute("data-install");
+    document.querySelectorAll(".bs-install-tab").forEach((b) => b.removeAttribute("data-current"));
+    btn.setAttribute("data-current", "");
+    if (installText && INSTALL_COMMANDS[key]) {
+      installText.textContent = INSTALL_COMMANDS[key];
     }
   });
 });
 
-// Live search filter for keybindings & slash commands tables
+async function copyInstallCmd() {
+  if (!installText || !installCmd || !installCopy) return;
+  try {
+    await navigator.clipboard.writeText(installText.textContent || "");
+    installCmd.setAttribute("data-copied", "");
+    installCopy.textContent = "copied";
+    setTimeout(() => {
+      installCmd.removeAttribute("data-copied");
+      installCopy.textContent = "copy";
+    }, 1500);
+  } catch {
+    installCopy.textContent = "select";
+  }
+}
+
+if (installCmd) {
+  installCmd.addEventListener("click", copyInstallCmd);
+  installCmd.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      copyInstallCmd();
+    }
+  });
+}
+
+// 2. Interactive TUI view tabs
+document.querySelectorAll(".tui-tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const target = btn.getAttribute("data-tab");
+    document.querySelectorAll(".tui-tab").forEach((b) => b.removeAttribute("data-current"));
+    document.querySelectorAll(".tui-pane").forEach((p) => p.classList.remove("is-active"));
+    btn.setAttribute("data-current", "");
+    const pane = document.getElementById(`pane-${target}`);
+    if (pane) pane.classList.add("is-active");
+  });
+});
+
+// 3. Interactive BUILD / PLAN capability gate (blood-lang.org #effects style)
+const modeSummary = document.getElementById("mode-summary");
+document.querySelectorAll(".mode-tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const mode = btn.getAttribute("data-mode");
+    document.querySelectorAll(".mode-tab").forEach((b) => b.removeAttribute("data-current"));
+    btn.setAttribute("data-current", "");
+    const isPlan = mode === "plan";
+    document.querySelectorAll("#tools-gate-list .bs-cap-row").forEach((row) => {
+      const mutating = row.getAttribute("data-mutating") === "true";
+      const badge = row.querySelector(".bs-cap-ok");
+      if (isPlan && mutating) {
+        row.classList.add("bs-cap-denied");
+        if (badge) badge.textContent = "blocked in PLAN";
+      } else {
+        row.classList.remove("bs-cap-denied");
+        if (badge) badge.textContent = mutating ? "allowed (ASK gated)" : "allowed";
+      }
+    });
+    if (modeSummary) {
+      modeSummary.textContent = isPlan ? "6 / 10 read-only tools permitted · 4 blocked" : "10 / 10 tools permitted";
+    }
+  });
+});
+
+// 4. Live filter for keybindings & slash commands
 const filterInput = document.getElementById("cmd-filter");
 if (filterInput) {
   filterInput.addEventListener("input", () => {
     const q = filterInput.value.trim().toLowerCase();
-    document.querySelectorAll(".filterable-table tbody tr").forEach((row) => {
-      const text = row.textContent?.toLowerCase() || "";
-      row.style.display = !q || text.includes(q) ? "" : "none";
+    document.querySelectorAll(".filter-list .bs-cap-row").forEach((row) => {
+      const txt = (row.textContent || "").toLowerCase();
+      row.style.display = !q || txt.includes(q) ? "" : "none";
     });
   });
 }
 
-// Highlight active sidebar doc section on scroll
-const docLinks = Array.from(document.querySelectorAll(".docs-nav .doc-link[href^='#']"));
-const sections = docLinks
-  .map((link) => document.querySelector(link.getAttribute("href")))
-  .filter(Boolean);
+// 5. Subtle interactive ink-ripple canvas behind the hero (press the crimson drop!)
+const canvas = document.getElementById("cv-hero-ink");
+const dropBtn = document.getElementById("bs-drop-btn");
+if (canvas && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  const ctx = canvas.getContext("2d");
+  const ripples = [];
 
-if (sections.length > 0 && "IntersectionObserver" in window) {
-  const obs = new IntersectionObserver(
-    (entries) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        const id = `#${entry.target.id}`;
-        docLinks.forEach((l) => l.classList.toggle("active", l.getAttribute("href") === id));
-      });
-    },
-    { rootMargin: "-20% 0px -65% 0px" }
-  );
-  sections.forEach((sec) => obs.observe(sec));
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = canvas.clientWidth * dpr;
+    canvas.height = canvas.clientHeight * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  resize();
+  window.addEventListener("resize", resize);
+
+  function spawnRipple(x, y, maxR) {
+    ripples.push({ x, y, r: 8, maxR, alpha: 0.36 });
+  }
+
+  // Initial gentle ink bloom from the drop
+  setTimeout(() => {
+    if (dropBtn) {
+      const cr = canvas.getBoundingClientRect();
+      const dr = dropBtn.getBoundingClientRect();
+      spawnRipple(dr.left - cr.left + dr.width / 2, dr.top - cr.top + dr.height * 0.65, 340);
+    }
+  }, 180);
+
+  if (dropBtn) {
+    dropBtn.addEventListener("click", () => {
+      const cr = canvas.getBoundingClientRect();
+      const dr = dropBtn.getBoundingClientRect();
+      const cx = dr.left - cr.left + dr.width / 2;
+      const cy = dr.top - cr.top + dr.height * 0.65;
+      spawnRipple(cx, cy, 420);
+      setTimeout(() => spawnRipple(cx, cy, 260), 140);
+    });
+  }
+
+  function frame() {
+    ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      rp.r += (rp.maxR - rp.r) * 0.045 + 1.1;
+      rp.alpha *= 0.968;
+      if (rp.alpha < 0.005 || rp.r >= rp.maxR) {
+        ripples.splice(i, 1);
+        continue;
+      }
+      ctx.beginPath();
+      ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(220, 31, 58, ${rp.alpha.toFixed(3)})`;
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
 }
