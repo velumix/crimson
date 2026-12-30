@@ -1,0 +1,953 @@
+// Pure-Blood rewrite of Pi Print Mode (-p), JSON Event Stream (--mode json), and
+// Stdin/Stdout JSONL RPC Mode (--mode rpc) with request-ID correlation & steering queues
+// (inspired by earendil-works/pi packages/coding-agent docs/rpc.md & docs/json.md, MIT License).
+namespace crimson
+
+/// Parsed JSONL command accepted on stdin in `crimson --mode rpc`.
+@derive(Eq)
+pub enum RpcCommand {
+    Prompt { id: str, message: str }
+    Steer { id: str, message: str }
+    FollowUp { id: str, message: str }
+    GetState { id: str }
+    SetModel { id: str, provider: str, model: str }
+    SetThinking { id: str, level: str }
+    SetTheme { id: str, theme: str }
+    Compact { id: str }
+    Tree { id: str, target_id: i64 }
+    Fork { id: str, target_id: i64, title: str }
+    NewSession { id: str }
+    ListSkills { id: str }
+    ListTemplates { id: str }
+    ListClis { id: str }
+    ListModels { id: str, filter: str }
+    ListTasks { id: str }
+    CreateTask { id: str, title: str, prompt: str, depends_on: str, assigned_cli: str }
+    UpdateTask { id: str, task_id: i64, status: str, summary: str }
+    RunBlood { id: str, code: str, timeout_sec: u64 }
+    SdkDocs { id: str, filter: str }
+    SyncMcp { id: str }
+    Reload { id: str }
+    Quit { id: str }
+    Invalid { id: str, error: str }
+}
+
+/// Parses one NDJSON line into an `RpcCommand` (strips any leading UTF-8 BOM from Windows pipes).
+pub fn parse_rpc_command_line(line: str) -> RpcCommand {
+    let trimmed = strip_utf8_bom(line).trim()
+    if trimmed.is_empty() {
+        return .Invalid { id: "", error: "empty command" }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(trimmed)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let id = cur.str_or("id", "") ?? ""
+    let cmd = std.text.ascii_lower_str(cur.str_or("type", "") ?? "")
+
+    if cmd == "prompt" {
+        let msg = cur.str_or("message", "") ?? ""
+        if msg.trim().is_empty() { return .Invalid { id, error: "prompt requires non-empty 'message'" } }
+        .Prompt { id, message: msg }
+    } else if cmd == "steer" {
+        let msg = cur.str_or("message", "") ?? ""
+        if msg.trim().is_empty() { return .Invalid { id, error: "steer requires non-empty 'message'" } }
+        .Steer { id, message: msg }
+    } else if cmd == "follow_up" || cmd == "followup" {
+        let msg = cur.str_or("message", "") ?? ""
+        if msg.trim().is_empty() { return .Invalid { id, error: "follow_up requires non-empty 'message'" } }
+        .FollowUp { id, message: msg }
+    } else if cmd == "get_state" {
+        .GetState { id }
+    } else if cmd == "set_model" {
+        .SetModel {
+            id,
+            provider: cur.str_or("provider", "") ?? "",
+            model: cur.str_or("model", "") ?? "",
+        }
+    } else if cmd == "set_thinking" {
+        .SetThinking { id, level: cur.str_or("level", "medium") ?? "medium" }
+    } else if cmd == "set_theme" {
+        .SetTheme { id, theme: cur.str_or("theme", "crimson") ?? "crimson" }
+    } else if cmd == "compact" {
+        .Compact { id }
+    } else if cmd == "tree" {
+        .Tree { id, target_id: (cur.u64_or("entry_id", 0u64) ?? 0u64).to_i64() }
+    } else if cmd == "fork" {
+        .Fork {
+            id,
+            target_id: (cur.u64_or("entry_id", 0u64) ?? 0u64).to_i64(),
+            title: cur.str_or("title", "") ?? "",
+        }
+    } else if cmd == "new_session" {
+        .NewSession { id }
+    } else if cmd == "list_skills" {
+        .ListSkills { id }
+    } else if cmd == "list_templates" {
+        .ListTemplates { id }
+    } else if cmd == "list_clis" {
+        .ListClis { id }
+    } else if cmd == "list_models" {
+        .ListModels { id, filter: cur.str_or("filter", "") ?? "" }
+    } else if cmd == "list_tasks" {
+        .ListTasks { id }
+    } else if cmd == "create_task" {
+        .CreateTask {
+            id,
+            title: cur.str_or("title", "") ?? "",
+            prompt: cur.str_or("prompt", "") ?? "",
+            depends_on: cur.str_or("depends_on", "") ?? "",
+            assigned_cli: cur.str_or("assigned_cli", "") ?? "",
+        }
+    } else if cmd == "update_task" {
+        .UpdateTask {
+            id,
+            task_id: (cur.u64_or("task_id", 0u64) ?? 0u64).to_i64(),
+            status: cur.str_or("status", "done") ?? "done",
+            summary: cur.str_or("summary", "") ?? "",
+        }
+    } else if cmd == "run_blood" {
+        let code = cur.str_or("code", "") ?? ""
+        if code.trim().is_empty() { return .Invalid { id, error: "run_blood requires non-empty 'code'" } }
+        .RunBlood {
+            id,
+            code,
+            timeout_sec: cur.u64_or("timeout_sec", 60u64) ?? 60u64,
+        }
+    } else if cmd == "sdk_docs" {
+        .SdkDocs { id, filter: cur.str_or("filter", "") ?? "" }
+    } else if cmd == "sync_mcp" {
+        .SyncMcp { id }
+    } else if cmd == "reload" {
+        .Reload { id }
+    } else if cmd == "quit" || cmd == "exit" {
+        .Quit { id }
+    } else {
+        .Invalid { id, error: "unknown RPC command '$cmd'" }
+    }
+}
+
+/// Encodes a Pi-compatible RPC response line correlated by optional `id`.
+pub fn encode_rpc_response(id: str, command: str, success: bool, data_json: str, error_msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    if !id.is_empty() {
+        out.push_str("\"id\":")
+        std.json.push_str(mut out, id)
+        out.push_byte(',')
+    }
+    out.push_str("\"type\":\"response\",\"command\":")
+    std.json.push_str(mut out, command)
+    out.push_str(",\"success\":")
+    out.push_str(if success { "true" } else { "false" })
+    if success && !data_json.is_empty() {
+        out.push_str(",\"data\":")
+        out.push_str(data_json)
+    }
+    if !success && !error_msg.is_empty() {
+        out.push_str(",\"error\":")
+        std.json.push_str(mut out, error_msg)
+    }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// Encodes a Pi-compatible NDJSON event line for `--mode json` and `--mode rpc`.
+pub fn encode_json_event(ev_type: str, fields_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    std.json.push_str(mut out, ev_type)
+    if !fields_json.trim().is_empty() {
+        out.push_byte(',')
+        out.push_str(fields_json)
+    }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+priv fn rpc_emit_line(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(line)?
+    } catch {
+        err => std.sys.Stdio.eprintln("crimson rpc write error: $err")
+    }
+}
+
+priv fn rpc_emit_text_event(ev_type: str, key: str, value: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, key)
+    b.push_byte(':')
+    std.json.push_str(mut b, value)
+    rpc_emit_line(encode_json_event(ev_type, b.to_str() ?? ""))
+}
+
+/// Expands Pi `/skill:<name> [args]`, `/template [args]`, `@file` mentions, and `before_prompt` hooks.
+pub fn preprocess_user_prompt(
+    workspace: str,
+    raw_prompt: str,
+    skills: Vec<SkillEntry>,
+    templates: Vec<PromptTemplate>,
+    ext_reg: ExtensionRegistry,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let trimmed = raw_prompt.trim()
+    let expanded = trimmed.clone()
+
+    if trimmed.starts_with("/skill:") {
+        let rest_v: view str = trimmed[7..]
+        let rest = rest_v.to_owned().trim()
+        let sname = rest.clone()
+        let sargs = ""
+        if (try rest.find(" ")) is .Ok(sp) {
+            let nv: view str = rest[0..sp]
+            sname = nv.to_owned().trim()
+            let av: view str = rest[(sp + 1)..]
+            sargs = av.to_owned().trim()
+        }
+        expanded = match expand_skill_invocation(skills, sname, sargs) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+    } else if trimmed.starts_with("/") && !trimmed.contains("\n") {
+        let body_v: view str = trimmed[1..]
+        let body_s = body_v.to_owned()
+        let cname = body_s.clone()
+        let cargs = ""
+        if (try body_s.find(" ")) is .Ok(sp) {
+            let nv: view str = body_s[0..sp]
+            cname = nv.to_owned().trim()
+            let av: view str = body_s[(sp + 1)..]
+            cargs = av.to_owned().trim()
+        }
+        if try_expand_prompt_template(templates, cname, cargs) is .Some(tpl_out) {
+            expanded = tpl_out
+        }
+    }
+
+    let (with_files, _) = expand_at_file_mentions(workspace, expanded)
+    .Ok(apply_before_prompt_hooks(ext_reg, with_files))
+}
+
+/// Runs one headless multi-turn agent request (shared by Print `-p`, JSON `--mode json`, and RPC `--mode rpc`).
+pub fn run_headless_agent_turn(
+    mut cfg: Config,
+    workspace_ctx: str,
+    git_branch: str,
+    mut shell: ShellState,
+    mut history: Vec<ChatMessage>,
+    ext_reg: ExtensionRegistry,
+    json_stream: bool,
+) -> Result<(str, str, TokenUsage), str> needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    if json_stream {
+        let b = std.bytes.Bytes.new()
+        b.push_str("\"provider\":")
+        std.json.push_str(mut b, provider_label(cfg.provider))
+        b.push_str(",\"model\":")
+        std.json.push_str(mut b, cfg.model)
+        rpc_emit_line(encode_json_event("turn_start", b.to_str() ?? ""))
+    }
+
+    // Transparently refresh OAuth token for HTTP providers before multi-turn loop
+    if !is_cli_provider(cfg.provider) {
+        if ensure_fresh_config_auth(mut cfg) is .Err(e) {
+            if json_stream { rpc_emit_text_event("error", "message", e) }
+            return .Err(e)
+        }
+    }
+
+    let max_turns = if cfg.max_tool_turns == 0u64 { 1u64 } else { cfg.max_tool_turns }
+    let flavor = std.path.host_flavor()
+    let resolved_mcp = if cfg.workspace == "." || cfg.workspace.is_empty() {
+        cfg.mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, cfg.workspace, cfg.mcp_config_path)
+    }
+    let resolved_cat = if cfg.workspace == "." || cfg.workspace.is_empty() {
+        std.path.join_in(flavor, cfg.codemode_dir, "catalog.json")
+    } else {
+        std.path.join_in(flavor, std.path.join_in(flavor, cfg.workspace, cfg.codemode_dir), "catalog.json")
+    }
+    let total_usage = TokenUsage {}
+
+    for turn_idx in 0..max_turns {
+        let turn_res: Result<LlmTurn, str> = if cli_provider_id(cfg.provider) is .Some(cli_id) {
+            let prompt = build_cli_chat_prompt(cfg, history, workspace_ctx, git_branch)
+            let spec = CliRunSpec {
+                cli_id,
+                model: cfg.model.clone(),
+                mode: cfg.mode,
+                auto_approve: cfg.auto_approve,
+                show_thinking: cfg.show_thinking,
+                workspace: cfg.workspace.clone(),
+                prompt,
+                archived: true,
+            }
+            match stream_cli_turn(
+                spec,
+                shell.base_env,
+                300u64,
+                { delta =>
+                    if json_stream {
+                        rpc_emit_text_event("text_delta", "delta", delta)
+                    }
+                },
+                { => false },
+            ) {
+                .Ok(cli_turn) => {
+                    if cfg.code_mode && !cli_turn.cancelled {
+                        let (clean_text, cli_calls) = extract_cli_codemode_calls(cli_turn.text)
+                        if !cli_calls.is_empty() {
+                            cli_turn.text = clean_text
+                            cli_turn.tool_calls = cli_calls
+                        }
+                    }
+                    .Ok(cli_turn)
+                }
+                .Err(e) => .Err(e)
+            }
+        } else {
+            stream_llm_turn(
+                cfg,
+                history,
+                workspace_ctx,
+                git_branch,
+                { delta => if json_stream { rpc_emit_text_event("text_delta", "delta", delta) } },
+                { th => if json_stream { rpc_emit_text_event("thinking_delta", "delta", th) } },
+                { => false },
+            )
+        }
+        let _ = turn_idx
+        let turn = match turn_res {
+            .Ok(t) => t
+            .Err(e) => {
+                if json_stream { rpc_emit_text_event("error", "message", e) }
+                return .Err(e)
+            }
+        }
+        total_usage.prompt_tokens += turn.usage.prompt_tokens
+        total_usage.completion_tokens += turn.usage.completion_tokens
+        total_usage.total_tokens = total_usage.prompt_tokens + total_usage.completion_tokens
+
+        if turn.tool_calls.is_empty() {
+            if json_stream {
+                let ub = std.bytes.Bytes.new()
+                ub.push_str("\"prompt_tokens\":")
+                ub.push_u64(total_usage.prompt_tokens)
+                ub.push_str(",\"completion_tokens\":")
+                ub.push_u64(total_usage.completion_tokens)
+                ub.push_str(",\"total_tokens\":")
+                ub.push_u64(total_usage.total_tokens)
+                rpc_emit_line(encode_json_event("usage", ub.to_str() ?? ""))
+                rpc_emit_text_event("turn_end", "text", turn.text)
+            }
+            return .Ok((turn.text, turn.thinking, total_usage))
+        }
+
+        let calls_json = encode_tool_calls_json(turn.tool_calls)
+        history.push(ChatMessage {
+            role: .Assistant,
+            content: turn.text.clone(),
+            thinking: turn.thinking.clone(),
+            tool_calls_json: calls_json,
+        })
+
+        for tc in turn.tool_calls {
+            if json_stream { rpc_emit_text_event("tool_start", "name", tc.name) }
+            let hook_dec = evaluate_before_tool_hooks(ext_reg, tc.name, tc.args_json)
+            let out = match hook_dec {
+                .Block { reason } => ToolOutput { ok: false, summary: "${tc.name} blocked by hook", body: reason }
+                .Allow => if tc.name == "run_blood" {
+                    let raw = std.bytes.Bytes.new()
+                    raw.push_str(if tc.args_json.is_empty() { "{}" } else { tc.args_json })
+                    let ac = std.json.Cursor.new(raw.view_of())
+                    let code = ac.str_or("code", "") ?? ""
+                    let t_s = ac.u64_or("timeout_sec", 60u64) ?? 60u64
+                    run_blood_codemode(
+                        cfg.workspace,
+                        cfg.codemode_dir,
+                        cfg.mcp_config_path,
+                        cfg.mode,
+                        cfg.use_host_shell,
+                        mut shell,
+                        code,
+                        t_s,
+                    )
+                } else if tc.name == "sdk_docs" {
+                    let raw = std.bytes.Bytes.new()
+                    raw.push_str(if tc.args_json.is_empty() { "{}" } else { tc.args_json })
+                    let ac = std.json.Cursor.new(raw.view_of())
+                    let filter = ac.str_or("filter", "") ?? ""
+                    let servers = load_mcp_config(resolved_mcp)
+                    let tools = load_mcp_catalog(resolved_cat)
+                    ToolOutput {
+                        ok: true,
+                        summary: "sdk_docs -> ${tools.len()} MCP tool(s)",
+                        body: format_sdk_docs(tools, servers, filter),
+                    }
+                } else {
+                    execute_tool_with_shell(cfg.workspace, cfg.mode, cfg.use_host_shell, mut shell, tc)
+                }
+            }
+            if json_stream {
+                let tb = std.bytes.Bytes.new()
+                tb.push_str("\"name\":")
+                std.json.push_str(mut tb, tc.name)
+                tb.push_str(",\"ok\":")
+                tb.push_str(if out.ok { "true" } else { "false" })
+                tb.push_str(",\"summary\":")
+                std.json.push_str(mut tb, out.summary)
+                rpc_emit_line(encode_json_event("tool_end", tb.to_str() ?? ""))
+            }
+            history.push(ChatMessage {
+                role: .Tool,
+                content: out.body.clone(),
+                tool_name: tc.name.clone(),
+                tool_call_id: tc.id.clone(),
+            })
+        }
+    }
+    .Ok(("(Reached max tool turns)", "", total_usage))
+}
+
+priv fn build_enriched_workspace_ctx(cfg: Config, skills: Vec<SkillEntry>) -> str needs { std.sys.Fs } {
+    let ws = discover_workspace_context(cfg.workspace)
+    let cm = codemode_prompt_catalog_summary(cfg.workspace, cfg.mcp_config_path, cfg.codemode_dir)
+    let sk = format_skills_for_system_prompt(skills)
+    let out = std.bytes.Bytes.new()
+    if !ws.is_empty() {
+        out.push_str(ws)
+        out.push_byte('\n')
+    }
+    if !cm.is_empty() {
+        out.push_str(cm)
+        out.push_byte('\n')
+    }
+    if !sk.is_empty() {
+        out.push_str(sk)
+    }
+    out.to_str() ?? ""
+}
+
+/// Executes `crimson -p "<prompt>"` (Print mode) or `crimson --mode json "<prompt>"` (JSONL stream).
+pub fn run_print_or_json_mode(mut cfg: Config, raw_prompt: str, json_stream: bool) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let sh = ShellState.new_sandboxed(cfg.workspace)
+    sh.load_host_env()
+    let skills = discover_skills(cfg.workspace, sh.home_dir)
+    let templates = discover_prompt_templates(cfg.workspace, sh.home_dir)
+    let ext_reg = load_extension_registry(cfg.workspace)
+    let git_branch = detect_git_branch(cfg.workspace)
+    let ws_ctx = build_enriched_workspace_ctx(cfg, skills)
+
+    let expanded = match preprocess_user_prompt(cfg.workspace, raw_prompt, skills, templates, ext_reg) {
+        .Ok(p) => p
+        .Err(e) => {
+            if json_stream {
+                rpc_emit_text_event("error", "message", e)
+            } else {
+                std.sys.Stdio.eprintln("crimson: $e")
+            }
+            return 1u8
+        }
+    }
+
+    let history: Vec<ChatMessage> = [ChatMessage { role: .User, content: expanded }]
+    match run_headless_agent_turn(mut cfg, ws_ctx, git_branch, mut sh, mut history, ext_reg, json_stream) {
+        .Ok((text, _, _)) => {
+            if !json_stream {
+                rpc_emit_line("$text\n")
+            }
+            0u8
+        }
+        .Err(e) => {
+            if !json_stream {
+                std.sys.Stdio.eprintln("crimson error: $e")
+            }
+            1u8
+        }
+    }
+}
+
+priv fn rpc_read_next_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let cur = pending.to_str() ?? ""
+        if (try cur.find("\n")) is .Ok(nl) {
+            let line_v: view str = cur[0..nl]
+            let line = line_v.to_owned().trim()
+            let tail_v: view str = cur[(nl + 1)..]
+            let tail = tail_v.to_owned()
+            pending.clear()
+            pending.push_str(tail)
+            return .Some(line)
+        }
+        let n = try {
+            std.sys.Stdio.read_in(mut pending)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            if pending.is_empty() { return .None }
+            let rem = (pending.to_str() ?? "").trim()
+            pending.clear()
+            return if rem.is_empty() { .None } else { .Some(rem) }
+        }
+    }
+}
+
+priv fn encode_rpc_state_json(cfg: Config, sid: i64, leaf_id: i64, cost_micro: u64, msg_count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"provider\":")
+    std.json.push_str(mut b, provider_label(cfg.provider))
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, cfg.model)
+    b.push_str(",\"mode\":")
+    std.json.push_str(mut b, std.text.ascii_lower_str(mode_label(cfg.mode)))
+    b.push_str(",\"thinking\":")
+    std.json.push_str(mut b, thinking_level_label(cfg.thinking_level))
+    b.push_str(",\"theme\":")
+    std.json.push_str(mut b, cfg.theme_name)
+    b.push_str(",\"code_mode\":")
+    b.push_str(if cfg.code_mode { "true" } else { "false" })
+    b.push_str(",\"session_id\":")
+    b.push_str("$sid")
+    b.push_str(",\"leaf_entry_id\":")
+    b.push_str("$leaf_id")
+    b.push_str(",\"messages\":")
+    b.push_u64(msg_count)
+    b.push_str(",\"cost\":")
+    std.json.push_str(mut b, format_cost_micro_usd(cost_micro))
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn run_rpc_loop_with_db(mut cfg: Config) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+    sql.Db,
+} {
+    let sh = ShellState.new_sandboxed(cfg.workspace)
+    sh.load_host_env()
+    let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+    if (try init_session_db()) is .Err(e) {
+        std.sys.Stdio.eprintln("crimson rpc init_session_db warning: $e")
+    }
+    if (try init_pi_durable_db()) is .Err(e) {
+        std.sys.Stdio.eprintln("crimson rpc init_pi_durable_db warning: $e")
+    }
+    let recovered = durable_recover_interrupted(now_s) ?? 0u64
+
+    let skills = discover_skills(cfg.workspace, sh.home_dir)
+    let templates = discover_prompt_templates(cfg.workspace, sh.home_dir)
+    let ext_reg = load_extension_registry(cfg.workspace)
+    let catalog = load_model_catalog(cfg.workspace)
+    let git_branch = detect_git_branch(cfg.workspace)
+    let ws_ctx = build_enriched_workspace_ctx(cfg, skills)
+
+    let sid = create_session("RPC Session", provider_label(cfg.provider), cfg.model, now_s) ?? 1i64
+    let leaf_id: i64 = 0
+    let steer_queue: Vec<str> = []
+    let follow_queue: Vec<str> = []
+
+    let init_b = std.bytes.Bytes.new()
+    init_b.push_str("\"session_id\":$sid,\"recovered_tasks\":")
+    init_b.push_u64(recovered)
+    rpc_emit_line(encode_json_event("ready", init_b.to_str() ?? ""))
+
+    let stdin_buf = std.bytes.Bytes.new()
+    while rpc_read_next_line(mut stdin_buf) is .Some(line) {
+        if line.is_empty() { continue }
+        let cmd = parse_rpc_command_line(line)
+        match cmd {
+            .Quit { id } => {
+                rpc_emit_line(encode_rpc_response(id, "quit", true, "{}", ""))
+                break
+            }
+            .Invalid { id, error } => {
+                rpc_emit_line(encode_rpc_response(id, "invalid", false, "", error))
+            }
+            .GetState { id } => {
+                let entries = load_session_entries(sid) ?? []
+                let msgs = build_active_branch_messages(entries, leaf_id)
+                let cost = get_session_cost_micro_usd(sid)
+                rpc_emit_line(encode_rpc_response(id, "get_state", true, encode_rpc_state_json(cfg, sid, leaf_id, cost, msgs.len()), ""))
+            }
+            .SetModel { id, provider, model } => {
+                if !provider.is_empty() {
+                    let _ = apply_provider_preset(mut cfg, provider)
+                }
+                if !model.is_empty() {
+                    if lookup_model_entry(catalog, provider, model) is .Some(entry) {
+                        let _ = apply_provider_preset(mut cfg, entry.provider)
+                        cfg.model = entry.id
+                        if !entry.base_url.is_empty() { cfg.base_url = entry.base_url }
+                    } else {
+                        cfg.model = model
+                    }
+                }
+                let _ = save_config_file(cfg)
+                rpc_emit_line(encode_rpc_response(id, "set_model", true, encode_rpc_state_json(cfg, sid, leaf_id, get_session_cost_micro_usd(sid), 0u64), ""))
+            }
+            .SetThinking { id, level } => {
+                match parse_thinking_level(level) {
+                    .Some(tl) => {
+                        cfg.thinking_level = tl
+                        let _ = save_config_file(cfg)
+                        rpc_emit_line(encode_rpc_response(id, "set_thinking", true, "{\"thinking\":\"${thinking_level_label(tl)}\"}", ""))
+                    }
+                    .None => rpc_emit_line(encode_rpc_response(id, "set_thinking", false, "", "invalid thinking level '$level'"))
+                }
+            }
+            .SetTheme { id, theme } => {
+                cfg.theme_name = theme.clone()
+                let _ = save_config_file(cfg)
+                rpc_emit_line(encode_rpc_response(id, "set_theme", true, "{\"theme\":\"$theme\"}", ""))
+            }
+            .Reload { id } => {
+                skills = discover_skills(cfg.workspace, sh.home_dir)
+                templates = discover_prompt_templates(cfg.workspace, sh.home_dir)
+                ext_reg = load_extension_registry(cfg.workspace)
+                catalog = load_model_catalog(cfg.workspace)
+                ws_ctx = build_enriched_workspace_ctx(cfg, skills)
+                rpc_emit_line(encode_rpc_response(id, "reload", true, "{\"skills\":${skills.len()},\"templates\":${templates.len()},\"hooks\":${ext_reg.hooks.len()}}", ""))
+            }
+            .ListSkills { id } => {
+                let txt = format_skills_list(skills)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"count\":")
+                b.push_u64(skills.len())
+                b.push_str(",\"text\":")
+                std.json.push_str(mut b, txt)
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "list_skills", true, b.to_str() ?? "{}", ""))
+            }
+            .ListTemplates { id } => {
+                let txt = format_templates_list(templates)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"count\":")
+                b.push_u64(templates.len())
+                b.push_str(",\"text\":")
+                std.json.push_str(mut b, txt)
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "list_templates", true, b.to_str() ?? "{}", ""))
+            }
+            .ListClis { id } => {
+                let clis = detect_installed_clis(sh.base_env)
+                let txt = format_cli_status_table(clis, cfg.provider)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"text\":")
+                std.json.push_str(mut b, txt)
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "list_clis", true, b.to_str() ?? "{}", ""))
+            }
+            .ListModels { id, filter } => {
+                let txt = format_model_catalog(catalog, filter)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"text\":")
+                std.json.push_str(mut b, txt)
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "list_models", true, b.to_str() ?? "{}", ""))
+            }
+            .ListTasks { id } => {
+                let tasks = durable_list_tasks() ?? []
+                let txt = format_durable_tasks(tasks)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"count\":")
+                b.push_u64(tasks.len())
+                b.push_str(",\"text\":")
+                std.json.push_str(mut b, txt)
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "list_tasks", true, b.to_str() ?? "{}", ""))
+            }
+            .CreateTask { id, title, prompt, depends_on, assigned_cli } => {
+                let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                match try durable_create_task(NewDurableTask { title, prompt, depends_on, assigned_cli }, ts) {
+                    .Ok(tid) => rpc_emit_line(encode_rpc_response(id, "create_task", true, "{\"task_id\":$tid}", ""))
+                    .Err(e) => rpc_emit_line(encode_rpc_response(id, "create_task", false, "", "$e"))
+                }
+            }
+            .UpdateTask { id, task_id, status, summary } => {
+                let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                match try durable_update_task_status(task_id, status, summary, false, ts) {
+                    .Ok(_) => rpc_emit_line(encode_rpc_response(id, "update_task", true, "{\"task_id\":$task_id}", ""))
+                    .Err(e) => rpc_emit_line(encode_rpc_response(id, "update_task", false, "", "$e"))
+                }
+            }
+            .RunBlood { id, code, timeout_sec } => {
+                rpc_emit_text_event("tool_start", "name", "run_blood")
+                let res = run_blood_codemode(
+                    cfg.workspace,
+                    cfg.codemode_dir,
+                    cfg.mcp_config_path,
+                    cfg.mode,
+                    cfg.use_host_shell,
+                    mut sh,
+                    code,
+                    timeout_sec,
+                )
+                let tb = std.bytes.Bytes.new()
+                tb.push_str("\"name\":\"run_blood\",\"ok\":")
+                tb.push_str(if res.ok { "true" } else { "false" })
+                tb.push_str(",\"summary\":")
+                std.json.push_str(mut tb, res.summary)
+                rpc_emit_line(encode_json_event("tool_end", tb.to_str() ?? ""))
+
+                let db = std.bytes.Bytes.new()
+                db.push_str("{\"ok\":")
+                db.push_str(if res.ok { "true" } else { "false" })
+                db.push_str(",\"summary\":")
+                std.json.push_str(mut db, res.summary)
+                db.push_str(",\"body\":")
+                std.json.push_str(mut db, res.body)
+                db.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "run_blood", res.ok, db.to_str() ?? "{}", if res.ok { "" } else { res.body }))
+            }
+            .SdkDocs { id, filter } => {
+                let flavor = std.path.host_flavor()
+                let mcp_path = if cfg.workspace == "." || cfg.workspace.is_empty() {
+                    cfg.mcp_config_path.clone()
+                } else {
+                    std.path.join_in(flavor, cfg.workspace, cfg.mcp_config_path)
+                }
+                let cat_path = if cfg.workspace == "." || cfg.workspace.is_empty() {
+                    std.path.join_in(flavor, cfg.codemode_dir, "catalog.json")
+                } else {
+                    std.path.join_in(flavor, std.path.join_in(flavor, cfg.workspace, cfg.codemode_dir), "catalog.json")
+                }
+                let servers = load_mcp_config(mcp_path)
+                let tools = load_mcp_catalog(cat_path)
+                let txt = format_sdk_docs(tools, servers, filter)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"mcp_servers\":")
+                b.push_u64(servers.len())
+                b.push_str(",\"mcp_tools\":")
+                b.push_u64(tools.len())
+                b.push_str(",\"text\":")
+                std.json.push_str(mut b, txt)
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "sdk_docs", true, b.to_str() ?? "{}", ""))
+            }
+            .SyncMcp { id } => {
+                let flavor = std.path.host_flavor()
+                let mcp_path = if cfg.workspace == "." || cfg.workspace.is_empty() {
+                    cfg.mcp_config_path.clone()
+                } else {
+                    std.path.join_in(flavor, cfg.workspace, cfg.mcp_config_path)
+                }
+                let cm_dir = if cfg.workspace == "." || cfg.workspace.is_empty() {
+                    cfg.codemode_dir.clone()
+                } else {
+                    std.path.join_in(flavor, cfg.workspace, cfg.codemode_dir)
+                }
+                let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+                let (tools, logs) = mcp_sync_all_servers(mcp_path, cat_path, sh.base_env, cfg.workspace)
+                let sdk_ok = ensure_codemode_sdk_files(cm_dir, tools) is .Ok(_)
+                let lb = std.bytes.Bytes.new()
+                for l in logs {
+                    lb.push_str(l)
+                    lb.push_byte('\n')
+                }
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"mcp_tools\":")
+                b.push_u64(tools.len())
+                b.push_str(",\"logs\":")
+                std.json.push_str(mut b, lb.to_str() ?? "")
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "sync_mcp", sdk_ok, b.to_str() ?? "{}", if sdk_ok { "" } else { "Failed writing sdk.blood" }))
+            }
+            .NewSession { id } => {
+                let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                sid = create_session("RPC Session", provider_label(cfg.provider), cfg.model, ts) ?? sid
+                leaf_id = 0
+                rpc_emit_line(encode_rpc_response(id, "new_session", true, "{\"session_id\":$sid}", ""))
+            }
+            .Tree { id, target_id } => {
+                if target_id > 0i64 {
+                    leaf_id = target_id
+                    if (try set_session_leaf_id(sid, leaf_id)) is .Err(e) {
+                        std.sys.Stdio.eprintln("crimson rpc set_leaf warning: $e")
+                    }
+                }
+                let entries = load_session_entries(sid) ?? []
+                let ascii = render_session_tree_ascii(entries, leaf_id)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"leaf_entry_id\":$leaf_id,\"tree\":")
+                std.json.push_str(mut b, ascii)
+                b.push_byte('}')
+                rpc_emit_line(encode_rpc_response(id, "tree", true, b.to_str() ?? "{}", ""))
+            }
+            .Fork { id, target_id, title } => {
+                let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                let use_leaf = if target_id > 0i64 { target_id } else { leaf_id }
+                let fork_title = if title.is_empty() { "Fork of #$sid" } else { title }
+                match try fork_session_branch(sid, use_leaf, fork_title, provider_label(cfg.provider), cfg.model, ts) {
+                    .Ok((new_sid, new_leaf)) => {
+                        sid = new_sid
+                        leaf_id = new_leaf
+                        rpc_emit_line(encode_rpc_response(id, "fork", true, "{\"session_id\":$sid,\"leaf_entry_id\":$leaf_id}", ""))
+                    }
+                    .Err(e) => rpc_emit_line(encode_rpc_response(id, "fork", false, "", "$e"))
+                }
+            }
+            .Compact { id } => {
+                let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                let entries = load_session_entries(sid) ?? []
+                let msgs = build_active_branch_messages(entries, leaf_id)
+                let compacted = compact_history(msgs, 4u64)
+                let sum_txt = if !compacted.is_empty() { compacted[0].content.clone() } else { "[Compacted session]" }
+                match try append_compaction_entry(sid, leaf_id, sum_txt, ts) {
+                    .Ok(cid) => {
+                        leaf_id = cid
+                        rpc_emit_line(encode_rpc_response(id, "compact", true, "{\"compaction_entry_id\":$cid}", ""))
+                    }
+                    .Err(e) => rpc_emit_line(encode_rpc_response(id, "compact", false, "", "$e"))
+                }
+            }
+            .Steer { id, message } => {
+                steer_queue.push(message)
+                rpc_emit_line(encode_rpc_response(id, "steer", true, "{\"disposition\":\"queued\",\"queued\":${steer_queue.len()}}", ""))
+            }
+            .FollowUp { id, message } => {
+                follow_queue.push(message)
+                rpc_emit_line(encode_rpc_response(id, "follow_up", true, "{\"disposition\":\"queued\",\"queued\":${follow_queue.len()}}", ""))
+            }
+            .Prompt { id, message } => {
+                let combined_msg = if steer_queue.is_empty() {
+                    message
+                } else {
+                    let sb = std.bytes.Bytes.new()
+                    sb.push_str(message)
+                    for sm in steer_queue {
+                        sb.push_str("\n[Steering]: ")
+                        sb.push_str(sm)
+                    }
+                    steer_queue = []
+                    sb.to_str() ?? ""
+                }
+                let expanded = match preprocess_user_prompt(cfg.workspace, combined_msg, skills, templates, ext_reg) {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        rpc_emit_line(encode_rpc_response(id, "prompt", false, "", e))
+                        continue
+                    }
+                }
+                rpc_emit_line(encode_rpc_response(id, "prompt", true, "{\"disposition\":\"started\"}", ""))
+                let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                let umsg = ChatMessage { session_id: sid, role: .User, content: expanded, created_at: ts }
+                leaf_id = append_tree_message(sid, leaf_id, umsg, "") ?? leaf_id
+
+                let entries = load_session_entries(sid) ?? []
+                let history = build_active_branch_messages(entries, leaf_id)
+                match run_headless_agent_turn(mut cfg, ws_ctx, git_branch, mut sh, mut history, ext_reg, true) {
+                    .Ok((reply, think, usage)) => {
+                        let ts2 = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                        let amsg = ChatMessage { session_id: sid, role: .Assistant, content: reply, thinking: think, created_at: ts2 }
+                        leaf_id = append_tree_message(sid, leaf_id, amsg, "") ?? leaf_id
+                        if usage.total_tokens > 0u64 {
+                            if (try record_session_usage(sid, usage, ts2)) is .Err(e) {
+                                std.sys.Stdio.eprintln("crimson rpc usage warning: $e")
+                            }
+                            if lookup_model_entry(catalog, provider_label(cfg.provider), cfg.model) is .Some(me) {
+                                if (try add_session_cost_micro_usd(sid, compute_usage_cost_micro_usd(me, usage))) is .Err(e) {
+                                    std.sys.Stdio.eprintln("crimson rpc cost warning: $e")
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => ()
+                }
+
+                // Drain queued follow-up prompts cleanly
+                while !follow_queue.is_empty() {
+                    let next_p = follow_queue[0].clone()
+                    let rest: Vec<str> = []
+                    for fi in 1..follow_queue.len() { rest.push(follow_queue[fi].clone()) }
+                    follow_queue = rest
+                    let f_ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                    let fmsg = ChatMessage { session_id: sid, role: .User, content: next_p, created_at: f_ts }
+                    leaf_id = append_tree_message(sid, leaf_id, fmsg, "follow_up") ?? leaf_id
+                    let f_entries = load_session_entries(sid) ?? []
+                    let f_hist = build_active_branch_messages(f_entries, leaf_id)
+                    if run_headless_agent_turn(mut cfg, ws_ctx, git_branch, mut sh, mut f_hist, ext_reg, true) is .Ok((r2, t2, _)) {
+                        let f_ts2 = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                        leaf_id = append_tree_message(sid, leaf_id, ChatMessage { session_id: sid, role: .Assistant, content: r2, thinking: t2, created_at: f_ts2 }, "") ?? leaf_id
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}
+
+/// Entrypoint for `crimson --mode rpc` (opens SQLite durable store with in-memory fallback).
+pub fn run_rpc_mode(mut cfg: Config) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let db_path = cfg.db_path.clone()
+    try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            run_rpc_loop_with_db(mut cfg)
+        }
+    } catch {
+        _ => try {
+            provide { sql.sqlite.Memory } {
+                run_rpc_loop_with_db(mut cfg)
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("crimson rpc failed: $err")
+                1u8
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless Unit Tests
+// ---------------------------------------------------------------------------
+
+test "pi rpc command parser response correlation and prompt preprocessing" {
+    provide { std.sys.MemFs } {
+        let c1 = parse_rpc_command_line("{\"id\":\"req-1\",\"type\":\"get_state\"}")
+        assert c1 == .GetState { id: "req-1" }
+
+        let c2 = parse_rpc_command_line("{\"id\":\"req-2\",\"type\":\"prompt\",\"message\":\"hello\"}")
+        assert c2 == .Prompt { id: "req-2", message: "hello" }
+
+        let c3 = parse_rpc_command_line("{\"id\":\"req-3\",\"type\":\"steer\",\"message\":\"focus on tests\"}")
+        assert c3 == .Steer { id: "req-3", message: "focus on tests" }
+
+        let c4 = parse_rpc_command_line("{\"id\":\"req-4\",\"type\":\"create_task\",\"title\":\"Audit\",\"depends_on\":\"1\",\"assigned_cli\":\"muse\"}")
+        assert c4 == .CreateTask { id: "req-4", title: "Audit", prompt: "", depends_on: "1", assigned_cli: "muse" }
+
+        let c5 = parse_rpc_command_line("{\"id\":\"req-5\",\"type\":\"run_blood\",\"code\":\"println(\\\"ok\\\")\",\"timeout_sec\":30}")
+        assert c5 == .RunBlood { id: "req-5", code: "println(\"ok\")", timeout_sec: 30u64 }
+
+        let c6 = parse_rpc_command_line("{\"id\":\"req-6\",\"type\":\"sdk_docs\",\"filter\":\"github\"}")
+        assert c6 == .SdkDocs { id: "req-6", filter: "github" }
+
+        let c7 = parse_rpc_command_line("{\"id\":\"req-7\",\"type\":\"sync_mcp\"}")
+        assert c7 == .SyncMcp { id: "req-7" }
+
+        let resp = encode_rpc_response("req-1", "get_state", true, "{\"mode\":\"build\"}", "")
+        assert resp.contains("\"id\":\"req-1\"")
+        assert resp.contains("\"type\":\"response\"")
+        assert resp.contains("\"success\":true")
+
+        let ev = encode_json_event("text_delta", "\"delta\":\"hi\"")
+        assert ev == "{\"type\":\"text_delta\",\"delta\":\"hi\"}\n"
+
+        std.sys.Fs.make_dir_all(".crimson/prompts")?
+        std.sys.write_text(".crimson/prompts/fix.md", r#"Fix issue in ${1:-main.blood}"#)?
+        let tpls = discover_prompt_templates(".", "")
+        let pre = preprocess_user_prompt(".", "/fix cli_providers.blood", [], tpls, ExtensionRegistry {})
+        assert pre == .Ok("Fix issue in cli_providers.blood")
+    }
+}

@@ -1,0 +1,1172 @@
+namespace crimson
+
+/// Detected local AI CLI backend installed on this machine.
+@derive(Eq)
+pub struct CliBackendInfo {
+    pub id: str
+    pub label: str
+    pub binary: str
+    pub resolved_path: str = ""
+    pub installed: bool = false
+    pub role_hint: str = ""
+}
+
+/// Parameters for invoking an external AI CLI non-interactively.
+@derive(Eq)
+pub struct CliRunSpec {
+    pub cli_id: str
+    pub model: str = ""
+    pub mode: AgentMode = .Build
+    pub auto_approve: bool = true
+    pub show_thinking: bool = false
+    pub workspace: str = "."
+    pub prompt: str = ""
+    pub archived: bool = false
+}
+
+/// Configuration for the OpenCode-first onboarding & setup pipeline.
+@derive(Eq)
+pub struct OnboardingOptions {
+    pub workspace: str = "."
+    pub codemode_dir: str = ".crimson/codemode"
+    pub mcp_config_path: str = ".crimson/mcp.json"
+    pub run_opencode_ai: bool = true
+    pub timeout_sec: u64 = 90
+}
+
+/// Result of running Crimson's OpenCode-first onboarding flow.
+@derive(Eq)
+pub struct OnboardingReport {
+    pub ok: bool = true
+    pub summary: str = ""
+    pub details: str = ""
+    pub detected_clis: Vec<CliBackendInfo> = []
+    pub enabled_clis: Vec<str> = []
+    pub primary_preset: str = "opencode"
+    pub primary_model: str = "default"
+    pub opencode_notes: str = ""
+}
+
+/// Normalizes CLI backend aliases (`agy`, `codex`, `oc`, etc.) into canonical IDs.
+pub fn normalize_cli_id(raw: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "opencode" || low == "oc" {
+        .Some("opencode")
+    } else if low == "antigravity" || low == "agy" {
+        .Some("antigravity")
+    } else if low == "muse" {
+        .Some("muse")
+    } else if low == "chatgpt" || low == "codex" || low == "openai-cli" {
+        .Some("chatgpt")
+    } else {
+        .None
+    }
+}
+
+/// Maps a Crimson `Provider` to its CLI backend ID when using a local CLI provider.
+pub fn cli_provider_id(p: Provider) -> Option<str> {
+    match p {
+        .CliOpenCode => .Some("opencode")
+        .CliAntigravity => .Some("antigravity")
+        .CliMuse => .Some("muse")
+        .CliChatGpt => .Some("chatgpt")
+        _ => .None
+    }
+}
+
+/// Returns `true` when `p` routes through an installed local AI CLI instead of direct HTTP.
+pub fn is_cli_provider(p: Provider) -> bool {
+    cli_provider_id(p) is .Some(_)
+}
+
+/// Human-readable display label for a canonical CLI ID.
+pub fn cli_display_name(cli_id: str) -> str {
+    if cli_id == "opencode" {
+        "OpenCode"
+    } else if cli_id == "antigravity" {
+        "Antigravity (agy)"
+    } else if cli_id == "muse" {
+        "Muse"
+    } else if cli_id == "chatgpt" {
+        "ChatGPT (Codex)"
+    } else {
+        cli_id.clone()
+    }
+}
+
+/// Executable command name for a canonical CLI ID.
+pub fn cli_binary_name(cli_id: str) -> str {
+    if cli_id == "opencode" {
+        "opencode"
+    } else if cli_id == "antigravity" {
+        "agy"
+    } else if cli_id == "muse" {
+        "muse"
+    } else if cli_id == "chatgpt" {
+        "codex"
+    } else {
+        cli_id.clone()
+    }
+}
+
+/// Resolves an installed CLI executable via snapshotted `PATH` (`base_env`, worker-safe).
+/// For Windows `muse.cmd`, prefers the direct native `muse-bin-<version>.exe` beside `.muse-version`
+/// to avoid `cmd.exe` line-length/quoting limits and PowerShell launcher overhead.
+pub fn resolve_cli_binary(binary: str, base_env: Vec<ShellEnvVar>) -> Option<str> needs { std.sys.Fs } {
+    let probe = ShellState.new_host(".")
+    probe.base_env = base_env.clone()
+    let found = shell_which(probe, [], binary, true)
+    let .Some(path) = found else { return .None }
+
+    if std.os.target() is .Windows {
+        let low = std.text.ascii_lower_str(path)
+        if std.text.ascii_lower_str(binary) == "muse" && (low.ends_with(".cmd") || low.ends_with(".bat")) {
+            let flavor = std.path.host_flavor()
+            let dir = std.path.parent_in(flavor, path) ?? ""
+            if !dir.is_empty() {
+                let ver_file = std.path.join_in(flavor, dir, ".muse-version")
+                let ver = (std.sys.Fs.read_text(ver_file) ?? "").trim()
+                if !ver.is_empty() && !ver.contains("\n") {
+                    let native_exe = std.path.join_in(flavor, dir, "muse-bin-${ver}.exe")
+                    if (try std.sys.Fs.stat(native_exe)) is .Ok(st) {
+                        if st.kind == .File {
+                            return .Some(native_exe)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(path)
+}
+
+/// Detects all supported local AI CLIs in onboarding priority order (OpenCode first, then Antigravity, Muse, ChatGPT).
+pub fn detect_installed_clis(base_env: Vec<ShellEnvVar>) -> Vec<CliBackendInfo> needs { std.sys.Fs } {
+    let out: Vec<CliBackendInfo> = [
+        CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", role_hint: "Step 1 primary setup & coding agent" },
+        CliBackendInfo { id: "antigravity", label: "Antigravity (agy)", binary: "agy", role_hint: "Google Antigravity agent CLI" },
+        CliBackendInfo { id: "muse", label: "Muse", binary: "muse", role_hint: "Meta Muse coding agent CLI" },
+        CliBackendInfo { id: "chatgpt", label: "ChatGPT (Codex)", binary: "codex", role_hint: "OpenAI Codex / ChatGPT CLI" },
+    ]
+    for i in 0..out.len() {
+        if resolve_cli_binary(out[i].binary, base_env) is .Some(resolved) {
+            out[i].resolved_path = resolved
+            out[i].installed = true
+        }
+    }
+    out
+}
+
+/// Formats a compact, readable summary table of all detected AI CLI backends.
+pub fn format_cli_status_table(clis: Vec<CliBackendInfo>, active_provider: Provider) -> str {
+    let active_id = cli_provider_id(active_provider) ?? ""
+    let out = std.bytes.Bytes.new()
+    out.push_str("Crimson AI CLI Backends (no extra API keys needed — uses each CLI's login):\n")
+    for c in clis {
+        let marker = if !active_id.is_empty() && active_id == c.id { "▸ " } else { "  " }
+        let badge = if c.installed { "[✓]" } else { "[ ]" }
+        out.push_str("${marker}${badge} ${c.id}  (${c.label}) — ${c.role_hint}\n")
+        if c.installed {
+            out.push_str("        bin: ${c.resolved_path}\n")
+        } else {
+            out.push_str("        not found on PATH (expected '${c.binary}')\n")
+        }
+    }
+    out.push_str("\nSwitch anytime: /cli opencode | /cli antigravity | /cli muse | /cli chatgpt\n")
+    out.push_str("Re-run onboarding wizard: /setup  (or CLI: crimson setup)\n")
+    out.push_str("Code Mode SDK: cli_list() and cli_run(\"antigravity\", \"...\")\n")
+    out.to_str() ?? ""
+}
+
+/// Strips ANSI CSI/OSC color & cursor sequences from captured CLI output.
+pub fn strip_ansi_escapes(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw)
+    let d = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == 0x1Bu8 && i + 1 < d.len() {
+            let next = d[i + 1]
+            if next == '[' {
+                // CSI sequence: ESC [ ... final byte 0x40..0x7E
+                i += 2
+                while i < d.len() {
+                    let fb = d[i]
+                    i += 1
+                    if fb >= 0x40u8 && fb <= 0x7Eu8 { break }
+                }
+                continue
+            } else if next == ']' {
+                // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                i += 2
+                while i < d.len() {
+                    let ob = d[i]
+                    if ob == 0x07u8 {
+                        i += 1
+                        break
+                    }
+                    if ob == 0x1Bu8 && i + 1 < d.len() && d[i + 1] == '\\' {
+                        i += 2
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            } else {
+                i += 2
+                continue
+            }
+        }
+        if c != '\r' {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn effective_cli_model(model: str) -> str {
+    let m = model.trim()
+    let low = std.text.ascii_lower_str(m)
+    if m.is_empty() || low == "default" || low == "auto" {
+        ""
+    } else {
+        m
+    }
+}
+
+/// Constructs verified non-interactive argv for OpenCode, Antigravity (`agy`), Muse, or ChatGPT (`codex`).
+pub fn build_cli_argv(spec: CliRunSpec) -> Result<Vec<str>, str> {
+    let .Some(cid) = normalize_cli_id(spec.cli_id) else {
+        return .Err("Unknown CLI backend '${spec.cli_id}'. Supported: opencode, antigravity (agy), muse, chatgpt (codex).")
+    }
+    let model = effective_cli_model(spec.model)
+    let prompt_text = if spec.mode == .Plan && (cid == "opencode" || cid == "muse") {
+        "[Crimson PLAN mode: analyze only, do not edit files or run destructive commands]\n\n${spec.prompt}"
+    } else {
+        spec.prompt.clone()
+    }
+
+    if cid == "opencode" {
+        let args: Vec<str> = ["opencode", "run"]
+        if spec.archived {
+            args.push("--archived")
+        }
+        if spec.mode == .Build && spec.auto_approve {
+            args.push("--auto")
+        }
+        if spec.show_thinking {
+            args.push("--thinking")
+        }
+        if !model.is_empty() {
+            args.push("--model")
+            args.push(model)
+        }
+        args.push(prompt_text)
+        return .Ok(args)
+    }
+
+    if cid == "antigravity" {
+        let args: Vec<str> = ["agy", "--output-format", "text", "--mode"]
+        args.push(match spec.mode {
+            .Plan => "plan"
+            .Build => "auto"
+        })
+        if !model.is_empty() {
+            args.push("--model")
+            args.push(model)
+        }
+        args.push("--print")
+        args.push(prompt_text)
+        return .Ok(args)
+    }
+
+    if cid == "muse" {
+        let args: Vec<str> = ["muse", "exec"]
+        if !model.is_empty() {
+            args.push("--model")
+            args.push(model)
+        }
+        args.push(prompt_text)
+        return .Ok(args)
+    }
+
+    // ChatGPT / OpenAI Codex CLI
+    let args: Vec<str> = ["codex", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral"]
+    args.push("-s")
+    args.push(match spec.mode {
+        .Plan => "read-only"
+        .Build => "workspace-write"
+    })
+    if !spec.workspace.trim().is_empty() {
+        args.push("-C")
+        args.push(spec.workspace.clone())
+    }
+    if !model.is_empty() {
+        args.push("-m")
+        args.push(model)
+    }
+    args.push(prompt_text)
+    .Ok(args)
+}
+
+/// Extracts `<run_blood>...</run_blood>` and `<sdk_docs>...</sdk_docs>` (or `<sdk_docs/>`) tool calls
+/// emitted by local AI CLI backends during multi-turn Blood Code Mode, returning `(clean_text, calls)`.
+pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
+    let calls: Vec<ToolCall> = []
+    if !raw_text.contains("<run_blood") && !raw_text.contains("<sdk_docs") {
+        return (raw_text.clone(), calls)
+    }
+
+    let clean = std.bytes.Bytes.with_capacity(raw_text.len())
+    let n = raw_text.len()
+    let pos: u64 = 0
+    let call_seq: u64 = 1
+
+    while pos < n {
+        let next_rb = try raw_text.find_from("<run_blood", pos)
+        let next_sd = try raw_text.find_from("<sdk_docs", pos)
+        let best_pos: Option<u64> = .None
+        let is_rb = false
+        match (next_rb, next_sd) {
+            (.Ok(a), .Ok(b)) => {
+                if a <= b {
+                    best_pos = .Some(a)
+                    is_rb = true
+                } else {
+                    best_pos = .Some(b)
+                    is_rb = false
+                }
+            }
+            (.Ok(a), .Err(_)) => {
+                best_pos = .Some(a)
+                is_rb = true
+            }
+            (.Err(_), .Ok(b)) => {
+                best_pos = .Some(b)
+                is_rb = false
+            }
+            (.Err(_), .Err(_)) => {
+                best_pos = .None
+            }
+        }
+
+        let .Some(tag_start) = best_pos else {
+            let tail: view str = raw_text[pos..]
+            clean.push_str(tail.to_owned())
+            break
+        }
+
+        // Ignore inline quoted/backticked mentions like `<run_blood>` in prose
+        let quoted_prev = if tag_start > 0u64 {
+            let prev_b = raw_text.byte(tag_start - 1u64)
+            prev_b == '`' || prev_b == '"' || prev_b == '\''
+        } else {
+            false
+        }
+        let open_end = match try raw_text.find_from(">", tag_start) {
+            .Ok(gt) => gt
+            .Err(_) => {
+                let tail: view str = raw_text[pos..]
+                clean.push_str(tail.to_owned())
+                break
+            }
+        }
+
+        // Validate boundary after tag name ('>', ' ', '\t', '\r', '\n', or '/')
+        let tag_len: u64 = if is_rb { 10u64 } else { 9u64 }
+        let after_name = tag_start + tag_len
+        let valid_delim = if after_name < n {
+            let nb = raw_text.byte(after_name)
+            nb == '>' || nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' || nb == '/'
+        } else {
+            false
+        }
+
+        if quoted_prev || !valid_delim {
+            let adv = tag_start + 1u64
+            let seg: view str = raw_text[pos..adv]
+            clean.push_str(seg.to_owned())
+            pos = adv
+            continue
+        }
+
+        let open_tag_v: view str = raw_text[tag_start..(open_end + 1u64)]
+        let open_tag = open_tag_v.to_owned()
+        let self_closing = open_tag.ends_with("/>")
+
+        if is_rb {
+            if self_closing {
+                let adv = open_end + 1u64
+                let seg: view str = raw_text[pos..adv]
+                clean.push_str(seg.to_owned())
+                pos = adv
+                continue
+            }
+            let close_start = match try raw_text.find_from("</run_blood>", open_end + 1u64) {
+                .Ok(cs) => cs
+                .Err(_) => {
+                    let adv = open_end + 1u64
+                    let seg: view str = raw_text[pos..adv]
+                    clean.push_str(seg.to_owned())
+                    pos = adv
+                    continue
+                }
+            }
+            let before_v: view str = raw_text[pos..tag_start]
+            clean.push_str(before_v.to_owned())
+            let inner_v: view str = raw_text[(open_end + 1u64)..close_start]
+            let code = inner_v.to_owned().trim()
+            if !code.is_empty() {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"code\":")
+                std.json.push_str(mut jb, code)
+                if (try open_tag.find("timeout_sec=")) is .Ok(tp) {
+                    let rest_v: view str = open_tag[(tp + 12u64)..]
+                    let rest_s = rest_v.to_owned().replace("\"", "").replace("'", "")
+                    let digits = std.bytes.Bytes.new()
+                    for ci in 0..rest_s.len() {
+                        let ch = rest_s.byte(ci)
+                        if ch >= '0' && ch <= '9' { digits.push_byte(ch) } else { break }
+                    }
+                    if parse_u64_digits(digits.to_str() ?? "") is .Some(tsec) {
+                        jb.push_str(",\"timeout_sec\":")
+                        jb.push_u64(tsec)
+                    }
+                }
+                jb.push_byte('}')
+                let args_json = jb.to_str() ?? "{}"
+                let dup = for existing in calls {
+                    if existing.name == "run_blood" && existing.args_json == args_json { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    calls.push(ToolCall {
+                        id: "cli_cm_${call_seq}",
+                        name: "run_blood",
+                        args_json,
+                    })
+                    call_seq += 1u64
+                }
+            }
+            pos = close_start + 12u64
+        } else {
+            let block_end: u64 = open_end + 1u64
+            let flt = ""
+            if self_closing {
+                if (try open_tag.find("filter=")) is .Ok(fp) {
+                    let fv: view str = open_tag[(fp + 7u64)..]
+                    let fs = fv.to_owned().replace("/>", "").replace(">", "").replace("\"", "").replace("'", "").trim()
+                    flt = fs
+                }
+            } else {
+                let close_start = match try raw_text.find_from("</sdk_docs>", open_end + 1u64) {
+                    .Ok(cs) => cs
+                    .Err(_) => {
+                        let adv = open_end + 1u64
+                        let seg: view str = raw_text[pos..adv]
+                        clean.push_str(seg.to_owned())
+                        pos = adv
+                        continue
+                    }
+                }
+                let inner_v: view str = raw_text[(open_end + 1u64)..close_start]
+                flt = inner_v.to_owned().trim()
+                block_end = close_start + 11u64
+            }
+            let before_v: view str = raw_text[pos..tag_start]
+            clean.push_str(before_v.to_owned())
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"filter\":")
+            std.json.push_str(mut jb, flt)
+            jb.push_byte('}')
+            let args_json = jb.to_str() ?? "{}"
+            let dup = for existing in calls {
+                if existing.name == "sdk_docs" && existing.args_json == args_json { break true }
+            } else {
+                false
+            }
+            if !dup {
+                calls.push(ToolCall {
+                    id: "cli_cm_${call_seq}",
+                    name: "sdk_docs",
+                    args_json,
+                })
+                call_seq += 1u64
+            }
+            pos = block_end
+        }
+    }
+
+    ((clean.to_str() ?? "").trim(), calls)
+}
+
+/// Builds a concise prompt carrying Blood Code Mode contract, recent conversation history,
+/// and executed Code Mode tool results for stateless CLI turns (OpenCode, Antigravity, Muse, ChatGPT).
+pub fn build_cli_chat_prompt(
+    cfg: Config,
+    history: Vec<ChatMessage>,
+    workspace_ctx: str,
+    git_branch: str,
+) -> str {
+    let conv: Vec<ChatMessage> = []
+    for m in history {
+        if m.role == .User || m.role == .Assistant || m.role == .Tool {
+            if !m.content.trim().is_empty() || !m.tool_calls_json.is_empty() {
+                conv.push(m.clone())
+            }
+        }
+    }
+    if conv.is_empty() { return "" }
+
+    let last_msg = conv[conv.len() - 1]
+    if !cfg.code_mode && conv.len() == 1 && cfg.mode == .Build && last_msg.role == .User {
+        return last_msg.content.clone()
+    }
+
+    let out = std.bytes.Bytes.new()
+    if !git_branch.is_empty() {
+        out.push_str("[Crimson Host | Workspace: ${cfg.workspace} | branch: ${git_branch} | mode: ${mode_label(cfg.mode)} | code_mode: ${code_mode_label(cfg.code_mode)}]\n")
+    } else {
+        out.push_str("[Crimson Host | Workspace: ${cfg.workspace} | mode: ${mode_label(cfg.mode)} | code_mode: ${code_mode_label(cfg.code_mode)}]\n")
+    }
+
+    if cfg.code_mode {
+        out.push_str("Crimson Blood Code Mode is ACTIVE (capability-sandboxed Blood SDK, caps: [.Net, .Stdio, .Env]).\n")
+        out.push_str("Available Blood Code Mode SDK (`namespace codemode`, each returns `ToolResp { ok, summary, body }`):\n")
+        out.push_str("  fs_list(path, recursive), fs_glob(pattern, path), fs_read(path, start_line, end_line), fs_search(query, is_regex, file_pattern, path), fs_write(path, content), fs_edit(path, target, replacement, replace_all), fs_delete(path), shell(command, timeout_sec), git_status(show_diff), web_fetch(url), cli_list(), cli_run(cli, prompt, model, timeout_sec), search_tools(query, limit), task_list(), task_create(title, prompt, depends_on, assigned_cli), task_update(task_id, status, summary), mcp_call(server, tool, args_json), println(s).\n")
+        out.push_str("To execute Blood Code Mode directly via Crimson's bridge, emit a block in your reply and stop after the closing tag:\n")
+        out.push_str(r#"<run_blood>
+let g = fs_glob("*.blood", ".")
+println("Found: ${g.summary}")
+</run_blood>
+Blood syntax reminder: NO semicolons; use string interpolation "${x}" (NEVER + for strings); `let` is mutable; `.len()` method; `if x is .Some(v)`.
+"#)
+        out.push_str("To query BM25-ranked SDK & synced MCP wrappers, emit:\n")
+        out.push_str("<sdk_docs>optional filter</sdk_docs>\n")
+        out.push_str("Crimson will execute your block in its sandboxed Blood Code Mode bridge and return the result on the next turn. (CLI also provides `crimson codemode run -` and `crimson codemode sdk [filter]`.)\n")
+    }
+
+    if !workspace_ctx.is_empty() && conv.len() <= 3 {
+        let brief = if workspace_ctx.len() > 900 {
+            let cut = workspace_ctx.floor_char_boundary(900)
+            let hv: view str = workspace_ctx[0..cut]
+            "${hv}..."
+        } else {
+            workspace_ctx.clone()
+        }
+        out.push_str("$brief\n")
+    }
+
+    if last_msg.role == .Tool {
+        out.push_str("\nConversation & Blood Code Mode tool execution trace:\n")
+        let start = if conv.len() > 10 { conv.len() - 10 } else { 0 }
+        for i in start..conv.len() {
+            let cm = conv[i]
+            let body = cm.content.trim()
+            if cm.role == .Tool {
+                let lim: u64 = 6000
+                let snippet = if body.len() > lim {
+                    let cut = body.floor_char_boundary(lim)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                let tname = if cm.tool_name.is_empty() { "run_blood" } else { cm.tool_name.clone() }
+                out.push_str("[Crimson Blood Code Mode Result (${tname})]:\n${snippet}\n")
+            } else {
+                let role_s = if cm.role == .User { "User" } else { "Assistant" }
+                let shown = if body.is_empty() && !cm.tool_calls_json.is_empty() {
+                    "(invoked Crimson Blood Code Mode)"
+                } else if body.len() > 900 {
+                    let cut = body.floor_char_boundary(900)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                out.push_str("${role_s}: ${shown}\n")
+            }
+        }
+        out.push_str("\nContinue using the Crimson Blood Code Mode result(s) above. Emit another <run_blood> or <sdk_docs> block if more work is needed, or provide your final answer.\n")
+        return out.to_str() ?? ""
+    }
+
+    if conv.len() > 1 {
+        out.push_str("\nRecent conversation context:\n")
+        let prior_end = conv.len() - 1
+        let start = if prior_end > 8 { prior_end - 8 } else { 0 }
+        for i in start..prior_end {
+            let cm = conv[i]
+            let body = cm.content.trim()
+            if cm.role == .Tool {
+                let snippet = if body.len() > 1800 {
+                    let cut = body.floor_char_boundary(1800)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                let tname = if cm.tool_name.is_empty() { "tool" } else { cm.tool_name.clone() }
+                out.push_str("[Tool ${tname}]: ${snippet}\n")
+            } else {
+                let role_s = if cm.role == .User { "User" } else { "Assistant" }
+                let snippet = if body.len() > 900 {
+                    let cut = body.floor_char_boundary(900)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                out.push_str("${role_s}: ${snippet}\n")
+            }
+        }
+        out.push_str("\nCurrent request:\n")
+    } else {
+        out.push_str("\nUser request:\n")
+    }
+    out.push_str(last_msg.content)
+    out.to_str() ?? last_msg.content
+}
+
+priv fn build_resolved_cli_command(
+    cli_id: str,
+    argv: Vec<str>,
+    workspace: str,
+    base_env: Vec<ShellEnvVar>,
+    timeout_ns: u64,
+) -> Result<std.sys.Command, str> needs { std.sys.Fs } {
+    let binary = cli_binary_name(cli_id)
+    let .Some(resolved) = resolve_cli_binary(binary, base_env) else {
+        return .Err("CLI '${cli_display_name(cli_id)}' ('$binary') was not found on PATH. Run /setup or `crimson cli list` to inspect available CLIs.")
+    }
+    let sh = ShellState.new_host(workspace)
+    sh.base_env = base_env.clone()
+    let run_argv: Vec<str> = [resolved]
+    for i in 1..argv.len() {
+        run_argv.push(argv[i].clone())
+    }
+    .Ok(build_external_command(sh, [], run_argv, timeout_ns))
+}
+
+/// Probes `opencode models` to pick a verified zero-key OpenCode fallback model (prefers `opencode/big-pickle`).
+pub fn pick_opencode_fallback_model(workspace: str, base_env: Vec<ShellEnvVar>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let raw = quick_probe_cli_stdout("opencode", ["opencode", "models"], workspace, base_env)
+    if raw.is_empty() { return .None }
+    let first_free = ""
+    let first_oc = ""
+    for line in raw.lines() {
+        let m = line.trim()
+        if m == "opencode/big-pickle" {
+            return .Some(m)
+        }
+        if first_free.is_empty() && m.starts_with("opencode/") && m.ends_with("-free") {
+            first_free = m.clone()
+        }
+        if first_oc.is_empty() && m.starts_with("opencode/") {
+            first_oc = m
+        }
+    }
+    if !first_free.is_empty() { return .Some(first_free) }
+    if !first_oc.is_empty() { return .Some(first_oc) }
+    .None
+}
+
+priv fn looks_like_auth_error(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    low.contains("authentication") || low.contains("api key") || low.contains("unauthorized") || low.contains("401")
+}
+
+priv fn stream_cli_turn_once(
+    spec: CliRunSpec,
+    base_env: Vec<ShellEnvVar>,
+    timeout_sec: u64,
+    on_delta: str -> (),
+    should_cancel: () -> bool,
+) -> Result<LlmTurn, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if should_cancel() {
+        return .Ok(LlmTurn { cancelled: true })
+    }
+    let .Some(cid) = normalize_cli_id(spec.cli_id) else {
+        return .Err("Unsupported CLI backend '${spec.cli_id}'.")
+    }
+    let argv = match build_cli_argv(spec) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    let clamped_s = if timeout_sec == 0 { 180u64 } else if timeout_sec > 600u64 { 600u64 } else { timeout_sec }
+    let timeout_ns = clamped_s * 1_000_000_000u64
+    let cmd = match build_resolved_cli_command(cid, argv, spec.workspace, base_env, timeout_ns) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to spawn ${cli_display_name(cid)} ('$path'): $kind")
+    }
+
+    let full_text = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let exit_code: u64 = 0u64
+
+    loop {
+        if should_cancel() {
+            child.abort()
+            return .Ok(LlmTurn {
+                text: full_text.to_str() ?? "",
+                cancelled: true,
+            })
+        }
+        if std.sys.Clock.now() >= deadline {
+            child.abort()
+            return .Err("${cli_display_name(cid)} timed out after ${clamped_s}s.")
+        }
+
+        let out_chunk = std.bytes.Bytes.new()
+        let got_out = try {
+            child.read_stdout_within(mut out_chunk, 80_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got_out > 0u64 {
+            let clean = strip_ansi_escapes(out_chunk.to_str() ?? "")
+            if !clean.is_empty() {
+                full_text.push_str(clean)
+                on_delta(clean)
+            }
+        }
+
+        // Drain stderr non-blockingly so Windows pipes never stall
+        let err_chunk = std.bytes.Bytes.new()
+        let got_err = try {
+            child.read_stderr_within(mut err_chunk, 1_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got_err > 0u64 && err_buf.len() < 16_000u64 {
+            err_buf.push_bytes(err_chunk.view_of())
+        }
+
+        if got_out == 0u64 {
+            if (try child.try_wait()) is .Ok(.Some(st)) {
+                exit_code = match st {
+                    .Code { code: c } => c.to_u64()
+                    _ => 1u64
+                }
+                break
+            }
+        }
+    }
+
+    // Drain any final buffered stdout/stderr after exit, then release child handle cleanly
+    for _ in 0..8 {
+        let tail_out = std.bytes.Bytes.new()
+        let got = try {
+            child.read_stdout_within(mut tail_out, 20_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 { break }
+        let clean = strip_ansi_escapes(tail_out.to_str() ?? "")
+        if !clean.is_empty() {
+            full_text.push_str(clean)
+            on_delta(clean)
+        }
+    }
+    for _ in 0..4 {
+        let tail_err = std.bytes.Bytes.new()
+        let got = try {
+            child.read_stderr_within(mut tail_err, 10_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 { break }
+        if err_buf.len() < 16_000u64 {
+            err_buf.push_bytes(tail_err.view_of())
+        }
+    }
+    child.abort()
+
+    let code = exit_code
+    let text_out = (full_text.to_str() ?? "").trim()
+    let err_out = strip_ansi_escapes(err_buf.to_str() ?? "").trim()
+
+    if code != 0u64 {
+        if !text_out.is_empty() && err_out.is_empty() {
+            return .Err("${cli_display_name(cid)} exited $code: $text_out")
+        }
+        if !err_out.is_empty() {
+            return .Err("${cli_display_name(cid)} exited $code: $err_out")
+        }
+        return .Err("${cli_display_name(cid)} exited with status $code.")
+    }
+
+    if text_out.is_empty() && !err_out.is_empty() {
+        return .Ok(LlmTurn { text: err_out })
+    }
+    .Ok(LlmTurn { text: text_out })
+}
+
+/// Streams a single non-interactive turn through OpenCode, Antigravity (`agy`), Muse, or ChatGPT (`codex`).
+/// When OpenCode's default model fails with an auth error, automatically falls back to a ready `opencode/*` model.
+pub fn stream_cli_turn(
+    spec: CliRunSpec,
+    base_env: Vec<ShellEnvVar>,
+    timeout_sec: u64,
+    on_delta: str -> (),
+    should_cancel: () -> bool,
+) -> Result<LlmTurn, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let first = stream_cli_turn_once(spec, base_env, timeout_sec, on_delta, should_cancel)
+    match first {
+        .Ok(turn) => .Ok(turn)
+        .Err(err) => {
+            let cid = normalize_cli_id(spec.cli_id) ?? ""
+            if cid == "opencode" && effective_cli_model(spec.model).is_empty() && looks_like_auth_error(err) && !should_cancel() {
+                if pick_opencode_fallback_model(spec.workspace, base_env) is .Some(fb_model) {
+                    let retry_spec = CliRunSpec {
+                        cli_id: spec.cli_id.clone(),
+                        model: fb_model,
+                        mode: spec.mode,
+                        auto_approve: spec.auto_approve,
+                        show_thinking: spec.show_thinking,
+                        workspace: spec.workspace.clone(),
+                        prompt: spec.prompt.clone(),
+                        archived: spec.archived,
+                    }
+                    return stream_cli_turn_once(retry_spec, base_env, timeout_sec, on_delta, should_cancel)
+                }
+            }
+            .Err(err)
+        }
+    }
+}
+
+/// Runs a one-shot AI CLI request (used by Blood Code Mode `cli_run(...)` and `crimson cli run`).
+pub fn run_cli_oneshot(
+    spec: CliRunSpec,
+    base_env: Vec<ShellEnvVar>,
+    timeout_sec: u64,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if spec.prompt.trim().is_empty() {
+        return ToolOutput { ok: false, summary: "cli_run missing prompt", body: "Missing required 'prompt'." }
+    }
+    let t0 = std.perf.now_ns()
+    let res = stream_cli_turn(spec, base_env, timeout_sec, { _ => () }, { => false })
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    let cid = normalize_cli_id(spec.cli_id) ?? spec.cli_id.clone()
+    match res {
+        .Ok(turn) => ToolOutput {
+            ok: true,
+            summary: "cli:$cid ok (${elapsed_ms}ms)",
+            body: if turn.text.is_empty() { "(no output from $cid)" } else { trunc_output(turn.text, 20_000) },
+        }
+        .Err(err) => ToolOutput {
+            ok: false,
+            summary: "cli:$cid failed (${elapsed_ms}ms)",
+            body: trunc_output(err, 20_000),
+        }
+    }
+}
+
+priv fn quick_probe_cli_stdout(
+    cli_id: str,
+    args: Vec<str>,
+    workspace: str,
+    base_env: Vec<ShellEnvVar>,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cmd = match build_resolved_cli_command(cli_id, args, workspace, base_env, 6_000_000_000u64) {
+        .Ok(c) => c
+        .Err(_) => return ""
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let combined = strip_ansi_escapes("${out.stdout}${out.stderr}").trim()
+            if combined.len() > 600 {
+                let cut = combined.floor_char_boundary(600)
+                let hv: view str = combined[0..cut]
+                "${hv}..."
+            } else {
+                combined
+            }
+        }
+        .Err(_) => ""
+    }
+}
+
+/// Runs Crimson's refined OpenCode-first onboarding setup:
+/// 1) Detects OpenCode, Antigravity (`agy`), Muse, and ChatGPT (`codex`) on PATH.
+/// 2) Inspects OpenCode version, stored auth, and MCP config.
+/// 3) Initializes `.crimson/mcp.json` and `.crimson/codemode/sdk.blood` (with `cli_list` + `cli_run`).
+/// 4) Optionally runs OpenCode (`opencode run --archived`) to analyze the workspace and suggest setup/workflow.
+pub fn run_opencode_onboarding_setup(
+    opts: OnboardingOptions,
+    base_env: Vec<ShellEnvVar>,
+    on_progress: str -> (),
+    should_cancel: () -> bool,
+) -> OnboardingReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let log = std.bytes.Bytes.new()
+    log.push_str("=== Crimson Setup & Onboarding (OpenCode-First) ===\n\n")
+
+    on_progress("Step 1/4: Detecting installed AI CLIs (OpenCode, Antigravity, Muse, ChatGPT)...")
+    let clis = detect_installed_clis(base_env)
+    let enabled: Vec<str> = []
+    let has_opencode = false
+    let first_cli = ""
+    for c in clis {
+        if c.installed {
+            enabled.push(c.id.clone())
+            if c.id == "opencode" { has_opencode = true }
+            if first_cli.is_empty() { first_cli = c.id.clone() }
+        }
+    }
+    let primary = if has_opencode {
+        "opencode"
+    } else if !first_cli.is_empty() {
+        first_cli
+    } else {
+        "ollama"
+    }
+
+    log.push_str("Detected CLI backends (${enabled.len()}/4 ready):\n")
+    for c in clis {
+        let mark = if c.installed { "[✓]" } else { "[ ]" }
+        log.push_str("  $mark ${c.label} (${c.id})")
+        if c.installed {
+            log.push_str(" -> ${c.resolved_path}\n")
+        } else {
+            log.push_str(" — not installed\n")
+        }
+    }
+    log.push_byte('\n')
+
+    if should_cancel() {
+        return OnboardingReport {
+            ok: false,
+            summary: "Onboarding cancelled.",
+            details: log.to_str() ?? "",
+            detected_clis: clis,
+            enabled_clis: enabled,
+            primary_preset: primary,
+        }
+    }
+
+    // Step 2: Inspect OpenCode environment
+    let chosen_model = "default"
+    if has_opencode {
+        on_progress("Step 2/4: Checking OpenCode version, auth, models, and MCP servers...")
+        let oc_ver = quick_probe_cli_stdout("opencode", ["opencode", "--version"], opts.workspace, base_env)
+        let oc_auth = quick_probe_cli_stdout("opencode", ["opencode", "auth", "list"], opts.workspace, base_env)
+        let oc_mcp = quick_probe_cli_stdout("opencode", ["opencode", "mcp", "list"], opts.workspace, base_env)
+        if pick_opencode_fallback_model(opts.workspace, base_env) is .Some(ready_m) {
+            chosen_model = ready_m
+        }
+        log.push_str("OpenCode environment:\n")
+        if !oc_ver.is_empty() { log.push_str("  version: $oc_ver\n") }
+        if !oc_auth.is_empty() {
+            log.push_str("  auth: ${oc_auth.replace("\n", " | ")}\n")
+        }
+        if chosen_model != "default" {
+            log.push_str("  ready model: $chosen_model\n")
+        }
+        if !oc_mcp.is_empty() {
+            log.push_str("  mcp: ${oc_mcp.replace("\n", " | ")}\n")
+        }
+        log.push_byte('\n')
+    } else {
+        on_progress("Step 2/4: OpenCode not found — falling back to $primary...")
+        log.push_str("OpenCode was not found on PATH; selected '$primary' as primary backend.\n\n")
+    }
+
+    // Step 3: Initialize Blood Code Mode SDK & .crimson/mcp.json
+    on_progress("Step 3/4: Initializing Blood Code Mode SDK (with multi-CLI cli_run)...")
+    let flavor = std.path.host_flavor()
+    let cm_dir = if opts.workspace == "." || opts.workspace.is_empty() {
+        opts.codemode_dir.clone()
+    } else {
+        std.path.join_in(flavor, opts.workspace, opts.codemode_dir)
+    }
+    let mcp_path = if opts.workspace == "." || opts.workspace.is_empty() {
+        opts.mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, opts.workspace, opts.mcp_config_path)
+    }
+    let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+
+    let existing_servers = load_mcp_config(mcp_path)
+    let mcp_exists = std.sys.Fs.exists(mcp_path) ?? false
+    if !mcp_exists {
+        let _ = save_mcp_config(mcp_path, existing_servers)
+    }
+    let cached_tools = load_mcp_catalog(cat_path)
+    match ensure_codemode_sdk_files(cm_dir, cached_tools) {
+        .Ok(_) => log.push_str("Blood Code Mode SDK ready at ${cm_dir}/sdk.blood (built-in fs/shell/git/web + cli_list/cli_run + ${cached_tools.len()} MCP tool(s)).\n")
+        .Err(e) => log.push_str("Blood Code Mode SDK warning: $e\n")
+    }
+
+    // Step 4: Optional OpenCode-assisted workspace bootstrap
+    let oc_notes = ""
+    if opts.run_opencode_ai && has_opencode && !should_cancel() {
+        on_progress("Step 4/4: Running OpenCode to analyze workspace & tailor multi-CLI setup...")
+        let cli_names = std.bytes.Bytes.new()
+        for i in 0..enabled.len() {
+            if i > 0 { cli_names.push_str(", ") }
+            cli_names.push_str(enabled[i])
+        }
+        let detected_list = cli_names.to_str() ?? "opencode"
+        let ws_hint = discover_workspace_context(opts.workspace)
+        let setup_prompt = "You are Step 1 of Crimson's onboarding (a pure-Blood coding agent with Blood Code Mode & crsh shell). Do NOT edit any files. Workspace: ${opts.workspace}. Detected CLIs on this PC: ${detected_list}. Context:\n${ws_hint}\nGive a concise setup brief (max 6 short bullets): (1) workspace stack & check/test command, (2) how to pair OpenCode with Antigravity (agy), Muse, and ChatGPT (codex) here, and (3) one practical Blood Code Mode tip."
+        let spec = CliRunSpec {
+            cli_id: "opencode",
+            model: chosen_model.clone(),
+            mode: .Plan,
+            auto_approve: false,
+            show_thinking: false,
+            workspace: opts.workspace.clone(),
+            prompt: setup_prompt,
+            archived: true,
+        }
+        match stream_cli_turn(spec, base_env, opts.timeout_sec, { _ => () }, should_cancel) {
+            .Ok(turn) => {
+                if turn.cancelled {
+                    log.push_str("\nOpenCode bootstrap pass was cancelled (local setup still completed).\n")
+                } else if !turn.text.trim().is_empty() {
+                    oc_notes = turn.text.trim()
+                    log.push_str("\n--- OpenCode Setup Brief ---\n")
+                    log.push_str(oc_notes)
+                    log.push_byte('\n')
+                }
+            }
+            .Err(err) => {
+                log.push_str("\nOpenCode AI bootstrap skipped ($err) — local setup still completed.\n")
+            }
+        }
+    } else {
+        on_progress("Step 4/4: Finalizing quick-start configuration...")
+    }
+
+    log.push_str("\nActive backend set to: $primary\n")
+    log.push_str("Switch CLIs anytime: /cli opencode | /cli antigravity | /cli muse | /cli chatgpt\n")
+    log.push_str("Or orchestrate CLIs in Blood Code Mode via `cli_list()` and `cli_run(\"muse\", \"...\")`.\n")
+
+    OnboardingReport {
+        ok: true,
+        summary: "Onboarding complete! Active: $primary (${enabled.len()}/4 CLIs ready)",
+        details: log.to_str() ?? "",
+        detected_clis: clis,
+        enabled_clis: enabled,
+        primary_preset: primary,
+        primary_model: chosen_model,
+        opencode_notes: oc_notes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless Unit Tests
+// ---------------------------------------------------------------------------
+
+test "cli provider aliases argv builders ansi strip and prompt formatting" {
+    assert normalize_cli_id("OpenCode") == .Some("opencode")
+    assert normalize_cli_id("agy") == .Some("antigravity")
+    assert normalize_cli_id("Antigravity") == .Some("antigravity")
+    assert normalize_cli_id("muse") == .Some("muse")
+    assert normalize_cli_id("codex") == .Some("chatgpt")
+    assert normalize_cli_id("ChatGPT") == .Some("chatgpt")
+    assert normalize_cli_id("unknown") == .None
+
+    assert is_cli_provider(.CliOpenCode)
+    assert is_cli_provider(.CliAntigravity)
+    assert is_cli_provider(.CliMuse)
+    assert is_cli_provider(.CliChatGpt)
+    assert !is_cli_provider(.OpenAiCompat)
+
+    let oc_args = build_cli_argv(CliRunSpec {
+        cli_id: "opencode",
+        model: "anthropic/claude-sonnet-4",
+        mode: .Build,
+        auto_approve: true,
+        prompt: "hello",
+        archived: true,
+    })
+    assert oc_args == .Ok(["opencode", "run", "--archived", "--auto", "--model", "anthropic/claude-sonnet-4", "hello"])
+
+    let agy_args = build_cli_argv(CliRunSpec {
+        cli_id: "agy",
+        mode: .Plan,
+        prompt: "inspect",
+    })
+    assert agy_args == .Ok(["agy", "--output-format", "text", "--mode", "plan", "--print", "inspect"])
+
+    let muse_args = build_cli_argv(CliRunSpec {
+        cli_id: "muse",
+        model: "default",
+        mode: .Build,
+        prompt: "check tests",
+    })
+    assert muse_args == .Ok(["muse", "exec", "check tests"])
+
+    let codex_args = build_cli_argv(CliRunSpec {
+        cli_id: "chatgpt",
+        mode: .Plan,
+        workspace: "repo",
+        prompt: "audit",
+    })
+    assert codex_args == .Ok(["codex", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral", "-s", "read-only", "-C", "repo", "audit"])
+
+    assert strip_ansi_escapes("\x1b[32mOK\x1b[0m\r\n") == "OK\n"
+
+    let cfg = Config { provider: .CliOpenCode, mode: .Build, workspace: "." }
+    let hist: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "first question" },
+        ChatMessage { role: .Assistant, content: "first answer" },
+        ChatMessage { role: .User, content: "follow up" },
+    ]
+    let p = build_cli_chat_prompt(cfg, hist, "", "main")
+    assert p.contains("Crimson Blood Code Mode is ACTIVE")
+    assert p.contains("<run_blood>")
+    assert p.contains("first question")
+    assert p.contains("Current request:\nfollow up")
+
+    // Verify multi-turn Blood Code Mode XML call extraction & backtick-prose immunity
+    let (clean_prose, no_calls) = extract_cli_codemode_calls("You can use `<run_blood>` or `<sdk_docs>` in Crimson.")
+    assert no_calls.is_empty()
+    assert clean_prose.contains("`<run_blood>`")
+
+    let (clean_txt, extracted) = extract_cli_codemode_calls(
+        "Checking SDK first.\n<sdk_docs>github</sdk_docs>\n<run_blood timeout_sec=\"30\">\nlet r = fs_glob(\"*.blood\", \".\")\nprintln(r.summary)\n</run_blood>",
+    )
+    assert clean_txt == "Checking SDK first."
+    assert extracted.len() == 2
+    assert extracted[0].name == "sdk_docs"
+    assert extracted[0].args_json.contains("\"github\"")
+    assert extracted[1].name == "run_blood"
+    assert extracted[1].args_json.contains("fs_glob")
+    assert extracted[1].args_json.contains("\"timeout_sec\":30")
+
+    // Verify self-closing <sdk_docs/> and tool-result follow-up prompt
+    let (_, self_calls) = extract_cli_codemode_calls("<sdk_docs filter=\"task\" />")
+    assert self_calls.len() == 1
+    assert self_calls[0].name == "sdk_docs"
+    assert self_calls[0].args_json.contains("\"task\"")
+
+    let tool_hist: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "list blood files" },
+        ChatMessage { role: .Assistant, content: "", tool_calls_json: encode_tool_calls_json(extracted) },
+        ChatMessage { role: .Tool, content: "22 files found", tool_name: "run_blood" },
+    ]
+    let follow_p = build_cli_chat_prompt(cfg, tool_hist, "", "main")
+    assert follow_p.contains("[Crimson Blood Code Mode Result (run_blood)]:")
+    assert follow_p.contains("22 files found")
+}

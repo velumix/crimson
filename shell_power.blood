@@ -1,0 +1,1679 @@
+// 100% Pure-Blood PowerShell Replacement Engine for Crimson Shell (crsh):
+// - Structured control flow: if/then/elif/else/fi, for/in/do/done, while/do/done, fn name() { ... }
+// - Arithmetic expansion: $(( 1 + 2 * 3 ))
+// - Aliases, source/. scripts, ~/.crshrc profile, and PowerShell muscle-memory aliases (dir, gc, sls, cls, irm...)
+// - Native Pure-Blood built-ins replacing PowerShell cmdlets (ZERO powershell.exe!):
+//   fetch/irm/curl (TLS HTTP), json (jq-style), sha256/sha1, tree, du, replace, cols, xargs,
+//   time, date, sleep, seq, uname, sysinfo, path, open/start, ps, kill, install-shell/uninstall-shell
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Arithmetic Expansion Evaluator: $(( expr ))
+// ---------------------------------------------------------------------------
+
+priv struct ArithParser {
+    src: str
+    pos: u64 = 0
+}
+
+priv fn arith_skip_ws(mut p: ArithParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn arith_parse_cmp(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let lhs = arith_parse_add(mut p, s, extra)
+    loop {
+        arith_skip_ws(mut p)
+        if p.pos + 1 < p.src.len() {
+            let b0 = p.src.byte(p.pos)
+            let b1 = p.src.byte(p.pos + 1)
+            if b0 == '=' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs == rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '!' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs != rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '<' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs <= rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '>' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs >= rhs { 1i64 } else { 0i64 }
+                continue
+            }
+        }
+        if p.pos < p.src.len() {
+            let b0 = p.src.byte(p.pos)
+            if b0 == '<' {
+                p.pos += 1
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs < rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '>' {
+                p.pos += 1
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs > rhs { 1i64 } else { 0i64 }
+                continue
+            }
+        }
+        break
+    }
+    lhs
+}
+
+priv fn arith_parse_add(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let lhs = arith_parse_mul(mut p, s, extra)
+    loop {
+        arith_skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == '+' {
+            p.pos += 1
+            lhs = lhs + arith_parse_mul(mut p, s, extra)
+        } else if b == '-' {
+            p.pos += 1
+            lhs = lhs - arith_parse_mul(mut p, s, extra)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn arith_parse_mul(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let lhs = arith_parse_unary(mut p, s, extra)
+    loop {
+        arith_skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == '*' {
+            p.pos += 1
+            lhs = lhs * arith_parse_unary(mut p, s, extra)
+        } else if b == '/' {
+            p.pos += 1
+            let rhs = arith_parse_unary(mut p, s, extra)
+            lhs = if rhs == 0i64 { 0i64 } else { lhs / rhs }
+        } else if b == '%' {
+            p.pos += 1
+            let rhs = arith_parse_unary(mut p, s, extra)
+            lhs = if rhs == 0i64 { 0i64 } else { lhs % rhs }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn arith_parse_unary(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    arith_skip_ws(mut p)
+    if p.pos >= p.src.len() { return 0i64 }
+    let b = p.src.byte(p.pos)
+    if b == '-' {
+        p.pos += 1
+        return 0i64 - arith_parse_unary(mut p, s, extra)
+    }
+    if b == '+' {
+        p.pos += 1
+        return arith_parse_unary(mut p, s, extra)
+    }
+    if b == '(' {
+        p.pos += 1
+        let val = arith_parse_cmp(mut p, s, extra)
+        arith_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == ')' {
+            p.pos += 1
+        }
+        return val
+    }
+    if b >= '0' && b <= '9' {
+        let start = p.pos
+        while p.pos < p.src.len() && p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9' {
+            p.pos += 1
+        }
+        let v: view str = p.src[start..p.pos]
+        return parse_i64_digits(v.to_owned()) ?? 0i64
+    }
+    if b == '$' {
+        p.pos += 1
+    }
+    if p.pos < p.src.len() && is_ident_start(p.src.byte(p.pos)) {
+        let start = p.pos
+        p.pos += 1
+        while p.pos < p.src.len() && is_ident_cont(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let v: view str = p.src[start..p.pos]
+        let val_s = shell_get_var(s, extra, v.to_owned()) ?? "0"
+        return parse_i64_digits(val_s) ?? 0i64
+    }
+    0i64
+}
+
+/// Evaluates an integer shell arithmetic expression inside `$(( ... ))`.
+pub fn eval_shell_arith(expr: str, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let p = ArithParser { src: expr.trim(), pos: 0 }
+    arith_parse_cmp(mut p, s, extra)
+}
+
+// ---------------------------------------------------------------------------
+// PowerShell Muscle-Memory Aliases & User Aliases / Functions
+// ---------------------------------------------------------------------------
+
+/// Maps PowerShell cmdlet muscle-memory names to Pure-Blood `crsh` built-ins.
+pub fn resolve_powershell_builtin_alias(cmd: str) -> Option<Vec<str>> {
+    let low = std.text.ascii_lower_str(cmd.trim())
+    if low == "dir" || low == "gci" || low == "get-childitem" {
+        .Some(["ls", "-l"])
+    } else if low == "gc" || low == "get-content" {
+        .Some(["cat"])
+    } else if low == "gl" || low == "get-location" {
+        .Some(["pwd"])
+    } else if low == "del" || low == "ri" || low == "remove-item" {
+        .Some(["rm"])
+    } else if low == "copy" || low == "copy-item" {
+        .Some(["cp"])
+    } else if low == "move" || low == "move-item" {
+        .Some(["mv"])
+    } else if low == "md" || low == "new-item" {
+        .Some(["mkdir"])
+    } else if low == "cls" || low == "clear-host" {
+        .Some(["clear"])
+    } else if low == "gcm" || low == "get-command" || low == "where" {
+        .Some(["which"])
+    } else if low == "sls" || low == "select-string" {
+        .Some(["grep"])
+    } else if low == "get-filehash" {
+        .Some(["sha256"])
+    } else if low == "get-process" || low == "gps" {
+        .Some(["ps"])
+    } else if low == "stop-process" || low == "spps" {
+        .Some(["kill"])
+    } else if low == "invoke-restmethod" || low == "invoke-webrequest" || low == "irm" || low == "iwr" {
+        .Some(["fetch"])
+    } else if low == "start-process" {
+        .Some(["open"])
+    } else {
+        .None
+    }
+}
+
+pub fn shell_get_alias(s: ShellState, key: str) -> Option<str> {
+    for kv in s.aliases {
+        if kv.key == key { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn shell_set_alias(mut s: ShellState, key: str, value: str) {
+    for i in 0..s.aliases.len() {
+        if s.aliases[i].key == key {
+            s.aliases[i].value = value.clone()
+            return
+        }
+    }
+    s.aliases.push(ShellEnvVar { key: key.clone(), value: value.clone() })
+}
+
+pub fn shell_unset_alias(mut s: ShellState, key: str) -> bool {
+    let kept: Vec<ShellEnvVar> = []
+    let removed = false
+    for kv in s.aliases {
+        if kv.key == key {
+            removed = true
+        } else {
+            kept.push(kv.clone())
+        }
+    }
+    s.aliases = kept
+    removed
+}
+
+pub fn shell_get_func(s: ShellState, name: str) -> Option<str> {
+    for kv in s.funcs {
+        if kv.key == name { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn shell_set_func(mut s: ShellState, name: str, body: str) {
+    for i in 0..s.funcs.len() {
+        if s.funcs[i].key == name {
+            s.funcs[i].value = body.clone()
+            return
+        }
+    }
+    s.funcs.push(ShellEnvVar { key: name.clone(), value: body.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// PowerShell-Replacement Pure-Blood Built-ins (ZERO powershell.exe!)
+// ---------------------------------------------------------------------------
+
+pub fn is_power_shell_builtin(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == "fetch" || low == "curl" || low == "irm" || low == "iwr"
+        || low == "json" || low == "sha256" || low == "sha1" || low == "hash"
+        || low == "tree" || low == "du" || low == "replace" || low == "cols"
+        || low == "xargs" || low == "time" || low == "date" || low == "sleep"
+        || low == "seq" || low == "uname" || low == "sysinfo" || low == "path"
+        || low == "open" || low == "start" || low == "ps" || low == "kill"
+        || low == "alias" || low == "unalias" || low == "source" || low == "."
+        || low == "install-shell" || low == "uninstall-shell"
+        || (resolve_powershell_builtin_alias(low) is .Some(_))
+}
+
+priv fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn builtin_hash(s: ShellState, args: Vec<str>, stdin_data: str, use_sha1: bool) -> StageResult needs { std.sys.Fs } {
+    if args.len() < 2 {
+        let b = std.bytes.Bytes.new()
+        b.push_str(stdin_data)
+        let h = if use_sha1 {
+            bytes_to_hex_lower(std.crypto.sha1(b.view_of()))
+        } else {
+            bytes_to_hex_lower(std.crypto.sha256(b.view_of()))
+        }
+        return StageResult { code: 0, stdout: "$h  -\n", stderr: "" }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    for i in 1..args.len() {
+        match shell_resolve_path(s, args[i]) {
+            .Err(e) => { err.push_str("${args[0]}: $e\n"); code = 1 }
+            .Ok((host, _)) => {
+                match try std.sys.Fs.read(host) {
+                    .Ok(raw) => {
+                        let h = if use_sha1 {
+                            bytes_to_hex_lower(std.crypto.sha1(raw.view_of()))
+                        } else {
+                            bytes_to_hex_lower(std.crypto.sha256(raw.view_of()))
+                        }
+                        out.push_str("$h  ${args[i]}\n")
+                    }
+                    .Err(std.sys.IoError { path, kind }) => {
+                        err.push_str("${args[0]}: '$path': $kind\n")
+                        code = 1
+                    }
+                }
+            }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn format_human_bytes(n: u64) -> str {
+    if n >= 1_073_741_824u64 {
+        let gb = n / 1_073_741_824u64
+        let tenths = ((n % 1_073_741_824u64) * 10u64) / 1_073_741_824u64
+        "${gb}.${tenths} GB"
+    } else if n >= 1_048_576u64 {
+        let mb = n / 1_048_576u64
+        let tenths = ((n % 1_048_576u64) * 10u64) / 1_048_576u64
+        "${mb}.${tenths} MB"
+    } else if n >= 1024u64 {
+        let kb = n / 1024u64
+        let tenths = ((n % 1024u64) * 10u64) / 1024u64
+        "${kb}.${tenths} KB"
+    } else {
+        "${n} B"
+    }
+}
+
+priv fn du_walk_size(host_path: str, depth: u64) -> (u64, u64) needs { std.sys.Fs } {
+    if depth > 16u64 { return (0u64, 0u64) }
+    match try std.sys.Fs.stat(host_path) {
+        .Err(_) => (0u64, 0u64)
+        .Ok(st) => {
+            if st.kind == .File {
+                (st.len, 1u64)
+            } else if st.kind == .Dir {
+                let total: u64 = 0
+                let files: u64 = 0
+                let entries = std.sys.Fs.list(host_path) ?? []
+                let flavor = std.path.host_flavor()
+                for e in entries {
+                    let child = std.path.join_in(flavor, host_path, e.name)
+                    let (sz, fc) = du_walk_size(child, depth + 1u64)
+                    total += sz
+                    files += fc
+                }
+                (total, files)
+            } else {
+                (0u64, 0u64)
+            }
+        }
+    }
+}
+
+priv fn builtin_du(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let targets: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-s" || args[i] == "-h" || args[i] == "-sh" { continue }
+        targets.push(args[i].clone())
+    }
+    if targets.is_empty() { targets.push(".") }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    for t in targets {
+        match shell_resolve_path(s, t) {
+            .Err(e) => { err.push_str("du: $e\n"); code = 1 }
+            .Ok((host, _)) => {
+                let (bytes, files) = du_walk_size(host, 0u64)
+                out.push_str("${format_human_bytes(bytes)}\t($files files)\t$t\n")
+            }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn tree_walk_rec(
+    dir: str,
+    prefix: str,
+    depth: u64,
+    max_depth: u64,
+    mut dirs_n: u64,
+    mut files_n: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if depth >= max_depth || files_n + dirs_n > 500u64 { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name == ".git" || e.name == "node_modules" || e.name == "target" { continue }
+        names.push(e.name.clone())
+    }
+    sort_strings_asc(mut names)
+    let flavor = std.path.host_flavor()
+    for i in 0..names.len() {
+        let nm = names[i]
+        let full = std.path.join_in(flavor, dir, nm)
+        let is_last = i + 1u64 == names.len()
+        let glyph = if is_last { "└── " } else { "├── " }
+        let is_dir = if (try std.sys.Fs.stat(full)) is .Ok(st) { st.kind == .Dir } else { false }
+        if is_dir {
+            dirs_n += 1
+            out.push_str("${prefix}${glyph}${nm}/\n")
+            let next_p = if is_last { "${prefix}    " } else { "${prefix}│   " }
+            tree_walk_rec(full, next_p, depth + 1u64, max_depth, mut dirs_n, mut files_n, mut out)
+        } else {
+            files_n += 1
+            out.push_str("${prefix}${glyph}${nm}\n")
+        }
+    }
+}
+
+priv fn builtin_tree(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let max_depth: u64 = 3u64
+    let target = "."
+    let i: u64 = 1
+    while i < args.len() {
+        if (args[i] == "-L" || args[i] == "--depth") && i + 1 < args.len() {
+            i += 1
+            max_depth = parse_u64_digits(args[i]) ?? 3u64
+        } else if !args[i].starts_with("-") {
+            target = args[i].clone()
+        }
+        i += 1
+    }
+    let (host, _) = match shell_resolve_path(s, target) {
+        .Ok(p) => p
+        .Err(e) => return StageResult { code: 1, stdout: "", stderr: "tree: $e\n" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$target\n")
+    let dirs_n: u64 = 0
+    let files_n: u64 = 0
+    tree_walk_rec(host, "", 0u64, max_depth, mut dirs_n, mut files_n, mut out)
+    out.push_str("\n$dirs_n directories, $files_n files\n")
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+/// Pure-Blood `json` built-in (replaces PowerShell `ConvertFrom-Json`/`ConvertTo-Json` & `jq`).
+priv fn pretty_format_json(raw: str, compact: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw.trim())
+    let d = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len() + 128u64)
+    let in_str = false
+    let esc = false
+    let indent: u64 = 0
+    for i in 0..d.len() {
+        let c = d[i]
+        if in_str {
+            out.push_byte(c)
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            out.push_byte(c)
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            continue
+        } else if c == '{' || c == '[' {
+            out.push_byte(c)
+            if !compact {
+                indent += 1
+                out.push_byte('\n')
+                for _ in 0..(indent * 2u64) { out.push_byte(' ') }
+            }
+        } else if c == '}' || c == ']' {
+            if !compact {
+                if indent > 0u64 { indent -= 1 }
+                out.push_byte('\n')
+                for _ in 0..(indent * 2u64) { out.push_byte(' ') }
+            }
+            out.push_byte(c)
+        } else if c == ',' {
+            out.push_byte(',')
+            if !compact {
+                out.push_byte('\n')
+                for _ in 0..(indent * 2u64) { out.push_byte(' ') }
+            }
+        } else if c == ':' {
+            out.push_byte(':')
+            if !compact { out.push_byte(' ') }
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn split_json_path_segments(path: str) -> Vec<str> {
+    let clean = path.trim().replace("[", ".").replace("]", "")
+    let out: Vec<str> = []
+    for seg in clean.split(".") {
+        let t = seg.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn json_descend_and_format(
+    mut cur: std.json.Cursor,
+    segs: Vec<str>,
+    si: u64,
+    keys_mode: bool,
+    len_mode: bool,
+    compact: bool,
+    fallback_raw: str,
+) -> StageResult {
+    if si < segs.len() {
+        let seg = segs[si]
+        if parse_u64_digits(seg) is .Some(idx) {
+            return match try cur.index(idx) {
+                .Ok(next_in) => {
+                    let next = next_in
+                    json_descend_and_format(mut next, segs, si + 1u64, keys_mode, len_mode, compact, fallback_raw)
+                }
+                .Err(e) => StageResult { code: 1, stdout: "", stderr: "json: index [$idx] failed: $e\n" }
+            }
+        } else {
+            return match try cur.field(seg) {
+                .Ok(next_in) => {
+                    let next = next_in
+                    json_descend_and_format(mut next, segs, si + 1u64, keys_mode, len_mode, compact, fallback_raw)
+                }
+                .Err(e) => StageResult { code: 1, stdout: "", stderr: "json: field '$seg' not found: $e\n" }
+            }
+        }
+    }
+
+    if keys_mode {
+        let out = std.bytes.Bytes.new()
+        let count: u64 = 0
+        while (cur.next_field() ?? .None) is .Some(f) {
+            let kb = std.bytes.Bytes.new()
+            kb.push_bytes(f.key_raw)
+            out.push_str(kb.to_str() ?? "")
+            out.push_byte('\n')
+            count += 1
+        }
+        return StageResult { code: if count > 0u64 { 0 } else { 1 }, stdout: out.to_str() ?? "", stderr: "" }
+    }
+
+    if len_mode {
+        let n: u64 = 0
+        let raw_bytes = cur.raw() ?? []
+        if !raw_bytes.is_empty() && raw_bytes[0] == '[' {
+            while (cur.next_elem() ?? .None) is .Some(_) { n += 1 }
+        } else if !raw_bytes.is_empty() && raw_bytes[0] == '{' {
+            while (cur.next_field() ?? .None) is .Some(_) { n += 1 }
+        } else if (try cur.as_str()) is .Ok(sv) {
+            n = sv.len()
+        }
+        return StageResult { code: 0, stdout: "$n\n", stderr: "" }
+    }
+
+    // If extracting a leaf string, print clean unquoted text (like `jq -r` / PowerShell property access)
+    if !segs.is_empty() {
+        if (try cur.as_str()) is .Ok(sv) {
+            return StageResult { code: 0, stdout: "$sv\n", stderr: "" }
+        }
+    }
+
+    let raw_node = cur.raw() ?? []
+    let nb = std.bytes.Bytes.new()
+    nb.push_bytes(raw_node)
+    let node_str = nb.to_str() ?? fallback_raw
+    StageResult { code: 0, stdout: "${pretty_format_json(node_str, compact)}\n", stderr: "" }
+}
+
+priv fn builtin_json(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let compact = false
+    let keys_mode = false
+    let len_mode = false
+    let query_path = ""
+    let file_arg = ""
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--compact" || a == "-c" {
+            compact = true
+        } else if a == "--keys" || a == "-k" {
+            keys_mode = true
+        } else if a == "--len" || a == "-l" {
+            len_mode = true
+        } else if a.starts_with(".") && query_path.is_empty() {
+            query_path = a.clone()
+        } else if file_arg.is_empty() {
+            file_arg = a.clone()
+        }
+    }
+
+    let raw = if !file_arg.is_empty() {
+        match read_file_or_err(s, file_arg) {
+            .Ok(t) => t
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "json: $e\n" }
+        }
+    } else {
+        stdin_data.clone()
+    }
+    let trimmed = strip_utf8_bom(raw).trim()
+    if trimmed.is_empty() {
+        return StageResult { code: 1, stdout: "", stderr: "json: empty input\n" }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(trimmed)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let segs = split_json_path_segments(query_path)
+    json_descend_and_format(mut cur, segs, 0u64, keys_mode, len_mode, compact, trimmed)
+}
+
+/// Pure-Blood HTTPS/HTTP client built-in (`fetch` / `irm` / `iwr` / `curl`) — ZERO PowerShell!
+priv fn builtin_fetch(
+    s: ShellState,
+    args: Vec<str>,
+    stdin_data: str,
+) -> StageResult needs { std.sys.Fs, http.Client } {
+    let method = "GET"
+    let url = ""
+    let body = ""
+    let out_file = ""
+    let include_hdrs = false
+    let hdrs: Vec<(str, str)> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-X" || a == "--method") && i + 1 < args.len() {
+            i += 1
+            method = std.text.ascii_upper_str(args[i])
+        } else if (a == "-H" || a == "--header") && i + 1 < args.len() {
+            i += 1
+            let h = args[i]
+            if (try h.find(":")) is .Ok(col) {
+                let kv: view str = h[0..col]
+                let k = kv.to_owned().trim()
+                let vv: view str = h[(col + 1)..]
+                let v = vv.to_owned().trim()
+                hdrs.push((k, v))
+            }
+        } else if (a == "-d" || a == "--data") && i + 1 < args.len() {
+            i += 1
+            let d = args[i]
+            if d.starts_with("@") && d.len() > 1 {
+                let pv: view str = d[1..]
+                match read_file_or_err(s, pv.to_owned()) {
+                    .Ok(txt) => body = txt
+                    .Err(e) => return StageResult { code: 1, stdout: "", stderr: "fetch: $e\n" }
+                }
+            } else {
+                body = d.clone()
+            }
+            if method == "GET" { method = "POST" }
+        } else if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            i += 1
+            out_file = args[i].clone()
+        } else if a == "-i" || a == "--include" {
+            include_hdrs = true
+        } else if a == "-s" || a == "-S" || a == "-L" || a == "-fsSL" || a == "-sS" {
+            // Curl-compatible quiet/redirect flags accepted seamlessly
+            let _ = a.len()
+        } else if !a.starts_with("-") && url.is_empty() {
+            url = a.clone()
+        }
+        i += 1
+    }
+
+    if body.is_empty() && !stdin_data.is_empty() && (method == "POST" || method == "PUT" || method == "PATCH") {
+        body = stdin_data.clone()
+    }
+    if url.is_empty() {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: fetch [-X METHOD] [-H 'K: V'] [-d body] [-o file] [-i] <url>\n" }
+    }
+
+    let req = if method == "POST" {
+        http.ClientRequest.post(url)
+    } else if method == "PUT" {
+        http.ClientRequest.put(url)
+    } else if method == "DELETE" {
+        http.ClientRequest.delete(url)
+    } else {
+        http.ClientRequest.get(url)
+    }
+    req = try {
+        req.with_header("User-Agent", "crsh/1.0 (Crimson Pure-Blood Shell)")?
+    } catch {
+        err => return StageResult { code: 1, stdout: "", stderr: "fetch: invalid User-Agent header: $err\n" }
+    }
+    if !body.is_empty() {
+        if body.trim().starts_with("{") || body.trim().starts_with("[") {
+            req = req.with_json_body(body)
+        } else {
+            req = req.with_text_body(body)
+        }
+    }
+    for h in hdrs {
+        let (k, v) = h
+        req = try {
+            req.with_header(k, v)?
+        } catch {
+            err => return StageResult { code: 1, stdout: "", stderr: "fetch: invalid header '$k': $err\n" }
+        }
+    }
+
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r
+        .Err(err) => return StageResult { code: 1, stdout: "", stderr: "fetch: ${err.describe()}\n" }
+    }
+    let resp_body = resp.text() ?? ""
+    if !out_file.is_empty() {
+        if write_file_mode(s, out_file, resp_body, false) is .Err(e) {
+            return StageResult { code: 1, stdout: "", stderr: "fetch: $e\n" }
+        }
+        return StageResult { code: if resp.is_ok() { 0 } else { 1 }, stdout: "Saved ${resp_body.len()} bytes (HTTP ${resp.status}) -> $out_file\n", stderr: "" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if include_hdrs {
+        out.push_str("HTTP ${resp.status}\n\n")
+    }
+    out.push_str(resp_body)
+    if !resp_body.ends_with("\n") { out.push_byte('\n') }
+    StageResult {
+        code: if resp.is_ok() { 0 } else { 1 },
+        stdout: out.to_str() ?? "",
+        stderr: if resp.is_ok() { "" } else { "fetch: HTTP ${resp.status}\n" },
+    }
+}
+
+priv fn builtin_replace(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let pos: Vec<str> = []
+    for i in 1..args.len() {
+        pos.push(args[i].clone())
+    }
+    if pos.len() < 2u64 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: replace <target> <replacement> [file...]\n" }
+    }
+    let target = pos[0]
+    let repl = pos[1]
+    if pos.len() == 2u64 {
+        return StageResult { code: 0, stdout: stdin_data.replace(target, repl), stderr: "" }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    for i in 2..pos.len() {
+        match read_file_or_err(s, pos[i]) {
+            .Ok(txt) => out.push_str(txt.replace(target, repl))
+            .Err(e) => { err.push_str("replace: $e\n"); code = 1 }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn builtin_cols(args: Vec<str>, stdin_data: str) -> StageResult {
+    let delim = ""
+    let col_spec = "1"
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "-d" && i + 1 < args.len() {
+            i += 1
+            delim = args[i].clone()
+        } else {
+            col_spec = args[i].clone()
+        }
+        i += 1
+    }
+    let indices: Vec<u64> = []
+    for tok in col_spec.split(",") {
+        if parse_u64_digits(tok) is .Some(n) && n >= 1u64 {
+            indices.push(n - 1u64)
+        }
+    }
+    if indices.is_empty() { indices.push(0u64) }
+    let out = std.bytes.Bytes.new()
+    for line in stdin_data.lines() {
+        let fields: Vec<str> = []
+        if delim.is_empty() {
+            for p in line.split(" ") {
+                let t = p.trim()
+                if !t.is_empty() { fields.push(t) }
+            }
+        } else {
+            for p in line.split(delim) { fields.push(p.clone()) }
+        }
+        let emitted: u64 = 0
+        for idx in indices {
+            if idx < fields.len() {
+                if emitted > 0u64 { out.push_byte('\t') }
+                out.push_str(fields[idx])
+                emitted += 1
+            }
+        }
+        if emitted > 0u64 { out.push_byte('\n') }
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_seq(args: Vec<str>) -> StageResult {
+    if args.len() < 2u64 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: seq [start] <end>\n" }
+    }
+    let start: i64 = if args.len() >= 3u64 { parse_i64_digits(args[1]) ?? 1i64 } else { 1i64 }
+    let end: i64 = if args.len() >= 3u64 { parse_i64_digits(args[2]) ?? 1i64 } else { parse_i64_digits(args[1]) ?? 1i64 }
+    let out = std.bytes.Bytes.new()
+    let cur = start
+    let guard: u64 = 0
+    while cur <= end && guard < 10_000u64 {
+        out.push_str("$cur\n")
+        cur += 1
+        guard += 1
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_date(args: Vec<str>) -> StageResult needs { std.sys.Clock } {
+    if args.len() >= 2 && (args[1] == "--unix" || args[1] == "+%s") {
+        let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+        return StageResult { code: 0, stdout: "$now_s\n", stderr: "" }
+    }
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    StageResult { code: 0, stdout: "$ts\n", stderr: "" }
+}
+
+priv fn builtin_sleep(args: Vec<str>) -> StageResult needs { std.sys.Clock } {
+    if args.len() < 2 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: sleep <seconds | Nms>\n" }
+    }
+    let a = std.text.ascii_lower_str(args[1].trim())
+    let ms: i64 = if a.ends_with("ms") && a.len() > 2 {
+        let nv: view str = a[0..(a.len() - 2)]
+        (parse_u64_digits(nv.to_owned()) ?? 0u64).to_i64()
+    } else {
+        ((parse_u64_digits(a) ?? 0u64) * 1000u64).to_i64()
+    }
+    if ms > 0i64 && ms <= 60_000i64 {
+        std.sys.Clock.sleep(std.time.millis(ms))
+    }
+    StageResult { code: 0, stdout: "", stderr: "" }
+}
+
+priv fn builtin_sysinfo(s: ShellState) -> StageResult needs { std.sys.Fs } {
+    let os_name = match std.os.target() {
+        .Windows => "Windows"
+        .MacOs => "macOS"
+        .Linux => "Linux"
+        _ => "Other"
+    }
+    let path_str = shell_get_var(s, [], "PATH") ?? ""
+    let dirs = std.path.split_paths_in(std.path.host_flavor(), path_str)
+    let has_blood = shell_which(s, [], "blood", true) ?? "(not on PATH)"
+    let has_crimson = shell_which(s, [], "crimson", true) ?? "(not on PATH)"
+    let out = std.bytes.Bytes.new()
+    out.push_str("Crimson Shell (crsh) 1.0 — 100% Pure-Blood PowerShell Replacement\n")
+    out.push_str("  OS:         $os_name\n")
+    out.push_str("  CWD:        ${s.display_cwd()}\n")
+    out.push_str("  Home:       ${s.home_dir}\n")
+    out.push_str("  Sandbox:    ${if s.sandbox { "workspace-sandboxed" } else { "full host" }}\n")
+    out.push_str("  PATH dirs:  ${dirs.len()}\n")
+    out.push_str("  Aliases:    ${s.aliases.len()} user (+ PowerShell compat)\n")
+    out.push_str("  Functions:  ${s.funcs.len()}\n")
+    out.push_str("  blood:      $has_blood\n")
+    out.push_str("  crimson:    $has_crimson\n")
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_path(mut s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let sep = if std.os.target() is .Windows { ";" } else { ":" }
+    if args.len() >= 3 && std.text.ascii_lower_str(args[1]) == "add" {
+        let cur = shell_get_var(s, [], "PATH") ?? ""
+        let next = if cur.is_empty() { args[2].clone() } else { "${args[2]}${sep}${cur}" }
+        shell_set_var(mut s, "PATH", next)
+        return StageResult { code: 0, stdout: "Prepended '${args[2]}' to session PATH.\n", stderr: "" }
+    }
+    let path_str = shell_get_var(s, [], "PATH") ?? ""
+    let dirs = std.path.split_paths_in(flavor, path_str)
+    let out = std.bytes.Bytes.new()
+    for d in dirs {
+        if d.is_empty() { continue }
+        let ok = if (try std.sys.Fs.stat(d)) is .Ok(st) { st.kind == .Dir } else { false }
+        let mark = if ok { "[✓]" } else { "[✗]" }
+        out.push_str("  $mark $d\n")
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_open(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Process } {
+    if args.len() < 2 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: open <file | folder | url>\n" }
+    }
+    if s.read_only {
+        return StageResult { code: 1, stdout: "", stderr: "open: blocked in read-only mode\n" }
+    }
+    let target = args[1]
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let ok = open_system_browser(target)
+        return StageResult { code: if ok { 0 } else { 1 }, stdout: if ok { "Opened $target\n" } else { "" }, stderr: if ok { "" } else { "open: failed to launch browser\n" } }
+    }
+    let host_target = match shell_resolve_path(s, target) {
+        .Ok((h, _)) => h
+        .Err(e) => return StageResult { code: 1, stdout: "", stderr: "open: $e\n" }
+    }
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("explorer.exe")
+        c.args = [host_target]
+        c
+    } else if std.os.target() is .MacOs {
+        let c = std.sys.command("open")
+        c.args = [host_target]
+        c
+    } else {
+        let c = std.sys.command("xdg-open")
+        c.args = [host_target]
+        c
+    }
+    cmd.timeout_ns = 5_000_000_000u64
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(_) => StageResult { code: 0, stdout: "Opened $target\n", stderr: "" }
+        .Err(std.sys.IoError { path, kind }) => StageResult { code: 1, stdout: "", stderr: "open: '$path': $kind\n" }
+    }
+}
+
+priv fn builtin_ps(args: Vec<str>) -> StageResult needs { std.sys.Process } {
+    let filter = ""
+    for i in 1..args.len() {
+        if !args[i].starts_with("-") && filter.is_empty() {
+            filter = std.text.ascii_lower_str(args[i])
+        }
+    }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("tasklist.exe")
+        cmd.args = ["/FO", "CSV", "/NH"]
+        cmd.timeout_ns = 8_000_000_000u64
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("PID\tMEM\tNAME\n")
+                for line in out.stdout.lines() {
+                    let t = line.trim()
+                    if t.is_empty() { continue }
+                    if !filter.is_empty() && !std.text.ascii_lower_str(t).contains(filter) { continue }
+                    let parts = t.split("\",\"")
+                    if parts.len() >= 5u64 {
+                        let name = parts[0].replace("\"", "")
+                        let pid = parts[1].replace("\"", "")
+                        let mem = parts[4].replace("\"", "")
+                        b.push_str("$pid\t$mem\t$name\n")
+                    }
+                }
+                StageResult { code: 0, stdout: b.to_str() ?? "", stderr: "" }
+            }
+            .Err(std.sys.IoError { path, kind }) => StageResult { code: 1, stdout: "", stderr: "ps: '$path': $kind\n" }
+        }
+    } else {
+        let cmd = std.sys.command("ps")
+        cmd.args = ["-eo", "pid,comm"]
+        cmd.timeout_ns = 5_000_000_000u64
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => StageResult { code: 0, stdout: out.stdout, stderr: out.stderr }
+            .Err(std.sys.IoError { path, kind }) => StageResult { code: 1, stdout: "", stderr: "ps: '$path': $kind\n" }
+        }
+    }
+}
+
+priv fn builtin_kill(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Process } {
+    if s.read_only {
+        return StageResult { code: 1, stdout: "", stderr: "kill: blocked in read-only mode\n" }
+    }
+    let force = false
+    let pids: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-9" || args[i] == "-f" || args[i] == "--force" {
+            force = true
+        } else if !args[i].starts_with("-") {
+            pids.push(args[i].clone())
+        }
+    }
+    if pids.is_empty() {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: kill [-9|-f] <pid...>\n" }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    for pid in pids {
+        let cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("taskkill.exe")
+            c.args = if force { ["/F", "/PID", pid.clone()] } else { ["/PID", pid.clone()] }
+            c
+        } else {
+            let c = std.sys.command("kill")
+            c.args = if force { ["-9", pid.clone()] } else { [pid.clone()] }
+            c
+        }
+        cmd.timeout_ns = 5_000_000_000u64
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(r) => {
+                if !r.stdout.is_empty() { out.push_str(r.stdout) }
+                if !r.stderr.is_empty() { err.push_str(r.stderr) }
+                let rc = match r.status {
+                    .Code { code: c } => c.to_u64()
+                    _ => 1u64
+                }
+                if rc != 0u64 { code = rc }
+            }
+            .Err(std.sys.IoError { path, kind }) => { err.push_str("kill: '$path': $kind\n"); code = 1 }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Windows Terminal Default Shell Installer (Zero PowerShell!)
+// ---------------------------------------------------------------------------
+
+priv const CRSH_WT_GUID: str = "{c71a5001-b100-4c75-9a11-000000000001}"
+priv const WIN_PS_GUID: str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}"
+
+priv fn find_windows_terminal_settings(s: ShellState) -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return .None }
+    let local_app = shell_get_var(s, [], "LOCALAPPDATA") ?? ""
+    if local_app.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    let pkgs_dir = std.path.join_in(flavor, local_app, "Packages")
+    let entries = std.sys.Fs.list(pkgs_dir) ?? []
+    for e in entries {
+        if e.name.starts_with("Microsoft.WindowsTerminal") {
+            let cand = std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, pkgs_dir, e.name), "LocalState"), "settings.json")
+            if std.sys.Fs.exists(cand) ?? false {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+priv fn replace_json_string_field(raw: str, field_name: str, new_val: str) -> str {
+    let needle = "\"${field_name}\""
+    let .Ok(pos) = try raw.find(needle) else { return raw.clone() }
+    let .Ok(col) = try raw.find_from(":", pos + needle.len()) else { return raw.clone() }
+    let .Ok(q1) = try raw.find_from("\"", col + 1u64) else { return raw.clone() }
+    let .Ok(q2) = try raw.find_from("\"", q1 + 1u64) else { return raw.clone() }
+    let head_v: view str = raw[0..q1]
+    let head = head_v.to_owned()
+    let tail_v: view str = raw[(q2 + 1u64)..]
+    let tail = tail_v.to_owned()
+    let jb = std.bytes.Bytes.new()
+    std.json.push_str(mut jb, new_val)
+    "${head}${jb.to_str() ?? "\"\""}${tail}"
+}
+
+/// Registers Crimson Shell (`crsh`) as the default profile in Windows Terminal & writes `~/.crshrc` (100% Pure Blood).
+pub fn install_crsh_as_windows_default(s: ShellState) -> Result<str, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let crsh_bin = shell_which(s, [], "crsh", true) ?? std.path.join_in(flavor, std.path.join_in(flavor, s.home_dir, ".local/bin"), "crsh.exe")
+    let log = std.bytes.Bytes.new()
+
+    // 1. Ensure starter ~/.crshrc exists
+    if !s.home_dir.is_empty() && s.home_dir != "." {
+        let rc_path = std.path.join_in(flavor, s.home_dir, ".crshrc")
+        if !(std.sys.Fs.exists(rc_path) ?? false) {
+            let starter = "# Crimson Shell (crsh) startup profile — 100% Pure Blood\nalias ll='ls -la'\nalias gs='git status'\nalias bc='blood check'\nalias bt='blood test'\n"
+            match try std.sys.write_text(rc_path, starter) {
+                .Ok(_) => log.push_str("Created starter profile: $rc_path\n")
+                .Err(e) => log.push_str("Warning creating profile '$rc_path': $e\n")
+            }
+        } else {
+            log.push_str("Kept existing profile: $rc_path\n")
+        }
+    }
+
+    // 2. Patch Windows Terminal settings.json cleanly (preserving backup)
+    let .Some(wt_path) = find_windows_terminal_settings(s) else {
+        log.push_str("Windows Terminal settings.json not found — standalone `crsh.exe` is ready on PATH.\n")
+        return .Ok(log.to_str() ?? "")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(wt_path)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed reading '$path': $kind")
+        std.Malformed { .. } => return .Err("Windows Terminal settings.json is not valid UTF-8")
+    }
+    let bak_path = "${wt_path}.crsh.bak"
+    if !(std.sys.Fs.exists(bak_path) ?? false) {
+        match try std.sys.write_text(bak_path, raw) {
+            .Ok(_) => log.push_str("Backed up Windows Terminal settings -> $bak_path\n")
+            .Err(e) => log.push_str("Warning creating backup '$bak_path': $e\n")
+        }
+    }
+
+    let has_profile = raw.contains("\"Crimson Shell (crsh)\"")
+    let updated = replace_json_string_field(raw, "defaultProfile", CRSH_WT_GUID)
+    if !has_profile {
+        if (try updated.find("\"profiles\"")) is .Ok(prof_pos) {
+            if (try updated.find_from("\"list\"", prof_pos)) is .Ok(list_pos) {
+                if (try updated.find_from("[", list_pos)) is .Ok(br) {
+                    let cmdline = "${crsh_bin} --repl"
+                    let cb = std.bytes.Bytes.new()
+                    std.json.push_str(mut cb, cmdline)
+                    let entry = "\n            {\n                \"commandline\": ${cb.to_str() ?? "\"crsh.exe --repl\""},\n                \"cursorColor\": \"#E11D48\",\n                \"background\": \"#0F1116\",\n                \"foreground\": \"#F1F5F9\",\n                \"guid\": \"${CRSH_WT_GUID}\",\n                \"hidden\": false,\n                \"name\": \"Crimson Shell (crsh)\",\n                \"startingDirectory\": \"%USERPROFILE%\"\n            },"
+                    let head_v: view str = updated[0..(br + 1u64)]
+                    let head = head_v.to_owned()
+                    let tail_v: view str = updated[(br + 1u64)..]
+                    let tail = tail_v.to_owned()
+                    updated = "${head}${entry}${tail}"
+                }
+            }
+        }
+    }
+
+    try {
+        std.sys.write_text(wt_path, updated)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed writing '$path': $kind")
+    }
+    log.push_str("Registered 'Crimson Shell (crsh)' and set as Windows Terminal defaultProfile ($wt_path).\n")
+    log.push_str("Run `crsh uninstall-shell` anytime to restore Windows PowerShell as default.\n")
+    .Ok(log.to_str() ?? "")
+}
+
+/// Restores Windows PowerShell as Windows Terminal's defaultProfile.
+pub fn uninstall_crsh_windows_default(s: ShellState) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(wt_path) = find_windows_terminal_settings(s) else {
+        return .Ok("Windows Terminal settings.json not found.\n")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(wt_path)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed reading '$path': $kind")
+        std.Malformed { .. } => return .Err("Invalid UTF-8 in settings.json")
+    }
+    let updated = replace_json_string_field(raw, "defaultProfile", WIN_PS_GUID)
+    try {
+        std.sys.write_text(wt_path, updated)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed writing '$path': $kind")
+    }
+    .Ok("Restored Windows PowerShell as Windows Terminal defaultProfile ($wt_path).\n")
+}
+
+/// Dispatcher for all new Pure-Blood PowerShell-replacement built-ins.
+pub fn run_power_shell_builtin(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    stdin_data: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> Option<StageResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let low = std.text.ascii_lower_str(args[0])
+
+    // Built-in PowerShell muscle-memory aliases (dir, gc, gl, del, copy, move, md, cls, gcm, sls, irm, gps...)
+    if resolve_powershell_builtin_alias(low) is .Some(mapped) {
+        let expanded: Vec<str> = []
+        for m in mapped { expanded.push(m.clone()) }
+        for i in 1..args.len() { expanded.push(args[i].clone()) }
+        if is_power_shell_builtin(expanded[0]) && expanded[0] != args[0] {
+            return run_power_shell_builtin(mut s, extra, expanded, stdin_data, timeout_ns, depth)
+        }
+        return .Some(run_shell_builtin(mut s, extra, expanded, stdin_data, timeout_ns))
+    }
+
+    if low == "fetch" || low == "curl" {
+        return .Some(builtin_fetch(s, args, stdin_data))
+    }
+    if low == "json" {
+        return .Some(builtin_json(s, args, stdin_data))
+    }
+    if low == "sha256" || low == "hash" {
+        return .Some(builtin_hash(s, args, stdin_data, false))
+    }
+    if low == "sha1" {
+        return .Some(builtin_hash(s, args, stdin_data, true))
+    }
+    if low == "tree" {
+        return .Some(builtin_tree(s, args))
+    }
+    if low == "du" {
+        return .Some(builtin_du(s, args))
+    }
+    if low == "replace" {
+        return .Some(builtin_replace(s, args, stdin_data))
+    }
+    if low == "cols" {
+        return .Some(builtin_cols(args, stdin_data))
+    }
+    if low == "seq" {
+        return .Some(builtin_seq(args))
+    }
+    if low == "date" {
+        return .Some(builtin_date(args))
+    }
+    if low == "sleep" {
+        return .Some(builtin_sleep(args))
+    }
+    if low == "uname" {
+        let os_s = match std.os.target() {
+            .Windows => "Windows_NT"
+            .MacOs => "Darwin"
+            .Linux => "Linux"
+            _ => "Unknown"
+        }
+        return .Some(StageResult { code: 0, stdout: "$os_s\n", stderr: "" })
+    }
+    if low == "sysinfo" {
+        return .Some(builtin_sysinfo(s))
+    }
+    if low == "path" {
+        return .Some(builtin_path(mut s, args))
+    }
+    if low == "open" || low == "start" {
+        return .Some(builtin_open(s, args))
+    }
+    if low == "ps" {
+        return .Some(builtin_ps(args))
+    }
+    if low == "kill" {
+        return .Some(builtin_kill(s, args))
+    }
+    if low == "install-shell" {
+        return .Some(match install_crsh_as_windows_default(s) {
+            .Ok(msg) => StageResult { code: 0, stdout: msg, stderr: "" }
+            .Err(e) => StageResult { code: 1, stdout: "", stderr: "install-shell: $e\n" }
+        })
+    }
+    if low == "uninstall-shell" {
+        return .Some(match uninstall_crsh_windows_default(s) {
+            .Ok(msg) => StageResult { code: 0, stdout: msg, stderr: "" }
+            .Err(e) => StageResult { code: 1, stdout: "", stderr: "uninstall-shell: $e\n" }
+        })
+    }
+    if low == "alias" {
+        if args.len() == 1u64 {
+            let b = std.bytes.Bytes.new()
+            for kv in s.aliases {
+                b.push_str("alias ${kv.key}='${kv.value}'\n")
+            }
+            return .Some(StageResult { code: 0, stdout: b.to_str() ?? "", stderr: "" })
+        }
+        for i in 1..args.len() {
+            let a = args[i]
+            if (try a.find("=")) is .Ok(eq) {
+                let kv: view str = a[0..eq]
+                let k = kv.to_owned().trim()
+                let vv: view str = a[(eq + 1u64)..]
+                let v = vv.to_owned().trim()
+                if !k.is_empty() { shell_set_alias(mut s, k, v) }
+            }
+        }
+        return .Some(StageResult { code: 0, stdout: "", stderr: "" })
+    }
+    if low == "unalias" {
+        for i in 1..args.len() { let _ = shell_unset_alias(mut s, args[i]) }
+        return .Some(StageResult { code: 0, stdout: "", stderr: "" })
+    }
+    if low == "source" || low == "." {
+        if args.len() < 2u64 {
+            return .Some(StageResult { code: 1, stdout: "", stderr: "Usage: source <script.crsh>\n" })
+        }
+        let body = match read_file_or_err(s, args[1]) {
+            .Ok(t) => t
+            .Err(e) => return .Some(StageResult { code: 1, stdout: "", stderr: "source: $e\n" })
+        }
+        let r = shell_eval_depth(mut s, body, timeout_ns, depth + 1u64)
+        return .Some(StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr })
+    }
+    if low == "time" {
+        if args.len() < 2u64 {
+            return .Some(StageResult { code: 1, stdout: "", stderr: "Usage: time <command...>\n" })
+        }
+        let cmd_b = std.bytes.Bytes.new()
+        for i in 1..args.len() {
+            if i > 1u64 { cmd_b.push_byte(' ') }
+            cmd_b.push_str(args[i])
+        }
+        let t0 = std.perf.now_ns()
+        let r = shell_eval_depth(mut s, cmd_b.to_str() ?? "", timeout_ns, depth + 1u64)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        return .Some(StageResult { code: r.exit_code, stdout: r.stdout, stderr: "${r.stderr}[time: ${ms}ms]\n" })
+    }
+    if low == "xargs" {
+        let base_cmd = if args.len() >= 2u64 {
+            let b = std.bytes.Bytes.new()
+            for i in 1..args.len() {
+                if i > 1u64 { b.push_byte(' ') }
+                b.push_str(args[i])
+            }
+            b.to_str() ?? "echo"
+        } else {
+            "echo"
+        }
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let last_code: u64 = 0
+        for line in stdin_data.lines() {
+            let item = line.trim()
+            if item.is_empty() { continue }
+            let r = shell_eval_depth(mut s, "${base_cmd} ${item}", timeout_ns, depth + 1u64)
+            out.push_str(r.stdout)
+            err.push_str(r.stderr)
+            last_code = r.exit_code
+        }
+        return .Some(StageResult { code: last_code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Structured Scripting Control Flow (`if/then/else/fi`, `for/in/do/done`, `while/do/done`, `fn`)
+// ---------------------------------------------------------------------------
+
+priv fn strip_line_comment(line: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '\'' && !in_dq { in_sq = !in_sq }
+        else if b == '"' && !in_sq { in_dq = !in_dq }
+        else if b == '#' && !in_sq && !in_dq && (i == 0u64 || line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') {
+            let hv: view str = line[0..i]
+            return hv.to_owned().trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn push_control_stmt(mut out: Vec<str>, raw_stmt: str) {
+    let s = raw_stmt.trim()
+    if s.is_empty() { return }
+    if s.starts_with("do ") {
+        out.push("do")
+        let rest_v: view str = s[3..]
+        push_control_stmt(mut out, rest_v.to_owned())
+    } else if s.starts_with("then ") {
+        out.push("then")
+        let rest_v: view str = s[5..]
+        push_control_stmt(mut out, rest_v.to_owned())
+    } else if s.starts_with("else ") {
+        out.push("else")
+        let rest_v: view str = s[5..]
+        push_control_stmt(mut out, rest_v.to_owned())
+    } else {
+        out.push(s)
+    }
+}
+
+priv fn split_control_statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in script.replace("\r\n", "\n").lines() {
+        let clean = strip_line_comment(raw_line)
+        if clean.is_empty() { continue }
+        // Split top-level semicolons outside quotes so single-line `for x in a b; do echo $x; done` works!
+        let cur = std.bytes.Bytes.new()
+        let in_sq = false
+        let in_dq = false
+        let paren_d: u64 = 0
+        for i in 0..clean.len() {
+            let b = clean.byte(i)
+            if b == '\'' && !in_dq { in_sq = !in_sq; cur.push_byte(b) }
+            else if b == '"' && !in_sq { in_dq = !in_dq; cur.push_byte(b) }
+            else if !in_sq && !in_dq && b == '(' { paren_d += 1; cur.push_byte(b) }
+            else if !in_sq && !in_dq && b == ')' && paren_d > 0u64 { paren_d -= 1; cur.push_byte(b) }
+            else if !in_sq && !in_dq && paren_d == 0u64 && b == ';' {
+                let s = (cur.to_str() ?? "").trim()
+                if !s.is_empty() { push_control_stmt(mut out, s) }
+                cur.clear()
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        let tail = (cur.to_str() ?? "").trim()
+        if !tail.is_empty() { push_control_stmt(mut out, tail) }
+    }
+    out
+}
+
+/// Returns `true` when `script` uses structured control flow (`if`/`for`/`while`/`fn ... {`) or comments.
+pub fn script_needs_block_evaluator(script: str) -> bool {
+    for raw_line in script.lines() {
+        let t = raw_line.trim()
+        if t.starts_with("#") || t.starts_with("if ") || t.starts_with("for ") || t.starts_with("while ") || t.starts_with("fn ") {
+            return true
+        }
+        if t.contains("() {") || t.contains("; then") || t.contains("; do") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_lines_vec(lines: Vec<str>, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in start..end {
+        if i > start { b.push_byte('\n') }
+        b.push_str(lines[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn find_matching_block_end(stmts: Vec<str>, start_idx: u64, open_kw: str, close_kw: str) -> Option<u64> {
+    let nesting: u64 = 1
+    let i = start_idx + 1u64
+    while i < stmts.len() {
+        let t = stmts[i]
+        if t.starts_with("${open_kw} ") || t == open_kw {
+            nesting += 1
+        } else if t == close_kw {
+            nesting -= 1
+            if nesting == 0u64 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Evaluates structured Pure-Blood shell blocks (`if`/`for`/`while`/`fn`) while delegating simple pipelines
+/// back into `shell_eval_pipeline_chunk`.
+pub fn eval_structured_shell_blocks(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    if depth > 12u64 {
+        return ShellResult { ok: false, exit_code: 1, stdout: "", stderr: "crsh: maximum recursion depth reached\n", elapsed_ms: 0, exit_requested: false }
+    }
+    let stmts = split_control_statements(script)
+    let t0 = std.perf.now_ns()
+    let out_acc = std.bytes.Bytes.new()
+    let err_acc = std.bytes.Bytes.new()
+    let i: u64 = 0
+
+    while i < stmts.len() {
+        let st = stmts[i]
+
+        // 1. User function definition: `fn name() {` or `name() {`
+        if (st.starts_with("fn ") || st.contains("() {")) && st.ends_with("{") {
+            let hdr = if st.starts_with("fn ") {
+                let v: view str = st[3..]
+                v.to_owned().trim()
+            } else {
+                st.clone()
+            }
+            let fname = if (try hdr.find("(")) is .Ok(lp) {
+                let nv: view str = hdr[0..lp]
+                nv.to_owned().trim()
+            } else {
+                ""
+            }
+            let end_i = find_matching_block_end(stmts, i, "fn", "}")
+            let close_idx = match end_i {
+                .Some(ci) => ci
+                .None => {
+                    let found_r: Option<u64> = .None
+                    for k in (i + 1u64)..stmts.len() {
+                        if stmts[k] == "}" { found_r = .Some(k); break }
+                    }
+                    match found_r {
+                        .Some(k) => k
+                        .None => {
+                            err_acc.push_str("crsh: unclosed function '$fname' (missing '}')\n")
+                            s.last_status = 2
+                            break
+                        }
+                    }
+                }
+            }
+            if !fname.is_empty() {
+                shell_set_func(mut s, fname, join_lines_vec(stmts, i + 1u64, close_idx))
+            }
+            i = close_idx + 1u64
+            continue
+        }
+
+        // 2. `for <var> in <items...>; do ... done`
+        if st.starts_with("for ") {
+            let rest_v: view str = st[4..]
+            let rest = rest_v.to_owned().trim()
+            let .Ok(in_pos) = try rest.find(" in ") else {
+                err_acc.push_str("crsh: invalid 'for' syntax (expected: for VAR in ITEMS; do ... done)\n")
+                s.last_status = 2
+                break
+            }
+            let var_v: view str = rest[0..in_pos]
+            let var_name = var_v.to_owned().trim()
+            let items_v: view str = rest[(in_pos + 4u64)..]
+            let items_raw = items_v.to_owned().trim()
+
+            let .Some(done_idx) = find_matching_block_end(stmts, i, "for", "done") else {
+                err_acc.push_str("crsh: unclosed 'for' loop (missing 'done')\n")
+                s.last_status = 2
+                break
+            }
+            let body_start = if i + 1u64 < done_idx && stmts[i + 1u64] == "do" { i + 2u64 } else { i + 1u64 }
+            let body_src = join_lines_vec(stmts, body_start, done_idx)
+
+            // Expand items list via shell_eval echo so $(seq ...), $VAR, and *.glob all expand natively!
+            let exp_res = shell_eval_pipeline_chunk(mut s, "echo ${items_raw}", timeout_ns, depth + 1u64)
+            let iter_items: Vec<str> = []
+            for tok in exp_res.stdout.replace("\n", " ").split(" ") {
+                let tt = tok.trim()
+                if !tt.is_empty() { iter_items.push(tt) }
+            }
+            for item in iter_items {
+                shell_set_var(mut s, var_name, item)
+                let br = eval_structured_shell_blocks(mut s, body_src, timeout_ns, depth + 1u64)
+                out_acc.push_str(br.stdout)
+                err_acc.push_str(br.stderr)
+                if s.exit_requested { break }
+            }
+            i = done_idx + 1u64
+            continue
+        }
+
+        // 3. `while <cond>; do ... done`
+        if st.starts_with("while ") {
+            let cond_v: view str = st[6..]
+            let cond_cmd = cond_v.to_owned().trim()
+            let .Some(done_idx) = find_matching_block_end(stmts, i, "while", "done") else {
+                err_acc.push_str("crsh: unclosed 'while' loop (missing 'done')\n")
+                s.last_status = 2
+                break
+            }
+            let body_start = if i + 1u64 < done_idx && stmts[i + 1u64] == "do" { i + 2u64 } else { i + 1u64 }
+            let body_src = join_lines_vec(stmts, body_start, done_idx)
+            let iters: u64 = 0
+            while iters < 5000u64 {
+                let cr = shell_eval_pipeline_chunk(mut s, cond_cmd, timeout_ns, depth + 1u64)
+                if !cr.ok { break }
+                let br = eval_structured_shell_blocks(mut s, body_src, timeout_ns, depth + 1u64)
+                out_acc.push_str(br.stdout)
+                err_acc.push_str(br.stderr)
+                if s.exit_requested { break }
+                iters += 1
+            }
+            i = done_idx + 1u64
+            continue
+        }
+
+        // 4. `if <cond>; then ... [else ...] fi`
+        if st.starts_with("if ") {
+            let cond_v: view str = st[3..]
+            let cond_cmd = cond_v.to_owned().trim()
+            let .Some(fi_idx) = find_matching_block_end(stmts, i, "if", "fi") else {
+                err_acc.push_str("crsh: unclosed 'if' block (missing 'fi')\n")
+                s.last_status = 2
+                break
+            }
+            let then_start = if i + 1u64 < fi_idx && stmts[i + 1u64] == "then" { i + 2u64 } else { i + 1u64 }
+            // Locate top-level `else` inside this `if ... fi`
+            let else_opt: Option<u64> = .None
+            let nest: u64 = 0
+            for k in then_start..fi_idx {
+                if stmts[k].starts_with("if ") { nest += 1 }
+                else if stmts[k] == "fi" && nest > 0u64 { nest -= 1 }
+                else if nest == 0u64 && stmts[k] == "else" {
+                    else_opt = .Some(k)
+                    break
+                }
+            }
+            let cr = shell_eval_pipeline_chunk(mut s, cond_cmd, timeout_ns, depth + 1u64)
+            let chosen_body = if cr.ok {
+                let end_then = match else_opt {
+                    .Some(ei) => ei
+                    .None => fi_idx
+                }
+                join_lines_vec(stmts, then_start, end_then)
+            } else {
+                match else_opt {
+                    .Some(ei) => join_lines_vec(stmts, ei + 1u64, fi_idx)
+                    .None => ""
+                }
+            }
+            if !chosen_body.is_empty() {
+                let br = eval_structured_shell_blocks(mut s, chosen_body, timeout_ns, depth + 1u64)
+                out_acc.push_str(br.stdout)
+                err_acc.push_str(br.stderr)
+            }
+            i = fi_idx + 1u64
+            continue
+        }
+
+        // 5. Normal pipeline/list statement
+        let r = shell_eval_pipeline_chunk(mut s, st, timeout_ns, depth)
+        out_acc.push_str(r.stdout)
+        err_acc.push_str(r.stderr)
+        if s.exit_requested { break }
+        i += 1
+    }
+
+    let dt_ns = std.perf.now_ns() - t0
+    ShellResult {
+        ok: s.last_status == 0u64,
+        exit_code: s.last_status,
+        stdout: out_acc.to_str() ?? "",
+        stderr: err_acc.to_str() ?? "",
+        elapsed_ms: dt_ns / 1_000_000u64,
+        exit_requested: s.exit_requested,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless Unit Tests
+// ---------------------------------------------------------------------------
+
+test "crsh power replacement control flow math aliases functions json sha256 tree du" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        std.sys.Fs.make_dir_all("proj/sub")?
+        std.sys.write_text("proj/data.json", "{\"user\":{\"name\":\"Crimson\",\"roles\":[\"admin\",\"dev\"]}}\n")?
+        std.sys.write_text("proj/sub/hello.txt", "alpha 10\nbeta 20\n")?
+
+        let sh = ShellState.new_sandboxed(".")
+
+        // Arithmetic $(( ... ))
+        let r_math = shell_eval(mut sh, r#"X=6; echo $((X * 7 + 0))"#, 5_000_000_000)
+        assert r_math.ok
+        assert r_math.stdout.trim() == "42"
+
+        // Control flow: if/then/else/fi + for/in/do/done + seq
+        let r_loop = shell_eval(mut sh, r#"SUM=0; for n in $(seq 1 4); do SUM=$((SUM + n)); done; if test $SUM -eq 10; then echo OK_$SUM; else echo BAD; fi"#, 5_000_000_000)
+        assert r_loop.ok
+        assert r_loop.stdout.trim() == "OK_10"
+
+        // User-defined function with positional arg $1
+        let r_fn = shell_eval(mut sh, r#"fn greet() {
+  echo "Hi $1"
+}
+greet Blood"#, 5_000_000_000)
+        assert r_fn.ok
+        assert r_fn.stdout.trim() == "Hi Blood"
+
+        // User alias + PowerShell muscle-memory aliases (gc, sls, dir)
+        let r_al = shell_eval(mut sh, "alias hi='echo aliased'\nhi && gc proj/sub/hello.txt | sls beta | cols 2", 5_000_000_000)
+        assert r_al.ok
+        assert r_al.stdout.contains("aliased")
+        assert r_al.stdout.contains("20")
+
+        // Pure-Blood json query + keys + len
+        let r_json = shell_eval(mut sh, "json .user.name proj/data.json && json --len .user.roles proj/data.json", 5_000_000_000)
+        assert r_json.ok
+        assert r_json.stdout == "Crimson\n2\n"
+
+        // Pure-Blood sha256 + tree + du + replace
+        let r_sha = shell_eval(mut sh, "printf 'abc' | sha256", 5_000_000_000)
+        assert r_sha.ok
+        assert r_sha.stdout.starts_with("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        let r_tree = shell_eval(mut sh, "tree proj && du proj", 5_000_000_000)
+        assert r_tree.ok
+        assert r_tree.stdout.contains("data.json")
+        assert r_tree.stdout.contains("hello.txt")
+
+        let r_rep = shell_eval(mut sh, "echo hello world | replace world Blood", 5_000_000_000)
+        assert r_rep.ok
+        assert r_rep.stdout.trim() == "hello Blood"
+    }
+}

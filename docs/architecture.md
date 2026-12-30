@@ -1,44 +1,60 @@
 # Architecture
 
-Crimson is written **100% in Blood** with zero C shims and zero external runtime dependencies. Every side effect—filesystem, networking, processes, clocks, CSPRNG, SQLite, and terminal I/O—is tracked explicitly through Blood's typed service/effect system (`needs { ... }` / `provide { ... }`).
+Crimson `v0.3.0` is written **100% in Blood** across **23 modules** with zero C shims, zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Every host side effect—GPU windowing, ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—is tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`).
 
-## Module Map
+## Module Map (23 Pure-Blood Modules)
 
-| File | Responsibility |
-|---|---|
-| `package.blood` | Manifest declaring explicit capabilities (`Env`, `Fs`, `Net`, `Clock`, `Process`, `Random`, `Scheduler`, `Stdio`) and transitive grants |
-| `main.blood` | CLI subcommands (`auth`), host service wiring (`http.Client.Reactor`, `sql.sqlite.Open`, `std.tasks.PoolTasks`), startup auto-OAuth, and structured `scope`/`fork` lifecycle |
-| `config.blood` | Provider presets, env + `.crimson/config.json` loading/saving, CLI arg parsing, workspace context & Git branch detection |
-| `auth.blood` | Pure-Blood RFC 7636 PKCE (`S256`), RFC 8628 Device Flow, loopback HTTP callback server (`127.0.0.1:0`), `.crimson/auth.json` store, browser launcher, and automatic token refresh |
-| `llm.blood` | Streaming OpenAI-compatible and Gemini SSE clients (`http.Client.open` + `read_body`), native multi-turn tool-call encoding, reasoning/thinking extraction, token usage parsing, and cooperative cancellation |
-| `tools.blood` | 10 workspace-sandboxed tools (`regex` search, globbing, line-numbered read, uniqueness-checked edit, unified diff generation, shell runner, Git status/diff, HTML-stripped `web_fetch`) and `@file` mention expansion |
-| `agent.blood` | Background `WorkerJob` loop executing multi-turn LLM + tool loops and background OAuth flows, pushing live `AppMsg` events to the TUI |
-| `session.blood` | Pure-Blood SQLite (`sql.sqlite` / `bsqlite`) schema, auto-migration, token accounting, Markdown export, and context compaction |
-| `editor.blood` | UTF-8 multi-line prompt buffer (cursor row/col, history) and slash-command parser |
-| `ui.blood` | Declarative `tui.View<AppMsg>` renderer: Crimson palette, `syntax`-lexed code blocks, colorized diff cards, thinking blocks, approval & OAuth modals, fuzzy file picker, and `Ctrl+K` command palette |
+| Area | File | Responsibility |
+|---|---|---|
+| Entry & Desktop | `package.blood` | Package manifest declaring explicit capabilities (`Env`, `Fs`, `Net`, `Clock`, `Process`, `Random`, `Scheduler`, `Stdio`) and transitive grants |
+| | `main.blood` | Unified CLI dispatcher (`--desktop`, `--tui`, `-p`, `--mode json/rpc`, `setup`, `cli`, `task`, `codemode`, `mcp`, `mcp-serve`, `sh`, `auth`) and structured `scope`/`fork` host wiring |
+| | `desktop.blood` | Standalone GPU desktop terminal (`pkg/ui` + `pkg/ui.terminal` + `pkg/pty`), multi-tab (`◆ Crimson` + `❯ crsh`), Split View, zoom, linear PTY ownership |
+| | `sh_main.blood` | Standalone `crsh.exe` / `crsh` binary entry point (GPU window, `--repl`, `-c`, script execution, `install-shell`) |
+| Shell (`crsh` v1.0) | `shell.blood` | POSIX-style lexer/parser/evaluator (`\|`, `&&`, `\|\|`, redirects, `$VAR`, `$(...)`, core built-ins, `PATH` resolution) |
+| | `shell_power.blood` | Control flow (`if`/`for`/`while`), user functions (`fn`), `$((...))` arithmetic, aliases, `~/.crshrc`, native TLS `fetch`/`irm`/`iwr`, `json`, `sha256`/`sha1`, `tree`, `du`, `ps`/`kill`, PowerShell aliases, Windows Terminal installer |
+| | `shell_readline.blood` | Raw-mode interactive PSReadLine replacement via `terminal.Host` (persistent `~/.crsh_history`, `Ctrl+R`, `Tab` completion, ghost suggestions) |
+| Blood Code Mode & MCP | `codemode.blood` | Capability-sandboxed Blood SDK generator (`caps: [.Net, .Stdio, .Env]`), Okapi BM25 tool ranker (`k1=1.2, b=0.75`), authenticated loopback HTTP bridge (`127.0.0.1:0` + 128-bit CSPRNG token), `// @options:` header, output spillover |
+| | `mcp_client.blood` | Stdio & HTTP JSON-RPC 2.0 MCP client, `.crimson/mcp.json` store, schema introspection & `.crimson/codemode/catalog.json` cache |
+| | `mcp_server.blood` | Pure-Blood 2-tool stdio MCP server (`crimson mcp-serve` exposing `run_blood` + `sdk_docs`, newline & `Content-Length` framing) |
+| Multi-CLI & AI | `cli_providers.blood` | Local AI CLI detection (`opencode`, `agy`, `muse` native `.exe`, `codex`), live streaming + `Esc` cancel, OpenCode-first onboarding, multi-turn `<run_blood>` / `<sdk_docs>` protocol |
+| | `pi_ai.blood` | Unified model catalog + `.crimson/models.json`, `@aliases`, `ThinkingLevel` budgets, micro-USD cost tracking, native Anthropic `/v1/messages` SSE protocol |
+| | `llm.blood` | Streaming OpenAI-compatible & Google Gemini SSE clients, native 2-tool Code Mode & 10-tool classic schemas, reasoning extraction |
+| | `auth.blood` | Pure-Blood RFC 7636 PKCE (`S256`), RFC 8628 Device Flow, loopback callback server, `.crimson/auth.json`, auto-refresh, native OS browser launcher (`rundll32`/`explorer`, zero PowerShell) |
+| Pi-Core Harness | `pi_harness.blood` | `SKILL.md` progressive discovery, Prompt Templates (`$1`, `${1:-default}`, `${@:N:L}`), 5 built-in + custom JSON Themes, `.crimson/hooks.json` & `.crimson/extensions/*.blood` |
+| | `pi_durable.blood` | SQLite branching session tree (`session_entries`, `session_branch_state`), `/tree`, `/fork`, non-destructive `/compact`, Pi v3 JSONL export, crash-resumable `durable_tasks` DAG |
+| | `pi_rpc.blood` | Unified multi-turn headless engine powering Print (`-p`), NDJSON (`--mode json`), and stdin/stdout JSONL RPC (`--mode rpc`) with request-ID correlation, steering/follow-up queues, and Code Mode RPC commands |
+| Agent, Tools & TUI | `agent.blood` | Background `WorkerJob` loop unifying CLI & HTTP multi-turn Code Mode, ASK approvals, hooks, direct `!cmd` / `/blood` / extension runs, and `/steer` draining |
+| | `tools.blood` | 10 workspace-sandboxed tools (`regex` search, globbing, line-numbered read, uniqueness-checked edit, unified diff, `crsh` runner, Git, HTML-stripped `web_fetch`) + `@file` expansion |
+| | `config.blood` | Provider presets, env + `.crimson/config.json` persistence, CLI arg parsing, workspace/Git discovery |
+| | `session.blood` | Pure-Blood SQLite (`sql.sqlite` / `bsqlite`) session & message store, Markdown export, compaction |
+| | `editor.blood` | UTF-8 multi-line prompt buffer (cursor row/col, history) and slash-command parser (including multiline `/blood`) |
+| | `ui.blood` | Declarative `tui.View<AppMsg>` renderer: themed palettes, `syntax`-lexed code blocks, colorized diffs, thinking/tool cards, onboarding/OAuth/approval modals, `Ctrl+P` file picker, `Ctrl+K` palette |
 
-## Concurrency & Event Loop
+## Runtime Topology & Security Boundaries
 
 ```text
-  ┌─────────────────────────── scope ────────────────────────────┐
-  │                                                              │
-  │  Main Thread: tui.run(...)                                   │
-  │   ├─ Renders declarative View<AppMsg>                        │
-  │   ├─ Handles keyboard/mouse/paste events                     │
-  │   ├─ Sends WorkerJob (Chat / OAuthLogin) ──► job_ch ───┐     │
-  │   ├─ Sends approval bool ──────────────────► approval_ch│    │
-  │   └─ Stores cancel request ID ─────────────► Atomic<u64>│    │
-  │                      ▲                                  ▼    │
-  │                      │ tx_ch + terminal.Waker                │
-  │                      │                                       │
-  │  Forked Worker: agent_worker_loop(...)                       │
-  │   ├─ Auto-refreshes OAuth tokens                             │
-  │   ├─ Streams SSE via http.Client.Reactor (open + read_body)  │
-  │   ├─ Runs 10 sandboxed tools / pauses for ASK approval       │
-  │   └─ Runs loopback OAuth PKCE / Device Flow server           │
-  └──────────────────────────────────────────────────────────────┘
+  ┌──────────────────── Native GPU Window (desktop.blood) ────────────────────┐
+  │  Tab 1: ◆ Crimson (--tui)           │  Tab 2: ❯ crsh (sh / --repl)        │
+  │  ┌──────────────── scope ────────────────┐                                │
+  │  │ Main Thread: tui.run(draw_app)        │  Pure-Blood PTY (ConPTY/UNIX)  │
+  │  │  ├─ job_ch / approval_ch / steer_ch   │  Raw-mode readline + crsh v1.0 │
+  │  │  └─ lock-free cancel Atomic<u64>      │                                │
+  │  │           ▲  tx_ch + terminal.Waker   │                                │
+  │  │           ▼                           │                                │
+  │  │ Forked Worker: agent_worker_loop      │                                │
+  │  │  ├─ HTTP SSE (Anthropic/OpenAI/Gemini)│                                │
+  │  │  ├─ CLI Multi-Turn (opencode/agy/muse/codex)                           │
+  │  │  └─ Sandboxed Blood Code Mode Bridge (127.0.0.1:0 + 128-bit Bearer)   │
+  │  │       └─ `blood run --dev` in .crimson/codemode                        │
+  │  │            caps: [.Net, .Stdio, .Env] ONLY (zero Fs/Process/FFI)       │
+  │  │            -> fs_* / crsh / cli_run / search_tools / tasks / MCPs      │
+  │  └───────────────────────────────────────┘                                │
+  └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Lock-free cancellation:** Pressing `Esc` writes the active request ID into a `Shared<Atomic<u64>>`. Both the SSE read loop and loopback callback accept loop poll this atomic with zero mutex contention.
-- **Zero-blocking UI:** Network I/O, tool execution, and OAuth callbacks run on the forked worker and wake the TUI immediately via `terminal.Waker.wake()`.
-- **Deterministic headless tests:** Every subsystem is verified under `blood test` using swappable service layers (`std.sys.MemFs`, `std.sys.Clock.Fixed`, `sql.sqlite.Memory`, `http.Client.Stub`, and `tui.TestApp`) with zero network or terminal required.
+## Verification & Headless Test Suite
+
+Every subsystem is verified deterministically with zero live network or terminal required using swappable Blood service layers (`std.sys.MemFs`, `std.sys.Clock.Fixed`, `sql.sqlite.Memory`, `tui.TestApp`):
+- `blood check` -> `ok`
+- `blood lint` -> `0 lint findings`
+- `blood test` -> **22 / 22 passed, 0 failed**

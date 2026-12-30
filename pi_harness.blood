@@ -1,0 +1,855 @@
+// Pure-Blood rewrite of Pi Core Harness subsystems: Skills (SKILL.md progressive loading),
+// Prompt Templates ($1/${1:-default}/${@:N:L}), Themes (built-in + JSON), and Pure-Blood Extensions/Hooks
+// (inspired by earendil-works/pi packages/coding-agent, MIT License).
+namespace crimson
+
+/// Semantic color palette shared across Crimson TUI themes (crimson, dark, light, midnight, amber, custom JSON).
+@derive(Eq)
+pub struct ThemePalette {
+    pub bg: ui.tokens.PackedColor
+    pub sidebar: ui.tokens.PackedColor
+    pub card: ui.tokens.PackedColor
+    pub code_bg: ui.tokens.PackedColor
+    pub think_bg: ui.tokens.PackedColor
+    pub input_bg: ui.tokens.PackedColor
+    pub border: ui.tokens.PackedColor
+    pub crimson: ui.tokens.PackedColor
+    pub crimson_dim: ui.tokens.PackedColor
+    pub text: ui.tokens.PackedColor
+    pub muted: ui.tokens.PackedColor
+    pub ok: ui.tokens.PackedColor
+    pub warn: ui.tokens.PackedColor
+    pub info: ui.tokens.PackedColor
+    pub danger: ui.tokens.PackedColor
+    pub purple: ui.tokens.PackedColor
+    pub orange: ui.tokens.PackedColor
+    pub diff_add_bg: ui.tokens.PackedColor
+    pub diff_del_bg: ui.tokens.PackedColor
+}
+
+/// Discovered Pi-compatible Skill (`SKILL.md` or `<name>.md`).
+@derive(Eq)
+pub struct SkillEntry {
+    pub name: str
+    pub description: str
+    pub path: str
+    pub dir: str
+    pub disable_model_invocation: bool = false
+}
+
+/// Discovered Pi-compatible Prompt Template (`.crimson/prompts/<name>.md` or `.pi/prompts/<name>.md`).
+@derive(Eq)
+pub struct PromptTemplate {
+    pub name: str
+    pub description: str
+    pub arg_hint: str = ""
+    pub path: str = ""
+    pub body: str = ""
+}
+
+/// Declarative lifecycle hook rule loaded from `.crimson/hooks.json`.
+@derive(Eq)
+pub struct HookRule {
+    pub name: str
+    pub event: str
+    pub tool_pattern: str = "*"
+    pub arg_contains: str = ""
+    pub action: str = "allow"
+    pub reason: str = ""
+    pub text: str = ""
+}
+
+/// Pure-Blood extension command discovered from `.crimson/extensions/*.blood`.
+@derive(Eq)
+pub struct BloodExtensionCmd {
+    pub command: str
+    pub description: str
+    pub script_path: str
+}
+
+/// Combined registry of loaded hooks and Pure-Blood extension scripts.
+@derive(Eq)
+pub struct ExtensionRegistry {
+    pub hooks: Vec<HookRule> = []
+    pub commands: Vec<BloodExtensionCmd> = []
+}
+
+/// Decision returned by `before_tool` hooks.
+@derive(Eq)
+pub enum HookDecision {
+    Allow
+    Block { reason: str }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown YAML Frontmatter Parser (shared by Skills & Prompt Templates)
+// ---------------------------------------------------------------------------
+
+/// Parses leading `---\nkey: value\n---` frontmatter from Markdown into `(pairs, body)`.
+pub fn parse_md_frontmatter(raw: str) -> (Vec<(str, str)>, str) {
+    let norm = raw.replace("\r\n", "\n")
+    let lines = norm.lines()
+    if lines.len() < 3 || lines[0].trim() != "---" {
+        return ([], norm)
+    }
+    let pairs: Vec<(str, str)> = []
+    let end_idx: Option<u64> = .None
+    for i in 1..lines.len() {
+        let t = lines[i].trim()
+        if t == "---" {
+            end_idx = .Some(i)
+            break
+        }
+        if (try t.find(":")) is .Ok(col) {
+            let kv: view str = t[0..col]
+            let key = std.text.ascii_lower_str(kv.to_owned().trim())
+            let vv: view str = t[(col + 1)..]
+            let val = vv.to_owned().trim()
+            if val.len() >= 2 && ((val.starts_with("\"") && val.ends_with("\"")) || (val.starts_with("'") && val.ends_with("'"))) {
+                let inner: view str = val[1..(val.len() - 1)]
+                val = inner.to_owned()
+            }
+            if !key.is_empty() {
+                pairs.push((key, val))
+            }
+        }
+    }
+    let .Some(end_line) = end_idx else {
+        return ([], norm)
+    }
+    let body = std.bytes.Bytes.new()
+    for i in (end_line + 1)..lines.len() {
+        if i > end_line + 1 { body.push_byte('\n') }
+        body.push_str(lines[i])
+    }
+    (pairs, (body.to_str() ?? "").trim())
+}
+
+priv fn fm_get(pairs: Vec<(str, str)>, key: str) -> str {
+    for p in pairs {
+        let (k, v) = p
+        if k == key { return v.clone() }
+    }
+    ""
+}
+
+priv fn first_non_empty_line(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            return if t.len() > 80 {
+                let cut = t.floor_char_boundary(80)
+                let hv: view str = t[0..cut]
+                "${hv}..."
+            } else {
+                t
+            }
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Skills Discovery & On-Demand Loading (`SKILL.md`)
+// ---------------------------------------------------------------------------
+
+priv fn scan_skills_dir(dir: str, mut out: Vec<SkillEntry>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        let full = std.path.join_in(flavor, dir, e.name)
+        match e.kind {
+            .Dir => {
+                let skill_file = std.path.join_in(flavor, full, "SKILL.md")
+                let text = std.sys.Fs.read_text(skill_file) ?? ""
+                if text.is_empty() { continue }
+                let (fm, body) = parse_md_frontmatter(text)
+                let name = fm_get(fm, "name")
+                let final_name = if name.is_empty() { e.name.clone() } else { name }
+                let desc = fm_get(fm, "description")
+                let final_desc = if desc.is_empty() { first_non_empty_line(body) } else { desc }
+                let disable = std.text.ascii_lower_str(fm_get(fm, "disable-model-invocation")) == "true"
+                let dup = for s in out {
+                    if std.text.ascii_lower_str(s.name) == std.text.ascii_lower_str(final_name) { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push(SkillEntry {
+                        name: final_name,
+                        description: final_desc,
+                        path: skill_file,
+                        dir: full,
+                        disable_model_invocation: disable,
+                    })
+                }
+            }
+            .File => {
+                if !std.text.ascii_lower_str(e.name).ends_with(".md") { continue }
+                let text = std.sys.Fs.read_text(full) ?? ""
+                if text.is_empty() { continue }
+                let stem_v: view str = e.name[0..(e.name.len() - 3)]
+                let stem = stem_v.to_owned()
+                let (fm, body) = parse_md_frontmatter(text)
+                let name = fm_get(fm, "name")
+                let final_name = if name.is_empty() { stem } else { name }
+                let desc = fm_get(fm, "description")
+                let final_desc = if desc.is_empty() { first_non_empty_line(body) } else { desc }
+                let disable = std.text.ascii_lower_str(fm_get(fm, "disable-model-invocation")) == "true"
+                let dup = for s in out {
+                    if std.text.ascii_lower_str(s.name) == std.text.ascii_lower_str(final_name) { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push(SkillEntry {
+                        name: final_name,
+                        description: final_desc,
+                        path: full,
+                        dir: dir.clone(),
+                        disable_model_invocation: disable,
+                    })
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Scans `.crimson/skills`, `.pi/skills`, and `<home>/.crimson/skills` for Pi-compatible skills.
+pub fn discover_skills(workspace: str, home_dir: str) -> Vec<SkillEntry> needs { std.sys.Fs } {
+    let out: Vec<SkillEntry> = []
+    let flavor = std.path.host_flavor()
+    let ws = if workspace.is_empty() { "." } else { workspace }
+    scan_skills_dir(std.path.join_in(flavor, ws, ".crimson/skills"), mut out)
+    scan_skills_dir(std.path.join_in(flavor, ws, ".pi/skills"), mut out)
+    if !home_dir.is_empty() && home_dir != "." {
+        scan_skills_dir(std.path.join_in(flavor, home_dir, ".crimson/skills"), mut out)
+    }
+    out
+}
+
+/// Formats compact skill metadata for the system prompt (progressive disclosure — full bodies load on demand).
+pub fn format_skills_for_system_prompt(skills: Vec<SkillEntry>) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for s in skills {
+        if s.disable_model_invocation { continue }
+        if count == 0u64 {
+            out.push_str("Available skills (read SKILL.md via fs_read/read_file when relevant, or invoke via /skill:<name>):\n")
+        }
+        out.push_str("- ${s.name} (${s.path}): ${s.description}\n")
+        count += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Lists all discovered skills for `/skills` or RPC.
+pub fn format_skills_list(skills: Vec<SkillEntry>) -> str {
+    if skills.is_empty() {
+        return "No skills discovered. Add `<name>/SKILL.md` under `.crimson/skills/` or `.pi/skills/` and run `/reload`."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Discovered Skills (${skills.len()} — invoke with `/skill:<name> [args]`):\n")
+    for s in skills {
+        let tag = if s.disable_model_invocation { " [explicit-only]" } else { "" }
+        out.push_str("  /skill:${s.name}${tag} — ${s.description}\n    path: ${s.path}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Expands `/skill:<name> [args]` into full skill instructions plus optional user request.
+pub fn expand_skill_invocation(skills: Vec<SkillEntry>, raw_name: str, user_args: str) -> Result<str, str> needs { std.sys.Fs } {
+    let target = std.text.ascii_lower_str(raw_name.trim())
+    for s in skills {
+        if std.text.ascii_lower_str(s.name) == target {
+            let text = std.sys.Fs.read_text(s.path) ?? ""
+            if text.is_empty() {
+                return .Err("Skill '${s.name}' file '${s.path}' could not be read.")
+            }
+            let (_, body) = parse_md_frontmatter(text)
+            let out = std.bytes.Bytes.new()
+            out.push_str("[Loaded Skill: ${s.name} from ${s.dir}]\n")
+            out.push_str(body)
+            if !user_args.trim().is_empty() {
+                out.push_str("\n\nUser request:\n")
+                out.push_str(user_args.trim())
+            }
+            return .Ok(out.to_str() ?? body)
+        }
+    }
+    .Err("Skill '$raw_name' not found. Run /skills to see available skills or /reload to rescan.")
+}
+
+// ---------------------------------------------------------------------------
+// Prompt Templates (`.crimson/prompts/*.md` & `.pi/prompts/*.md`)
+// ---------------------------------------------------------------------------
+
+priv fn scan_templates_dir(dir: str, mut out: Vec<PromptTemplate>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        if e.kind != .File || !std.text.ascii_lower_str(e.name).ends_with(".md") { continue }
+        let full = std.path.join_in(flavor, dir, e.name)
+        let text = std.sys.Fs.read_text(full) ?? ""
+        if text.is_empty() { continue }
+        let stem_v: view str = e.name[0..(e.name.len() - 3)]
+        let name = stem_v.to_owned()
+        let (fm, body) = parse_md_frontmatter(text)
+        let desc = fm_get(fm, "description")
+        let final_desc = if desc.is_empty() { first_non_empty_line(body) } else { desc }
+        let hint = fm_get(fm, "argument-hint")
+        let dup = for t in out {
+            if std.text.ascii_lower_str(t.name) == std.text.ascii_lower_str(name) { break true }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(PromptTemplate {
+                name,
+                description: final_desc,
+                arg_hint: hint,
+                path: full,
+                body,
+            })
+        }
+    }
+}
+
+/// Scans `.crimson/prompts`, `.pi/prompts`, and `<home>/.crimson/prompts` for reusable slash prompt templates.
+pub fn discover_prompt_templates(workspace: str, home_dir: str) -> Vec<PromptTemplate> needs { std.sys.Fs } {
+    let out: Vec<PromptTemplate> = []
+    let flavor = std.path.host_flavor()
+    let ws = if workspace.is_empty() { "." } else { workspace }
+    scan_templates_dir(std.path.join_in(flavor, ws, ".crimson/prompts"), mut out)
+    scan_templates_dir(std.path.join_in(flavor, ws, ".pi/prompts"), mut out)
+    if !home_dir.is_empty() && home_dir != "." {
+        scan_templates_dir(std.path.join_in(flavor, home_dir, ".crimson/prompts"), mut out)
+    }
+    out
+}
+
+/// Splits prompt template arguments using Pi's exact shell-like quoting rules.
+pub fn split_template_args(raw: str) -> Vec<str> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw)
+    let d = b.view_of()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < d.len() {
+        while i < d.len() && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+        if i >= d.len() { break }
+        let cur = std.bytes.Bytes.new()
+        let ch = d[i]
+        if ch == '"' || ch == '\'' {
+            let quote = ch
+            let start_i = i
+            i += 1
+            let closed = false
+            while i < d.len() {
+                if d[i] == '\\' && i + 1 < d.len() && d[i + 1] == quote {
+                    cur.push_byte(quote)
+                    i += 2
+                } else if d[i] == quote {
+                    i += 1
+                    closed = true
+                    break
+                } else {
+                    cur.push_byte(d[i])
+                    i += 1
+                }
+            }
+            if !closed {
+                // Unclosed quote kept verbatim per Pi spec
+                let rest_v: view str = raw[start_i..]
+                out.push(rest_v.to_owned())
+                break
+            }
+            out.push(cur.to_str() ?? "")
+        } else {
+            while i < d.len() && d[i] != ' ' && d[i] != '\t' {
+                cur.push_byte(d[i])
+                i += 1
+            }
+            out.push(cur.to_str() ?? "")
+        }
+    }
+    out
+}
+
+priv fn join_args_slice(args: Vec<str>, start_1based: u64, count_opt: Option<u64>) -> str {
+    let idx0 = if start_1based <= 1u64 { 0u64 } else { start_1based - 1u64 }
+    if idx0 >= args.len() { return "" }
+    let end = match count_opt {
+        .None => args.len()
+        .Some(c) => if idx0 + c < args.len() { idx0 + c } else { args.len() }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in idx0..end {
+        if i > idx0 { out.push_byte(' ') }
+        out.push_str(args[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Expands Pi prompt template variables: `$1..$9`, `$@`, `$ARGUMENTS`, `${1:-def}`, `${@:-def}`, `${@:N}`, `${@:N:L}`.
+pub fn expand_template_body(body: str, args: Vec<str>) -> str {
+    let all_joined = join_args_slice(args, 1u64, .None)
+    let b = std.bytes.Bytes.new()
+    b.push_str(body)
+    let d = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64u64)
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '$' && i + 1 < d.len() {
+            let nx = d[i + 1]
+            if nx == '@' {
+                out.push_str(all_joined)
+                i += 2
+                continue
+            }
+            if nx >= '1' && nx <= '9' {
+                let pos = (nx - '1').to_u64()
+                if pos < args.len() { out.push_str(args[pos]) }
+                i += 2
+                continue
+            }
+            if i + 10 <= d.len() {
+                let maybe: view str = body[i..(i + 10)]
+                if maybe == "$$ARGUMENTS" {
+                    out.push_str(all_joined)
+                    i += 10
+                    continue
+                }
+            }
+            if nx == '{' {
+                let close_i: Option<u64> = .None
+                let k = i + 2
+                while k < d.len() {
+                    if d[k] == '}' {
+                        close_i = .Some(k)
+                        break
+                    }
+                    k += 1
+                }
+                if close_i is .Some(end_k) {
+                    let expr_v: view str = body[(i + 2)..end_k]
+                    let expr = expr_v.to_owned()
+                    if (try expr.find(":-")) is .Ok(sep) {
+                        let lhs_v: view str = expr[0..sep]
+                        let lhs = lhs_v.to_owned().trim()
+                        let def_v: view str = expr[(sep + 2)..]
+                        let def_val = def_v.to_owned()
+                        if lhs == "@" || lhs == "ARGUMENTS" {
+                            if all_joined.is_empty() {
+                                out.push_str(def_val)
+                            } else {
+                                out.push_str(all_joined)
+                            }
+                        } else if parse_u64_digits(lhs) is .Some(n1) && n1 >= 1u64 && (n1 - 1u64) < args.len() && !args[n1 - 1u64].is_empty() {
+                            out.push_str(args[n1 - 1u64])
+                        } else {
+                            out.push_str(def_val)
+                        }
+                        i = end_k + 1
+                        continue
+                    } else if expr.starts_with("@:") {
+                        let rest_v: view str = expr[2..]
+                        let rest = rest_v.to_owned()
+                        if (try rest.find(":")) is .Ok(c2) {
+                            let s1_v: view str = rest[0..c2]
+                            let s1 = parse_u64_digits(s1_v.to_owned().trim()) ?? 1u64
+                            let s2_v: view str = rest[(c2 + 1)..]
+                            let s2 = parse_u64_digits(s2_v.to_owned().trim()) ?? 0u64
+                            out.push_str(join_args_slice(args, s1, .Some(s2)))
+                        } else {
+                            let s1 = parse_u64_digits(rest.trim()) ?? 1u64
+                            out.push_str(join_args_slice(args, s1, .None))
+                        }
+                        i = end_k + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.to_str() ?? body.clone()
+}
+
+/// Attempts to match `/cmd_name raw_args` against discovered prompt templates.
+pub fn try_expand_prompt_template(templates: Vec<PromptTemplate>, cmd_name: str, raw_args: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(cmd_name.trim())
+    for t in templates {
+        if std.text.ascii_lower_str(t.name) == target {
+            let args = split_template_args(raw_args)
+            return .Some(expand_template_body(t.body, args))
+        }
+    }
+    .None
+}
+
+pub fn format_templates_list(templates: Vec<PromptTemplate>) -> str {
+    if templates.is_empty() {
+        return "No prompt templates found. Create `.crimson/prompts/<name>.md` (or `.pi/prompts/<name>.md`) and run `/reload`."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Prompt Templates (${templates.len()} — run as `/<name> [args]`):\n")
+    for t in templates {
+        let hint = if t.arg_hint.is_empty() { "" } else { " ${t.arg_hint}" }
+        out.push_str("  /${t.name}${hint} — ${t.description}\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Themes (Built-in: crimson, dark, light, midnight, amber + Custom JSON)
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_color(raw: str) -> Option<ui.tokens.PackedColor> {
+    let s = raw.trim()
+    let hex = if s.starts_with("#") {
+        let v: view str = s[1..]
+        v.to_owned()
+    } else {
+        s
+    }
+    if hex.len() != 6u64 { return .None }
+    let r1 = hex_nibble(hex.byte(0)) ?? return .None
+    let r2 = hex_nibble(hex.byte(1)) ?? return .None
+    let g1 = hex_nibble(hex.byte(2)) ?? return .None
+    let g2 = hex_nibble(hex.byte(3)) ?? return .None
+    let b1 = hex_nibble(hex.byte(4)) ?? return .None
+    let b2 = hex_nibble(hex.byte(5)) ?? return .None
+    .Some(ui.tokens.PackedColor.rgb((r1 << 4u8) | r2, (g1 << 4u8) | g2, (b1 << 4u8) | b2))
+}
+
+pub fn builtin_theme_palette(name: str) -> ThemePalette {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "light" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(248, 250, 252),
+            sidebar: ui.tokens.PackedColor.rgb(241, 245, 249),
+            card: ui.tokens.PackedColor.rgb(255, 255, 255),
+            code_bg: ui.tokens.PackedColor.rgb(238, 242, 247),
+            think_bg: ui.tokens.PackedColor.rgb(243, 238, 252),
+            input_bg: ui.tokens.PackedColor.rgb(255, 255, 255),
+            border: ui.tokens.PackedColor.rgb(203, 213, 225),
+            crimson: ui.tokens.PackedColor.rgb(190, 18, 60),
+            crimson_dim: ui.tokens.PackedColor.rgb(253, 224, 230),
+            text: ui.tokens.PackedColor.rgb(15, 23, 42),
+            muted: ui.tokens.PackedColor.rgb(100, 116, 139),
+            ok: ui.tokens.PackedColor.rgb(5, 150, 105),
+            warn: ui.tokens.PackedColor.rgb(180, 83, 9),
+            info: ui.tokens.PackedColor.rgb(2, 132, 199),
+            danger: ui.tokens.PackedColor.rgb(220, 38, 38),
+            purple: ui.tokens.PackedColor.rgb(126, 34, 206),
+            orange: ui.tokens.PackedColor.rgb(194, 65, 12),
+            diff_add_bg: ui.tokens.PackedColor.rgb(220, 252, 231),
+            diff_del_bg: ui.tokens.PackedColor.rgb(254, 226, 226),
+        }
+    }
+    if low == "dark" || low == "pi" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(15, 18, 24),
+            sidebar: ui.tokens.PackedColor.rgb(21, 26, 35),
+            card: ui.tokens.PackedColor.rgb(28, 34, 46),
+            code_bg: ui.tokens.PackedColor.rgb(18, 22, 30),
+            think_bg: ui.tokens.PackedColor.rgb(26, 22, 38),
+            input_bg: ui.tokens.PackedColor.rgb(24, 30, 41),
+            border: ui.tokens.PackedColor.rgb(54, 65, 86),
+            crimson: ui.tokens.PackedColor.rgb(56, 189, 248),
+            crimson_dim: ui.tokens.PackedColor.rgb(14, 74, 110),
+            text: ui.tokens.PackedColor.rgb(236, 242, 248),
+            muted: ui.tokens.PackedColor.rgb(148, 163, 184),
+            ok: ui.tokens.PackedColor.rgb(52, 211, 153),
+            warn: ui.tokens.PackedColor.rgb(251, 191, 36),
+            info: ui.tokens.PackedColor.rgb(96, 165, 250),
+            danger: ui.tokens.PackedColor.rgb(248, 113, 113),
+            purple: ui.tokens.PackedColor.rgb(192, 132, 252),
+            orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+            diff_add_bg: ui.tokens.PackedColor.rgb(14, 38, 30),
+            diff_del_bg: ui.tokens.PackedColor.rgb(48, 18, 24),
+        }
+    }
+    if low == "midnight" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(6, 6, 10),
+            sidebar: ui.tokens.PackedColor.rgb(12, 12, 18),
+            card: ui.tokens.PackedColor.rgb(18, 18, 28),
+            code_bg: ui.tokens.PackedColor.rgb(10, 10, 16),
+            think_bg: ui.tokens.PackedColor.rgb(20, 14, 30),
+            input_bg: ui.tokens.PackedColor.rgb(16, 16, 24),
+            border: ui.tokens.PackedColor.rgb(44, 40, 68),
+            crimson: ui.tokens.PackedColor.rgb(167, 139, 250),
+            crimson_dim: ui.tokens.PackedColor.rgb(76, 29, 149),
+            text: ui.tokens.PackedColor.rgb(244, 244, 255),
+            muted: ui.tokens.PackedColor.rgb(138, 138, 168),
+            ok: ui.tokens.PackedColor.rgb(52, 211, 153),
+            warn: ui.tokens.PackedColor.rgb(250, 204, 21),
+            info: ui.tokens.PackedColor.rgb(56, 189, 248),
+            danger: ui.tokens.PackedColor.rgb(251, 113, 133),
+            purple: ui.tokens.PackedColor.rgb(196, 181, 253),
+            orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+            diff_add_bg: ui.tokens.PackedColor.rgb(12, 34, 26),
+            diff_del_bg: ui.tokens.PackedColor.rgb(42, 14, 22),
+        }
+    }
+    if low == "amber" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(16, 13, 10),
+            sidebar: ui.tokens.PackedColor.rgb(24, 19, 14),
+            card: ui.tokens.PackedColor.rgb(34, 27, 19),
+            code_bg: ui.tokens.PackedColor.rgb(20, 16, 11),
+            think_bg: ui.tokens.PackedColor.rgb(30, 23, 16),
+            input_bg: ui.tokens.PackedColor.rgb(28, 22, 15),
+            border: ui.tokens.PackedColor.rgb(88, 66, 40),
+            crimson: ui.tokens.PackedColor.rgb(245, 158, 11),
+            crimson_dim: ui.tokens.PackedColor.rgb(120, 53, 15),
+            text: ui.tokens.PackedColor.rgb(254, 243, 199),
+            muted: ui.tokens.PackedColor.rgb(180, 152, 112),
+            ok: ui.tokens.PackedColor.rgb(132, 204, 22),
+            warn: ui.tokens.PackedColor.rgb(251, 191, 36),
+            info: ui.tokens.PackedColor.rgb(253, 186, 116),
+            danger: ui.tokens.PackedColor.rgb(248, 113, 113),
+            purple: ui.tokens.PackedColor.rgb(217, 119, 6),
+            orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+            diff_add_bg: ui.tokens.PackedColor.rgb(28, 38, 14),
+            diff_del_bg: ui.tokens.PackedColor.rgb(48, 18, 14),
+        }
+    }
+    // Default: Crimson dark palette
+    ThemePalette {
+        bg: ui.tokens.PackedColor.rgb(12, 12, 17),
+        sidebar: ui.tokens.PackedColor.rgb(18, 18, 25),
+        card: ui.tokens.PackedColor.rgb(24, 24, 34),
+        code_bg: ui.tokens.PackedColor.rgb(16, 16, 23),
+        think_bg: ui.tokens.PackedColor.rgb(20, 18, 28),
+        input_bg: ui.tokens.PackedColor.rgb(21, 21, 30),
+        border: ui.tokens.PackedColor.rgb(48, 48, 66),
+        crimson: ui.tokens.PackedColor.rgb(225, 29, 72),
+        crimson_dim: ui.tokens.PackedColor.rgb(136, 19, 55),
+        text: ui.tokens.PackedColor.rgb(241, 245, 249),
+        muted: ui.tokens.PackedColor.rgb(148, 163, 184),
+        ok: ui.tokens.PackedColor.rgb(52, 211, 153),
+        warn: ui.tokens.PackedColor.rgb(251, 191, 36),
+        info: ui.tokens.PackedColor.rgb(56, 189, 248),
+        danger: ui.tokens.PackedColor.rgb(248, 113, 113),
+        purple: ui.tokens.PackedColor.rgb(192, 132, 252),
+        orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+        diff_add_bg: ui.tokens.PackedColor.rgb(14, 36, 28),
+        diff_del_bg: ui.tokens.PackedColor.rgb(44, 16, 22),
+    }
+}
+
+/// Resolves a built-in theme OR custom `.crimson/themes/<name>.json` color override palette.
+pub fn resolve_theme_palette(name: str, workspace: str) -> ThemePalette needs { std.sys.Fs } {
+    let base = builtin_theme_palette(name)
+    let clean = name.trim()
+    if clean.is_empty() { return base }
+    let flavor = std.path.host_flavor()
+    let path = if workspace == "." || workspace.is_empty() {
+        ".crimson/themes/${clean}.json"
+    } else {
+        std.path.join_in(flavor, workspace, ".crimson/themes/${clean}.json")
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { return base }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(text)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let p = base
+    if parse_hex_color(cur.str_or("bg", "") ?? "") is .Some(c) { p.bg = c }
+    if parse_hex_color(cur.str_or("sidebar", "") ?? "") is .Some(c) { p.sidebar = c }
+    if parse_hex_color(cur.str_or("card", "") ?? "") is .Some(c) { p.card = c }
+    if parse_hex_color(cur.str_or("accent", "") ?? "") is .Some(c) { p.crimson = c }
+    if parse_hex_color(cur.str_or("accent_dim", "") ?? "") is .Some(c) { p.crimson_dim = c }
+    if parse_hex_color(cur.str_or("text", "") ?? "") is .Some(c) { p.text = c }
+    if parse_hex_color(cur.str_or("muted", "") ?? "") is .Some(c) { p.muted = c }
+    if parse_hex_color(cur.str_or("border", "") ?? "") is .Some(c) { p.border = c }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Extensions & Declarative Lifecycle Hooks
+// ---------------------------------------------------------------------------
+
+/// Loads declarative hooks from `.crimson/hooks.json` and Pure-Blood extension commands from `.crimson/extensions/*.blood`.
+pub fn load_extension_registry(workspace: str) -> ExtensionRegistry needs { std.sys.Fs } {
+    let reg = ExtensionRegistry {}
+    let flavor = std.path.host_flavor()
+    let ws = if workspace.is_empty() { "." } else { workspace }
+
+    // 1. Declarative hooks (.crimson/hooks.json)
+    let hooks_path = std.path.join_in(flavor, ws, ".crimson/hooks.json")
+    let htext = std.sys.Fs.read_text(hooks_path) ?? ""
+    if !htext.trim().is_empty() {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(htext)
+        let root = std.json.Cursor.new(buf.view_of())
+        if (try root.field("hooks")) is .Ok(hc_in) {
+            let hc = hc_in
+            while (hc.next_elem() ?? .None) is .Some(item) {
+                let ev = std.text.ascii_lower_str(item.str_or("event", "") ?? "")
+                if ev.is_empty() { continue }
+                reg.hooks.push(HookRule {
+                    name: item.str_or("name", "hook") ?? "hook",
+                    event: ev,
+                    tool_pattern: item.str_or("tool_pattern", "*") ?? "*",
+                    arg_contains: item.str_or("arg_contains", "") ?? "",
+                    action: std.text.ascii_lower_str(item.str_or("action", "allow") ?? "allow"),
+                    reason: item.str_or("reason", "Blocked by workspace hook") ?? "Blocked by workspace hook",
+                    text: item.str_or("text", "") ?? "",
+                })
+            }
+        }
+    }
+
+    // 2. Pure-Blood extension commands (.crimson/extensions/*.blood)
+    let ext_dir = std.path.join_in(flavor, ws, ".crimson/extensions")
+    let entries = std.sys.Fs.list(ext_dir) ?? []
+    for e in entries {
+        if e.kind != .File || !std.text.ascii_lower_str(e.name).ends_with(".blood") { continue }
+        let full = std.path.join_in(flavor, ext_dir, e.name)
+        let src = std.sys.Fs.read_text(full) ?? ""
+        let stem_v: view str = e.name[0..(e.name.len() - 6)]
+        let cmd_name = stem_v.to_owned()
+        let desc = "Pure-Blood extension (${e.name})"
+        for line in src.lines() {
+            let t = line.trim()
+            if t.starts_with("/// @command ") {
+                let rest_v: view str = t[13..]
+                let rest = rest_v.to_owned().trim()
+                if (try rest.find(" ")) is .Ok(sp) {
+                    let cv: view str = rest[0..sp]
+                    cmd_name = cv.to_owned().trim()
+                    let dv: view str = rest[(sp + 1)..]
+                    desc = dv.to_owned().trim()
+                } else if !rest.is_empty() {
+                    cmd_name = rest
+                }
+                break
+            }
+        }
+        reg.commands.push(BloodExtensionCmd {
+            command: cmd_name,
+            description: desc,
+            script_path: full,
+        })
+    }
+    reg
+}
+
+/// Evaluates `before_tool` hooks (e.g. protecting `.env` or blocking destructive commands).
+pub fn evaluate_before_tool_hooks(reg: ExtensionRegistry, tool_name: str, args_json: str) -> HookDecision {
+    let low_args = std.text.ascii_lower_str(args_json)
+    for h in reg.hooks {
+        if h.event != "before_tool" { continue }
+        if !glob_match(h.tool_pattern, tool_name) { continue }
+        if !h.arg_contains.is_empty() && !low_args.contains(std.text.ascii_lower_str(h.arg_contains)) {
+            continue
+        }
+        if h.action == "block" || h.action == "deny" {
+            return .Block { reason: "[hook:${h.name}] ${h.reason}" }
+        }
+    }
+    .Allow
+}
+
+/// Applies `before_prompt` hooks (prepend/append project instructions automatically).
+pub fn apply_before_prompt_hooks(reg: ExtensionRegistry, prompt: str) -> str {
+    let out = prompt.clone()
+    for h in reg.hooks {
+        if h.event != "before_prompt" || h.text.is_empty() { continue }
+        if h.action == "prepend" {
+            out = "${h.text}\n${out}"
+        } else if h.action == "append" {
+            out = "${out}\n${h.text}"
+        }
+    }
+    out
+}
+
+/// Finds a registered Pure-Blood extension command by slash name.
+pub fn find_extension_command(reg: ExtensionRegistry, cmd_name: str) -> Option<BloodExtensionCmd> {
+    let target = std.text.ascii_lower_str(cmd_name.trim())
+    for c in reg.commands {
+        if std.text.ascii_lower_str(c.command) == target {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Headless Unit Tests
+// ---------------------------------------------------------------------------
+
+test "pi harness skills prompt templates themes and blood hooks work" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".crimson/skills/blood-audit")?
+        std.sys.write_text(".crimson/skills/blood-audit/SKILL.md", """
+---
+name: blood-audit
+description: Audit Blood modules for borrow safety and lint hygiene.
+---
+Run blood check and blood lint on every edited file.
+""")?
+        let skills = discover_skills(".", "")
+        assert skills.len() == 1
+        assert skills[0].name == "blood-audit"
+        let sp = format_skills_for_system_prompt(skills)
+        assert sp.contains("blood-audit")
+        let expanded = expand_skill_invocation(skills, "blood-audit", "check main.blood")
+        assert expanded is .Ok(_)
+        if expanded is .Ok(txt) {
+            assert txt.contains("Run blood check")
+            assert txt.contains("check main.blood")
+        }
+
+        std.sys.Fs.make_dir_all(".crimson/prompts")?
+        std.sys.write_text(".crimson/prompts/review.md", r#"---
+description: Review code changes
+argument-hint: "[focus] [extra...]"
+---
+Review changes focusing on ${1:-correctness} with extra: ${@:2}.
+"#)?
+        let tpls = discover_prompt_templates(".", "")
+        assert tpls.len() == 1
+        let r1 = try_expand_prompt_template(tpls, "review", "")
+        assert r1 == .Some("Review changes focusing on correctness with extra: .")
+        let r2 = try_expand_prompt_template(tpls, "review", "\"memory safety\" fast clean")
+        assert r2 == .Some("Review changes focusing on memory safety with extra: fast clean.")
+
+        std.sys.Fs.make_dir_all(".crimson/themes")?
+        std.sys.write_text(".crimson/themes/neon.json", "{\"accent\":\"#00ffaa\"}")?
+        let pal = resolve_theme_palette("neon", ".")
+        assert pal.crimson == ui.tokens.PackedColor.rgb(0, 255, 170)
+        assert builtin_theme_palette("light").bg == ui.tokens.PackedColor.rgb(248, 250, 252)
+
+        std.sys.Fs.make_dir_all(".crimson/extensions")?
+        std.sys.write_text(".crimson/hooks.json", """
+{"hooks":[{"name":"protect-env","event":"before_tool","tool_pattern":"write_*","arg_contains":".env","action":"block","reason":"Do not overwrite .env"}]}
+""")?
+        std.sys.write_text(".crimson/extensions/status_check.blood", "/// @command check-repo Inspect git status\nprintln(git_status().body)\n")?
+        let reg = load_extension_registry(".")
+        assert reg.hooks.len() == 1
+        assert reg.commands.len() == 1
+        assert evaluate_before_tool_hooks(reg, "write_file", "{\"path\":\".env\"}") is .Block { .. }
+        assert evaluate_before_tool_hooks(reg, "write_file", "{\"path\":\"main.blood\"}") == .Allow
+        assert find_extension_command(reg, "check-repo") is .Some(_)
+    }
+}

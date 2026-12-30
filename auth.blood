@@ -428,22 +428,21 @@ pub fn resolve_oauth_provider(req: OAuthLookup) -> Result<OAuthProviderConfig, s
     })
 }
 
-/// Launches the user's default system browser cleanly across Windows, macOS, and Linux.
+/// Launches the user's default system browser cleanly across Windows, macOS, and Linux (zero PowerShell!).
 pub fn open_system_browser(url: str) -> bool needs { std.sys.Process } {
     if std.os.target() is .Windows {
-        let safe_url = url.replace("'", "''")
-        let ps = std.sys.command("powershell.exe")
-        ps.args = ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Start-Process -FilePath '${safe_url}'"]
-        ps.timeout_ns = 5_000_000_000
-        let ps_ok = try {
-            let _ = std.sys.Process.run(ps)?
+        let rd = std.sys.command("rundll32.exe")
+        rd.args = ["url.dll,FileProtocolHandler", url.clone()]
+        rd.timeout_ns = 5_000_000_000
+        let rd_ok = try {
+            let _ = std.sys.Process.run(rd)?
             true
         } catch {
             std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
         }
-        if ps_ok { return true }
+        if rd_ok { return true }
 
-        // Fallback to explorer.exe on Windows if PowerShell launch failed
+        // Fallback to explorer.exe directly on Windows (still zero PowerShell)
         let ex = std.sys.command("explorer.exe")
         ex.args = [url.clone()]
         ex.timeout_ns = 5_000_000_000

@@ -5,18 +5,55 @@ pub struct AgentRequest {
     pub request_id: u64
     pub session_id: i64
     pub cfg: Config
+    pub shell: ShellState = ShellState.new_sandboxed(".")
+    pub ext_reg: ExtensionRegistry = ExtensionRegistry {}
     pub workspace_ctx: str
     pub git_branch: str
     pub history: Vec<ChatMessage>
 }
 
-/// Jobs handled by Crimson's background worker task (LLM turns + OAuth PKCE/Device logins).
+/// Jobs handled by Crimson's background worker task (LLM turns, OAuth logins, direct `!cmd` shell runs, and MCP -> Blood SDK sync).
 pub enum WorkerJob {
     Chat { req: AgentRequest }
     OAuthLogin { request_id: u64, ocfg: OAuthProviderConfig, auth_path: str }
+    ShellExec {
+        request_id: u64
+        session_id: i64
+        command: str
+        shell: ShellState
+        use_host_shell: bool
+        read_only: bool
+    }
+    SyncMcp {
+        request_id: u64
+        workspace: str
+        mcp_config_path: str
+        codemode_dir: str
+        base_env: Vec<ShellEnvVar>
+    }
+    RunOnboarding {
+        request_id: u64
+        opts: OnboardingOptions
+        base_env: Vec<ShellEnvVar>
+    }
+    RunBloodExtension {
+        request_id: u64
+        session_id: i64
+        command: str
+        script_path: str
+        cfg: Config
+        shell: ShellState
+    }
+    RunBlood {
+        request_id: u64
+        session_id: i64
+        code: str
+        cfg: Config
+        shell: ShellState
+    }
 }
 
-/// Unified message type for `tui.Runtime<AppMsg>` (UI clicks + background agent + OAuth events).
+/// Unified message type for `tui.Runtime<AppMsg>` (UI clicks + background agent + OAuth + onboarding events).
 @derive(Eq)
 pub enum AppMsg {
     NewSession
@@ -24,6 +61,24 @@ pub enum AppMsg {
     DeleteActiveSession
     ToggleMode
     ToggleApproval
+    ToggleShellEngine
+    ToggleCodeMode
+    SyncCodeMode
+    ShowSdkDocs { filter: str }
+    OpenSetupWizard
+    CloseSetupWizard
+    SetupSelectStep { step: u8 }
+    StartOpenCodeSetup { with_ai: bool }
+    SelectCliBackend { preset: str }
+    ShowTree
+    ForkSession { entry_id: i64 }
+    ShowSkills
+    ShowTemplates
+    ShowModels { filter: str }
+    ShowTasks
+    CycleTheme
+    CycleThinking
+    ReloadHarness
     ToggleThinking
     ToggleExpandTools
     ToggleSidebar
@@ -55,6 +110,46 @@ pub enum AppMsg {
     OAuthPrompt { request_id: u64, info: OAuthPromptInfo }
     OAuthSuccess { request_id: u64, profile: AuthProfile }
     OAuthError { request_id: u64, error: str }
+    ShellFinished {
+        request_id: u64
+        session_id: i64
+        command: str
+        ok: bool
+        exit_code: u64
+        output: str
+        elapsed_ms: u64
+        shell: ShellState
+    }
+    CodeModeSynced {
+        request_id: u64
+        summary: str
+        details: str
+    }
+    OnboardingProgress {
+        request_id: u64
+        message: str
+    }
+    OnboardingDone {
+        request_id: u64
+        report: OnboardingReport
+    }
+    ExtensionFinished {
+        request_id: u64
+        session_id: i64
+        command: str
+        ok: bool
+        summary: str
+        output: str
+        shell: ShellState
+    }
+    BloodFinished {
+        request_id: u64
+        session_id: i64
+        ok: bool
+        summary: str
+        output: str
+        shell: ShellState
+    }
 }
 
 priv fn emit_msg(tx: std.sync.Channel<AppMsg>, waker: terminal.Waker, move msg: AppMsg) needs { terminal.TermWakeSys } {
@@ -71,23 +166,47 @@ pub fn run_agent_request(
     req: AgentRequest,
     tx: std.sync.Channel<AppMsg>,
     approval_ch: std.sync.Channel<bool>,
+    steer_ch: std.sync.Channel<str>,
     cancel_flag: Shared<Atomic<u64>>,
     waker: terminal.Waker,
-) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+) needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
     let working_cfg = req.cfg.clone()
+    let working_shell = req.shell.clone()
     let working_history = req.history.clone()
     let rid = req.request_id
     let sid = req.session_id
     let max_turns = if working_cfg.max_tool_turns == 0 { 1 } else { working_cfg.max_tool_turns }
+    let flavor = std.path.host_flavor()
+    let resolved_mcp_path = if working_cfg.workspace == "." || working_cfg.workspace.is_empty() {
+        working_cfg.mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, working_cfg.workspace, working_cfg.mcp_config_path)
+    }
+    let resolved_cat_path = if working_cfg.workspace == "." || working_cfg.workspace.is_empty() {
+        std.path.join_in(flavor, working_cfg.codemode_dir, "catalog.json")
+    } else {
+        std.path.join_in(flavor, std.path.join_in(flavor, working_cfg.workspace, working_cfg.codemode_dir), "catalog.json")
+    }
 
-    // Transparently refresh OAuth access token if near expiry
-    if ensure_fresh_config_auth(mut working_cfg) is .Err(refresh_err) {
-        emit_msg(tx, waker, .TurnError {
-            request_id: rid,
-            session_id: sid,
-            error: "OAuth token refresh failed: $refresh_err (try /login ${working_cfg.auth_profile})",
-        })
-        return
+    // Transparently refresh OAuth access token if near expiry (HTTP providers only)
+    if !is_cli_provider(working_cfg.provider) {
+        if ensure_fresh_config_auth(mut working_cfg) is .Err(refresh_err) {
+            emit_msg(tx, waker, .TurnError {
+                request_id: rid,
+                session_id: sid,
+                error: "OAuth token refresh failed: $refresh_err (try /login ${working_cfg.auth_profile})",
+            })
+            return
+        }
     }
 
     for turn_idx in 0..max_turns {
@@ -96,15 +215,57 @@ pub fn run_agent_request(
             return
         }
 
-        let turn_res = stream_llm_turn(
-            working_cfg,
-            working_history,
-            req.workspace_ctx,
-            req.git_branch,
-            { delta => emit_msg(tx, waker, .StreamDelta { request_id: rid, text: delta.clone() }) },
-            { thought => emit_msg(tx, waker, .ThinkingDelta { request_id: rid, text: thought.clone() }) },
-            { => is_cancelled(cancel_flag, rid) },
-        )
+        let turn_res: Result<LlmTurn, str> = if cli_provider_id(working_cfg.provider) is .Some(cli_id) {
+            let prompt = build_cli_chat_prompt(working_cfg, working_history, req.workspace_ctx, req.git_branch)
+            if prompt.trim().is_empty() {
+                emit_msg(tx, waker, .TurnDone {
+                    request_id: rid,
+                    session_id: sid,
+                    final_text: "",
+                    final_thinking: "",
+                })
+                return
+            }
+            let spec = CliRunSpec {
+                cli_id,
+                model: working_cfg.model.clone(),
+                mode: working_cfg.mode,
+                auto_approve: working_cfg.auto_approve,
+                show_thinking: working_cfg.show_thinking,
+                workspace: working_cfg.workspace.clone(),
+                prompt,
+                archived: turn_idx > 0u64,
+            }
+            match stream_cli_turn(
+                spec,
+                working_shell.base_env,
+                300u64,
+                { delta => emit_msg(tx, waker, .StreamDelta { request_id: rid, text: delta.clone() }) },
+                { => is_cancelled(cancel_flag, rid) },
+            ) {
+                .Ok(cli_turn) => {
+                    if working_cfg.code_mode && !cli_turn.cancelled {
+                        let (clean_text, cli_calls) = extract_cli_codemode_calls(cli_turn.text)
+                        if !cli_calls.is_empty() {
+                            cli_turn.text = clean_text
+                            cli_turn.tool_calls = cli_calls
+                        }
+                    }
+                    .Ok(cli_turn)
+                }
+                .Err(e) => .Err(e)
+            }
+        } else {
+            stream_llm_turn(
+                working_cfg,
+                working_history,
+                req.workspace_ctx,
+                req.git_branch,
+                { delta => emit_msg(tx, waker, .StreamDelta { request_id: rid, text: delta.clone() }) },
+                { thought => emit_msg(tx, waker, .ThinkingDelta { request_id: rid, text: thought.clone() }) },
+                { => is_cancelled(cancel_flag, rid) },
+            )
+        }
 
         let turn = match turn_res {
             .Ok(t) => t
@@ -183,11 +344,18 @@ pub fn run_agent_request(
                 return
             }
 
+            let hook_dec = evaluate_before_tool_hooks(req.ext_reg, tc.name, tc.args_json)
             let out = if !approved {
                 ToolOutput {
                     ok: false,
                     summary: "${tc.name} denied by user",
                     body: "User declined permission to run '${tc.name}'. Ask for a different approach or explain why it is needed.",
+                }
+            } else if hook_dec is .Block { reason } {
+                ToolOutput {
+                    ok: false,
+                    summary: "${tc.name} blocked by hook",
+                    body: reason,
                 }
             } else {
                 emit_msg(tx, waker, .ToolStarted {
@@ -195,7 +363,44 @@ pub fn run_agent_request(
                     name: tc.name.clone(),
                     summary: "running ${tc.name}...",
                 })
-                execute_tool(working_cfg.workspace, working_cfg.mode, tc)
+                if tc.name == "run_blood" {
+                    let raw = std.bytes.Bytes.new()
+                    raw.push_str(if tc.args_json.is_empty() { "{}" } else { tc.args_json })
+                    let args = std.json.Cursor.new(raw.view_of())
+                    let code = args.str_or("code", "") ?? ""
+                    let timeout_s = args.u64_or("timeout_sec", 60) ?? 60
+                    run_blood_codemode(
+                        working_cfg.workspace,
+                        working_cfg.codemode_dir,
+                        working_cfg.mcp_config_path,
+                        working_cfg.mode,
+                        working_cfg.use_host_shell,
+                        mut working_shell,
+                        code,
+                        timeout_s,
+                    )
+                } else if tc.name == "sdk_docs" {
+                    let raw = std.bytes.Bytes.new()
+                    raw.push_str(if tc.args_json.is_empty() { "{}" } else { tc.args_json })
+                    let args = std.json.Cursor.new(raw.view_of())
+                    let filter = args.str_or("filter", "") ?? ""
+                    let servers = load_mcp_config(resolved_mcp_path)
+                    let tools = load_mcp_catalog(resolved_cat_path)
+                    let flt_lbl = if filter.is_empty() { "all" } else { filter.clone() }
+                    ToolOutput {
+                        ok: true,
+                        summary: "sdk_docs($flt_lbl) -> ${tools.len()} MCP tool(s)",
+                        body: format_sdk_docs(tools, servers, filter),
+                    }
+                } else {
+                    execute_tool_with_shell(
+                        working_cfg.workspace,
+                        working_cfg.mode,
+                        working_cfg.use_host_shell,
+                        mut working_shell,
+                        tc,
+                    )
+                }
             }
 
             emit_msg(tx, waker, .ToolFinished {
@@ -214,6 +419,17 @@ pub fn run_agent_request(
                 tool_name: tc.name.clone(),
                 tool_call_id: tc.id.clone(),
             })
+        }
+
+        // Drain any mid-run Pi steering messages queued while tools executed
+        while steer_ch.try_recv() is .Ok(steer_msg) {
+            if !steer_msg.trim().is_empty() {
+                working_history.push(ChatMessage {
+                    session_id: sid,
+                    role: .User,
+                    content: "[Steering instruction]: $steer_msg",
+                })
+            }
         }
 
         if turn_idx + 1 >= max_turns {
@@ -263,11 +479,195 @@ priv fn run_oauth_job(
     }
 }
 
+priv fn run_direct_shell_job(
+    rid: u64,
+    sid: i64,
+    command: str,
+    mut shell: ShellState,
+    use_host_shell: bool,
+    read_only: bool,
+    tx: std.sync.Channel<AppMsg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, terminal.TermWakeSys } {
+    shell.read_only = read_only
+    let script = if use_host_shell { "host ${command}" } else { command.clone() }
+    let res = shell_eval(mut shell, script, 60_000_000_000)
+    shell.read_only = false
+    let combined = "${res.stdout}${res.stderr}"
+    let body = if combined.is_empty() {
+        if res.ok { "(no output)" } else { "Exited with code ${res.exit_code}" }
+    } else if combined.len() > 20_000 {
+        let cut = combined.floor_char_boundary(20_000)
+        let head: view str = combined[0..cut]
+        "${head}\n... [truncated, ${combined.len()} total bytes]"
+    } else {
+        combined
+    }
+    emit_msg(tx, waker, .ShellFinished {
+        request_id: rid,
+        session_id: sid,
+        command: command.clone(),
+        ok: res.ok,
+        exit_code: res.exit_code,
+        output: body,
+        elapsed_ms: res.elapsed_ms,
+        shell: shell.clone(),
+    })
+}
+
+priv fn run_sync_mcp_job(
+    rid: u64,
+    workspace: str,
+    mcp_config_path: str,
+    codemode_dir: str,
+    base_env: Vec<ShellEnvVar>,
+    tx: std.sync.Channel<AppMsg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, terminal.TermWakeSys } {
+    let flavor = std.path.host_flavor()
+    let mcp_path = if workspace == "." || workspace.is_empty() {
+        mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, workspace, mcp_config_path)
+    }
+    let cm_dir = if workspace == "." || workspace.is_empty() {
+        codemode_dir.clone()
+    } else {
+        std.path.join_in(flavor, workspace, codemode_dir)
+    }
+    let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+    let (tools, logs) = mcp_sync_all_servers(mcp_path, cat_path, base_env, workspace)
+    let sdk_res = ensure_codemode_sdk_files(cm_dir, tools)
+    let out = std.bytes.Bytes.new()
+    for line in logs {
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    match sdk_res {
+        .Ok(_) => out.push_str("Generated typed Blood Code Mode SDK at ${cm_dir}/sdk.blood (${tools.len()} MCP tool(s)).\n")
+        .Err(e) => out.push_str("SDK generation error: $e\n")
+    }
+    emit_msg(tx, waker, .CodeModeSynced {
+        request_id: rid,
+        summary: "Synced Blood Code Mode SDK (${tools.len()} MCP tools)",
+        details: out.to_str() ?? "",
+    })
+}
+
+priv fn run_onboarding_job(
+    rid: u64,
+    opts: OnboardingOptions,
+    base_env: Vec<ShellEnvVar>,
+    tx: std.sync.Channel<AppMsg>,
+    cancel_flag: Shared<Atomic<u64>>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let report = run_opencode_onboarding_setup(
+        opts,
+        base_env,
+        { msg => emit_msg(tx, waker, .OnboardingProgress { request_id: rid, message: msg.clone() }) },
+        { => is_cancelled(cancel_flag, rid) },
+    )
+    emit_msg(tx, waker, .OnboardingDone { request_id: rid, report })
+}
+
+priv fn run_blood_extension_job(
+    rid: u64,
+    sid: i64,
+    command: str,
+    script_path: str,
+    cfg: Config,
+    mut shell: ShellState,
+    tx: std.sync.Channel<AppMsg>,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    http.Client,
+    terminal.TermWakeSys,
+} {
+    let code = std.sys.Fs.read_text(script_path) ?? ""
+    if code.trim().is_empty() {
+        emit_msg(tx, waker, .ExtensionFinished {
+            request_id: rid,
+            session_id: sid,
+            command: command.clone(),
+            ok: false,
+            summary: "extension script empty",
+            output: "Could not read Pure-Blood extension '$script_path'.",
+            shell: shell.clone(),
+        })
+        return
+    }
+    let res = run_blood_codemode(
+        cfg.workspace,
+        cfg.codemode_dir,
+        cfg.mcp_config_path,
+        cfg.mode,
+        cfg.use_host_shell,
+        mut shell,
+        code,
+        60u64,
+    )
+    emit_msg(tx, waker, .ExtensionFinished {
+        request_id: rid,
+        session_id: sid,
+        command: command.clone(),
+        ok: res.ok,
+        summary: res.summary,
+        output: res.body,
+        shell: shell.clone(),
+    })
+}
+
+priv fn run_direct_blood_job(
+    rid: u64,
+    sid: i64,
+    code: str,
+    cfg: Config,
+    mut shell: ShellState,
+    tx: std.sync.Channel<AppMsg>,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    http.Client,
+    terminal.TermWakeSys,
+} {
+    let res = run_blood_codemode(
+        cfg.workspace,
+        cfg.codemode_dir,
+        cfg.mcp_config_path,
+        cfg.mode,
+        cfg.use_host_shell,
+        mut shell,
+        code,
+        60u64,
+    )
+    emit_msg(tx, waker, .BloodFinished {
+        request_id: rid,
+        session_id: sid,
+        ok: res.ok,
+        summary: res.summary,
+        output: res.body,
+        shell: shell.clone(),
+    })
+}
+
 /// Long-lived worker loop executed inside `fork { ... }` alongside `tui.run`.
 pub fn agent_worker_loop(
     job_ch: std.sync.Channel<WorkerJob>,
     tx_ch: std.sync.Channel<AppMsg>,
     approval_ch: std.sync.Channel<bool>,
+    steer_ch: std.sync.Channel<str>,
     cancel_flag: Shared<Atomic<u64>>,
     waker: terminal.Waker,
 ) needs {
@@ -287,8 +687,26 @@ pub fn agent_worker_loop(
             std.sync.ChannelClosed {} => break
         }
         match job {
-            .Chat { req } => run_agent_request(req, tx_ch, approval_ch, cancel_flag, waker)
+            .Chat { req } => run_agent_request(req, tx_ch, approval_ch, steer_ch, cancel_flag, waker)
             .OAuthLogin { request_id, ocfg, auth_path } => run_oauth_job(request_id, ocfg, auth_path, tx_ch, cancel_flag, waker)
+            .ShellExec { request_id, session_id, command, shell, use_host_shell, read_only } => {
+                let sh = shell
+                run_direct_shell_job(request_id, session_id, command, mut sh, use_host_shell, read_only, tx_ch, waker)
+            }
+            .SyncMcp { request_id, workspace, mcp_config_path, codemode_dir, base_env } => {
+                run_sync_mcp_job(request_id, workspace, mcp_config_path, codemode_dir, base_env, tx_ch, waker)
+            }
+            .RunOnboarding { request_id, opts, base_env } => {
+                run_onboarding_job(request_id, opts, base_env, tx_ch, cancel_flag, waker)
+            }
+            .RunBloodExtension { request_id, session_id, command, script_path, cfg, shell } => {
+                let sh = shell
+                run_blood_extension_job(request_id, session_id, command, script_path, cfg, mut sh, tx_ch, waker)
+            }
+            .RunBlood { request_id, session_id, code, cfg, shell } => {
+                let sh = shell
+                run_direct_blood_job(request_id, session_id, code, cfg, mut sh, tx_ch, waker)
+            }
         }
     }
 }

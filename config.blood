@@ -1,10 +1,15 @@
 namespace crimson
 
-/// Supported LLM API providers.
+/// Supported LLM API and local AI CLI providers.
 @derive(Copy, Eq, Show)
 pub enum Provider {
     OpenAiCompat
+    Anthropic
     Gemini
+    CliOpenCode
+    CliAntigravity
+    CliMuse
+    CliChatGpt
 }
 
 /// OpenCode-style agent operating mode.
@@ -29,27 +34,50 @@ pub struct Config {
     pub config_path: str = ".crimson/config.json"
     pub auth_path: str = ".crimson/auth.json"
     pub oauth_clients_path: str = ".crimson/oauth_clients.json"
+    pub mcp_config_path: str = ".crimson/mcp.json"
+    pub codemode_dir: str = ".crimson/codemode"
     pub mode: AgentMode = .Build
     pub auto_approve: bool = true
     pub auto_login: bool = true
     pub explicit_local: bool = false
+    pub onboarded: bool = false
+    pub enabled_clis: Vec<str> = []
+    pub thinking_level: ThinkingLevel = .Medium
+    pub theme_name: str = "crimson"
     pub show_thinking: bool = true
     pub expand_tools: bool = false
+    pub use_host_shell: bool = false
+    pub code_mode: bool = true
     pub max_tool_turns: u64 = 16
 }
 
 pub fn provider_label(p: Provider) -> str {
     match p {
         .OpenAiCompat => "openai-compat"
+        .Anthropic => "anthropic"
         .Gemini => "gemini"
+        .CliOpenCode => "opencode"
+        .CliAntigravity => "antigravity"
+        .CliMuse => "muse"
+        .CliChatGpt => "chatgpt"
     }
 }
 
 pub fn parse_provider(name: str) -> Option<Provider> {
     let lower = std.text.ascii_lower_str(name.trim())
-    if lower == "gemini" || lower == "google" {
+    if lower == "opencode" || lower == "oc" {
+        .Some(.CliOpenCode)
+    } else if lower == "antigravity" || lower == "agy" {
+        .Some(.CliAntigravity)
+    } else if lower == "muse" {
+        .Some(.CliMuse)
+    } else if lower == "chatgpt" || lower == "codex" || lower == "openai-cli" {
+        .Some(.CliChatGpt)
+    } else if lower == "anthropic" || lower == "claude" {
+        .Some(.Anthropic)
+    } else if lower == "gemini" || lower == "google" {
         .Some(.Gemini)
-    } else if lower == "openai" || lower == "openai-compat" || lower == "ollama" || lower == "openrouter" || lower == "lmstudio" || lower == "local" {
+    } else if lower == "openai" || lower == "openai-compat" || lower == "ollama" || lower == "openrouter" || lower == "lmstudio" || lower == "llamacpp" || lower == "xai" || lower == "groq" || lower == "local" {
         .Some(.OpenAiCompat)
     } else {
         .None
@@ -74,10 +102,66 @@ pub fn approval_label(auto_approve: bool) -> str {
     if auto_approve { "AUTO" } else { "ASK" }
 }
 
-/// Applies a named provider preset (ollama, lmstudio, openai, openrouter, gemini).
+pub fn shell_engine_label(use_host_shell: bool) -> str {
+    if use_host_shell { "HOST" } else { "CRSH" }
+}
+
+pub fn code_mode_label(code_mode: bool) -> str {
+    if code_mode { "CODE" } else { "TOOLS" }
+}
+
+/// Applies a named provider preset (opencode, antigravity/agy, muse, chatgpt/codex, ollama, lmstudio, openai, openrouter, gemini).
 pub fn apply_provider_preset(mut cfg: Config, preset: str) -> bool {
     let p = std.text.ascii_lower_str(preset.trim())
-    if p == "ollama" || p == "local" {
+    if p == "opencode" || p == "oc" {
+        cfg.provider = .CliOpenCode
+        cfg.base_url = "cli://opencode"
+        cfg.model = "default"
+        cfg.explicit_local = false
+        true
+    } else if p == "antigravity" || p == "agy" {
+        cfg.provider = .CliAntigravity
+        cfg.base_url = "cli://agy"
+        cfg.model = "default"
+        cfg.explicit_local = false
+        true
+    } else if p == "muse" {
+        cfg.provider = .CliMuse
+        cfg.base_url = "cli://muse"
+        cfg.model = "default"
+        cfg.explicit_local = false
+        true
+    } else if p == "chatgpt" || p == "codex" || p == "openai-cli" {
+        cfg.provider = .CliChatGpt
+        cfg.base_url = "cli://codex"
+        cfg.model = "default"
+        cfg.explicit_local = false
+        true
+    } else if p == "anthropic" || p == "claude" {
+        cfg.provider = .Anthropic
+        cfg.base_url = "https://api.anthropic.com/v1"
+        cfg.model = "claude-sonnet-4-6"
+        cfg.explicit_local = false
+        true
+    } else if p == "xai" || p == "grok" {
+        cfg.provider = .OpenAiCompat
+        cfg.base_url = "https://api.x.ai/v1"
+        cfg.model = "grok-3"
+        cfg.explicit_local = false
+        true
+    } else if p == "groq" {
+        cfg.provider = .OpenAiCompat
+        cfg.base_url = "https://api.groq.com/openai/v1"
+        cfg.model = "llama-3.3-70b-versatile"
+        cfg.explicit_local = false
+        true
+    } else if p == "llamacpp" || p == "llama.cpp" || p == "gguf" {
+        cfg.provider = .OpenAiCompat
+        cfg.base_url = "http://localhost:8080/v1"
+        cfg.model = "default"
+        cfg.explicit_local = true
+        true
+    } else if p == "ollama" || p == "local" {
         cfg.provider = .OpenAiCompat
         cfg.base_url = "http://localhost:11434/v1"
         cfg.model = "qwen2.5-coder:7b"
@@ -135,9 +219,25 @@ pub fn load_saved_config(mut cfg: Config) needs { std.sys.Fs } {
         cfg.mode = .Build
     }
     cfg.auto_approve = root.bool_or("auto_approve", cfg.auto_approve) ?? cfg.auto_approve
+    cfg.onboarded = root.bool_or("onboarded", cfg.onboarded) ?? cfg.onboarded
+    let tl_s = root.str_or("thinking_level", "") ?? ""
+    if parse_thinking_level(tl_s) is .Some(tl) { cfg.thinking_level = tl }
+    let th_s = root.str_or("theme", "") ?? ""
+    if !th_s.is_empty() { cfg.theme_name = th_s }
     cfg.show_thinking = root.bool_or("show_thinking", cfg.show_thinking) ?? cfg.show_thinking
     cfg.expand_tools = root.bool_or("expand_tools", cfg.expand_tools) ?? cfg.expand_tools
+    cfg.use_host_shell = root.bool_or("use_host_shell", cfg.use_host_shell) ?? cfg.use_host_shell
+    cfg.code_mode = root.bool_or("code_mode", cfg.code_mode) ?? cfg.code_mode
     cfg.max_tool_turns = root.u64_or("max_tool_turns", cfg.max_tool_turns) ?? cfg.max_tool_turns
+    if (try root.field("enabled_clis")) is .Ok(ec_in) {
+        let ec = ec_in
+        let loaded_clis: Vec<str> = []
+        while (ec.next_elem() ?? .None) is .Some(item) {
+            let s = (item.as_str() ?? "").trim()
+            if !s.is_empty() { loaded_clis.push(s) }
+        }
+        cfg.enabled_clis = loaded_clis
+    }
 }
 
 /// Saves non-secret runtime settings to `.crimson/config.json`.
@@ -161,10 +261,25 @@ pub fn save_config_file(cfg: Config) -> Result<(), str> needs { std.sys.Fs } {
     std.json.push_str(mut out, std.text.ascii_lower_str(mode_label(cfg.mode)))
     out.push_str(",\n  \"auto_approve\": ")
     out.push_str(if cfg.auto_approve { "true" } else { "false" })
+    out.push_str(",\n  \"onboarded\": ")
+    out.push_str(if cfg.onboarded { "true" } else { "false" })
+    out.push_str(",\n  \"enabled_clis\": [")
+    for i in 0..cfg.enabled_clis.len() {
+        if i > 0 { out.push_str(", ") }
+        std.json.push_str(mut out, cfg.enabled_clis[i])
+    }
+    out.push_str("],\n  \"thinking_level\": ")
+    std.json.push_str(mut out, thinking_level_label(cfg.thinking_level))
+    out.push_str(",\n  \"theme\": ")
+    std.json.push_str(mut out, cfg.theme_name)
     out.push_str(",\n  \"show_thinking\": ")
     out.push_str(if cfg.show_thinking { "true" } else { "false" })
     out.push_str(",\n  \"expand_tools\": ")
     out.push_str(if cfg.expand_tools { "true" } else { "false" })
+    out.push_str(",\n  \"use_host_shell\": ")
+    out.push_str(if cfg.use_host_shell { "true" } else { "false" })
+    out.push_str(",\n  \"code_mode\": ")
+    out.push_str(if cfg.code_mode { "true" } else { "false" })
     out.push_str(",\n  \"max_tool_turns\": ")
     out.push_u64(cfg.max_tool_turns)
     out.push_str("\n}\n")
@@ -187,12 +302,17 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
     let env_base = std.sys.Env.var("CRIMSON_BASE_URL") ?? ""
     let env_model = std.sys.Env.var("CRIMSON_MODEL") ?? ""
     let env_key = std.sys.Env.var("CRIMSON_API_KEY") ?? ""
+    let anthropic_key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
     let gemini_key = std.sys.Env.var("GEMINI_API_KEY") ?? ""
     let openai_key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
     let openrouter_key = std.sys.Env.var("OPENROUTER_API_KEY") ?? ""
+    let xai_key = std.sys.Env.var("XAI_API_KEY") ?? ""
+    let groq_key = std.sys.Env.var("GROQ_API_KEY") ?? ""
 
     if !env_provider.is_empty() {
         let _ = apply_provider_preset(mut cfg, env_provider)
+    } else if !anthropic_key.is_empty() && gemini_key.is_empty() && openai_key.is_empty() && openrouter_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+        let _ = apply_provider_preset(mut cfg, "anthropic")
     } else if !gemini_key.is_empty() && openai_key.is_empty() && openrouter_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
         let _ = apply_provider_preset(mut cfg, "gemini")
     } else if !openrouter_key.is_empty() && openai_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
@@ -213,6 +333,12 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
         cfg.auth_kind = .ApiKey
     } else {
         match cfg.provider {
+            .Anthropic => {
+                if !anthropic_key.is_empty() {
+                    cfg.api_key = anthropic_key
+                    cfg.auth_kind = .ApiKey
+                }
+            }
             .Gemini => {
                 if !gemini_key.is_empty() {
                     cfg.api_key = gemini_key
@@ -223,6 +349,12 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
                 if cfg.base_url.contains("openrouter.ai") && !openrouter_key.is_empty() {
                     cfg.api_key = openrouter_key
                     cfg.auth_kind = .ApiKey
+                } else if cfg.base_url.contains("api.x.ai") && !xai_key.is_empty() {
+                    cfg.api_key = xai_key
+                    cfg.auth_kind = .ApiKey
+                } else if cfg.base_url.contains("api.groq.com") && !groq_key.is_empty() {
+                    cfg.api_key = groq_key
+                    cfg.auth_kind = .ApiKey
                 } else if !openai_key.is_empty() {
                     cfg.api_key = openai_key
                     cfg.auth_kind = .ApiKey
@@ -231,11 +363,12 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
                     cfg.auth_kind = .ApiKey
                 }
             }
+            _ => ()
         }
     }
 
     // Load saved OAuth credentials from .crimson/auth.json when no explicit env API key is set
-    if cfg.api_key.is_empty() {
+    if cfg.api_key.is_empty() && !is_cli_provider(cfg.provider) {
         let saved_auth = load_auth_store(cfg.auth_path)
         if !saved_auth.is_empty() {
             let matched: Option<AuthProfile> = match cfg.provider {
@@ -249,6 +382,7 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
                         find_auth_profile(saved_auth, "custom")
                     }
                 }
+                _ => .None
             }
             if matched is .Some(prof) {
                 apply_auth_profile_to_config(mut cfg, prof)
@@ -322,7 +456,18 @@ pub fn discover_workspace_context(workspace: str) -> str needs { std.sys.Fs } {
 /// CLI parse result for `crimson`.
 @derive(Eq)
 pub enum CliAction {
+    RunDesktop
     RunTui
+    PrintMode { prompt: str }
+    JsonMode { prompt: str }
+    RpcMode
+    RunShell { args: Vec<str> }
+    SetupCli { args: Vec<str> }
+    CliTools { args: Vec<str> }
+    TaskCli { args: Vec<str> }
+    CodeModeCli { args: Vec<str> }
+    McpCli { args: Vec<str> }
+    McpServe
     ShowHelp
     ShowVersion
     AuthLogin { provider: str, client_id: str, client_secret: str }
@@ -333,6 +478,68 @@ pub enum CliAction {
 
 /// Applies command-line flags onto `cfg`.
 pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
+    if !args.is_empty() && (args[0] == "sh" || args[0] == "shell") {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return .RunShell { args: rest }
+    }
+    if !args.is_empty() && (args[0] == "setup" || args[0] == "onboard") {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return .SetupCli { args: rest }
+    }
+    if !args.is_empty() && args[0] == "cli" {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return .CliTools { args: rest }
+    }
+    if !args.is_empty() && (args[0] == "task" || args[0] == "tasks") {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return .TaskCli { args: rest }
+    }
+    if !args.is_empty() && (args[0] == "codemode" || args[0] == "cm") {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return .CodeModeCli { args: rest }
+    }
+    if !args.is_empty() && (args[0] == "mcp-serve" || args[0] == "mcp-server") {
+        let j: u64 = 1
+        while j < args.len() {
+            if args[j] == "--plan" {
+                cfg.mode = .Plan
+            } else if args[j] == "--build" {
+                cfg.mode = .Build
+            } else if args[j] == "--workspace" && j + 1 < args.len() {
+                j += 1
+                cfg.workspace = args[j].clone()
+            } else if args[j] == "--host-shell" {
+                cfg.use_host_shell = true
+            }
+            j += 1
+        }
+        return .McpServe
+    }
+    if !args.is_empty() && args[0] == "mcp" {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return .McpCli { args: rest }
+    }
+    if !args.is_empty() && args[0] == "-c" {
+        return .RunShell { args: args.clone() }
+    }
     if !args.is_empty() && args[0] == "auth" {
         if args.len() < 2 {
             return .AuthStatus
@@ -369,12 +576,32 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
     }
 
     let i: u64 = 0
+    let want_tui = false
+    let run_mode = ""
+    let print_prompt = ""
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
             return .ShowHelp
         } else if a == "-v" || a == "--version" {
             return .ShowVersion
+        } else if a == "--tui" {
+            want_tui = true
+        } else if a == "--desktop" || a == "--window" {
+            want_tui = false
+        } else if (a == "-p" || a == "--print") && i + 1 < args.len() {
+            i += 1
+            if run_mode.is_empty() { run_mode = "print" }
+            print_prompt = args[i].clone()
+        } else if a == "--mode" && i + 1 < args.len() {
+            i += 1
+            run_mode = std.text.ascii_lower_str(args[i])
+        } else if a == "--thinking" && i + 1 < args.len() {
+            i += 1
+            if parse_thinking_level(args[i]) is .Some(tl) { cfg.thinking_level = tl }
+        } else if a == "--theme" && i + 1 < args.len() {
+            i += 1
+            cfg.theme_name = args[i].clone()
         } else if a == "--plan" {
             cfg.mode = .Plan
         } else if a == "--build" {
@@ -383,8 +610,16 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
             cfg.auto_approve = false
         } else if a == "--auto" {
             cfg.auto_approve = true
-        } else if a == "--no-auto-login" {
+        } else if a == "--no-auto-login" || a == "--skip-setup" {
             cfg.auto_login = false
+        } else if a == "--host-shell" {
+            cfg.use_host_shell = true
+        } else if a == "--crimson-shell" {
+            cfg.use_host_shell = false
+        } else if a == "--code-mode" {
+            cfg.code_mode = true
+        } else if a == "--classic-tools" {
+            cfg.code_mode = false
         } else if a == "--provider" && i + 1 < args.len() {
             i += 1
             let _ = apply_provider_preset(mut cfg, args[i])
@@ -400,26 +635,42 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
         } else if a == "--db" && i + 1 < args.len() {
             i += 1
             cfg.db_path = args[i].clone()
+        } else if !a.starts_with("-") && print_prompt.is_empty() && (run_mode == "print" || run_mode == "json") {
+            print_prompt = a.clone()
         }
         i += 1
     }
-    .RunTui
+    if run_mode == "rpc" { return .RpcMode }
+    if run_mode == "json" { return .JsonMode { prompt: print_prompt } }
+    if run_mode == "print" || !print_prompt.is_empty() { return .PrintMode { prompt: print_prompt } }
+    if want_tui { .RunTui } else { .RunDesktop }
 }
 
 pub fn help_text() -> str {
     """
-crimson 0.2.0 - Pure-Blood OpenCode-style AI coding agent TUI
+crimson 0.3.0 - Pure-Blood AI coding agent, desktop terminal, crsh shell & universal Blood Code Mode
 
 Usage:
   crimson [options]
+  crimson -p "<prompt>"                         Print mode (non-interactive single run)
+  crimson --mode json "<prompt>"                NDJSON event stream mode
+  crimson --mode rpc                            Bidirectional stdin/stdout JSONL RPC daemon
+  crimson setup [--opencode | --quick | --status | --cli <name>]
+  crimson cli [list | use <opencode|antigravity|muse|chatgpt> | run <cli> "<prompt>" [--model M]]
+  crimson task [list | ready | add "<title>" [--after IDs] [--cli NAME] | done <id> [note] | fail <id> [note]]
+  crimson sh [options] [-c "<command>" | script.sh]
+  crimson -c "<command>"
+  crimson codemode init | sync | sdk [filter] | run [-e "<code>" | <file.blood> | -]
+  crimson mcp-serve [--plan | --workspace DIR]  2-tool stdio MCP server (run_blood + sdk_docs)
+  crimson mcp list | sync | serve | add <name> <cmd> [args...] | add-url <name> <url> | remove <name>
   crimson auth login [openrouter|google|custom] [--client-id ID] [--client-secret SECRET]
-  crimson auth status
-  crimson auth refresh [provider]
-  crimson auth logout [provider|all]
+  crimson auth status | refresh [provider] | logout [provider|all]
 
 Options:
-  --provider <preset>   ollama | lmstudio | openai | openrouter | gemini
-  --model <name>        Model ID (e.g. qwen2.5-coder:7b, gpt-4o-mini, gemini-2.5-flash)
+  --provider <preset>   opencode | antigravity | muse | chatgpt | anthropic | openai | gemini | openrouter | xai | groq | ollama | lmstudio | llamacpp
+  --model <name>        Model ID or @alias (@smart, @code, @fast, @local, @gpt, @gemini)
+  --thinking <level>    off | minimal | low | medium | high | xhigh
+  --theme <name>        crimson | dark | light | midnight | amber | <custom .crimson/themes/name.json>
   --base-url <url>      Override API base URL
   --workspace <dir>     Working directory for agent tools (default: .)
   --db <path>           SQLite session database path (default: .crimson/sessions.db)
@@ -427,12 +678,19 @@ Options:
   --build               Start in full BUILD mode (default)
   --ask                 Require interactive approval before mutating tools
   --auto                Auto-approve tools (default)
-  --no-auto-login       Skip automatic browser OAuth on unauthenticated startup
+  --code-mode           Use Blood Code Mode SDK (`run_blood` + `sdk_docs`, default)
+  --classic-tools       Use classic 10-tool JSON calling instead of Blood Code Mode
+  --host-shell          Use host PowerShell/sh instead of bundled pure-Blood crsh
+  --crimson-shell       Use bundled pure-Blood crsh shell for run_command (default)
+  --desktop             Open standalone native GPU desktop terminal window (default)
+  --tui                 Run TUI directly in the current terminal instead of desktop window
+  --skip-setup          Skip the first-run OpenCode onboarding wizard
+  --no-auto-login       Alias for --skip-setup / skip automatic OAuth on startup
   -v, --version         Print version
   -h, --help            Print this help
 
 Environment variables:
-  CRIMSON_PROVIDER             Default provider preset
+  CRIMSON_PROVIDER             Default provider preset (e.g. opencode, antigravity, muse, chatgpt)
   CRIMSON_BASE_URL             Custom base URL
   CRIMSON_MODEL                Default model name
   CRIMSON_API_KEY              API key override
@@ -448,9 +706,17 @@ Environment variables:
 """
 }
 
-/// Returns the OAuth provider to launch automatically in the browser on startup, if unauthenticated.
+/// Returns `true` when Crimson should show the guided OpenCode-first Onboarding Wizard on startup.
+pub fn should_show_onboarding(cfg: Config) -> bool {
+    if cfg.onboarded || !cfg.auto_login || cfg.explicit_local {
+        return false
+    }
+    cfg.api_key.is_empty() && cfg.auth_profile.is_empty() && !is_cli_provider(cfg.provider)
+}
+
+/// Returns the OAuth provider to launch automatically on startup (ONLY after onboarding if user chose cloud OAuth).
 pub fn should_auto_oauth(cfg: Config) -> Option<str> {
-    if !cfg.auto_login || cfg.explicit_local {
+    if !cfg.onboarded || !cfg.auto_login || cfg.explicit_local || is_cli_provider(cfg.provider) {
         return .None
     }
     if !cfg.api_key.is_empty() || !cfg.auth_profile.is_empty() {
@@ -458,31 +724,67 @@ pub fn should_auto_oauth(cfg: Config) -> Option<str> {
     }
     match cfg.provider {
         .Gemini => .Some("google")
-        .OpenAiCompat => .Some("openrouter")
+        .OpenAiCompat => {
+            if cfg.base_url.contains("openrouter.ai") {
+                .Some("openrouter")
+            } else {
+                .None
+            }
+        }
+        _ => .None
     }
 }
 
-test "provider presets cli flags and config persistence work" {
+test "provider presets cli flags onboarding and config persistence work" {
     provide { std.sys.MemFs } {
         let fresh = Config {}
-        assert should_auto_oauth(fresh) == .Some("openrouter")
+        // Fresh launch opens onboarding wizard instead of hijacking browser OAuth
+        assert should_show_onboarding(fresh)
+        assert should_auto_oauth(fresh) == .None
+
+        let oc_cfg = Config {}
+        assert apply_provider_preset(mut oc_cfg, "opencode")
+        assert oc_cfg.provider == .CliOpenCode
+        assert !should_show_onboarding(oc_cfg)
+        assert should_auto_oauth(oc_cfg) == .None
+
+        let agy_cfg = Config {}
+        assert apply_provider_preset(mut agy_cfg, "agy")
+        assert agy_cfg.provider == .CliAntigravity
+
+        let muse_cfg = Config {}
+        assert apply_provider_preset(mut muse_cfg, "muse")
+        assert muse_cfg.provider == .CliMuse
+
+        let codex_cfg = Config {}
+        assert apply_provider_preset(mut codex_cfg, "codex")
+        assert codex_cfg.provider == .CliChatGpt
 
         let local_cfg = Config {}
         let _ = apply_provider_preset(mut local_cfg, "ollama")
+        assert !should_show_onboarding(local_cfg)
         assert should_auto_oauth(local_cfg) == .None
 
         let no_auto = Config {}
-        let _ = apply_cli_args(mut no_auto, ["--no-auto-login"])
+        let _ = apply_cli_args(mut no_auto, ["--skip-setup"])
+        assert !should_show_onboarding(no_auto)
         assert should_auto_oauth(no_auto) == .None
 
-        let cfg = Config {}
+        let cfg = Config { onboarded: true, enabled_clis: ["opencode", "antigravity", "muse", "chatgpt"] }
         assert apply_provider_preset(mut cfg, "gemini")
         assert cfg.provider == .Gemini
         assert cfg.model == "gemini-2.5-flash"
         assert should_auto_oauth(cfg) == .Some("google")
 
         let action = apply_cli_args(mut cfg, ["--model", "gemini-2.5-pro", "--plan", "--ask", "--workspace", "src"])
-        assert action == .RunTui
+        assert action == .RunDesktop
+        let tui_action = apply_cli_args(mut cfg, ["--tui"])
+        assert tui_action == .RunTui
+        let setup_act = apply_cli_args(mut cfg, ["setup", "--quick"])
+        assert setup_act == .SetupCli { args: ["--quick"] }
+        let cli_act = apply_cli_args(mut cfg, ["cli", "list"])
+        assert cli_act == .CliTools { args: ["list"] }
+
         assert cfg.model == "gemini-2.5-pro"
         assert cfg.mode == .Plan
         assert !cfg.auto_approve
@@ -497,5 +799,7 @@ test "provider presets cli flags and config persistence work" {
         assert loaded.model == "gemini-2.5-pro"
         assert loaded.mode == .Plan
         assert !loaded.auto_approve
+        assert loaded.onboarded
+        assert loaded.enabled_clis.len() == 4
     }
 }

@@ -16,9 +16,9 @@ pub struct ToolOutput {
     pub body: str
 }
 
-/// Returns `true` for tools that modify workspace state or execute arbitrary commands.
+/// Returns `true` for tools that modify workspace state or execute arbitrary commands/scripts.
 pub fn is_mutating_tool(name: str) -> bool {
-    name == "write_file" || name == "edit_file" || name == "delete_file" || name == "run_command"
+    name == "write_file" || name == "edit_file" || name == "delete_file" || name == "run_command" || name == "run_blood"
 }
 
 /// Encodes a list of `ToolCall`s to compact JSON for SQLite persistence and multi-turn replay.
@@ -710,7 +710,13 @@ priv fn run_delete_file(workspace: str, mode: AgentMode, args: std.json.Cursor) 
     }
 }
 
-priv fn run_shell_tool(workspace: str, mode: AgentMode, args: std.json.Cursor) -> ToolOutput needs { std.sys.Process } {
+priv fn run_shell_tool(
+    workspace: str,
+    mode: AgentMode,
+    use_host_shell: bool,
+    mut shell: ShellState,
+    args: std.json.Cursor,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     if mode == .Plan {
         return ToolOutput {
             ok: false,
@@ -720,9 +726,36 @@ priv fn run_shell_tool(workspace: str, mode: AgentMode, args: std.json.Cursor) -
     }
     let script = args.str_or("command", "") ?? ""
     let timeout_sec = args.u64_or("timeout_sec", 45) ?? 45
+    let shell_override = std.text.ascii_lower_str(args.str_or("shell", "") ?? "")
     if script.is_empty() {
         return ToolOutput { ok: false, summary: "run_command missing command", body: "Missing required argument 'command'." }
     }
+    let timeout_ns = (if timeout_sec > 300 { 300 } else { timeout_sec }) * 1_000_000_000
+    let want_host = if shell_override == "host" || shell_override == "powershell" || shell_override == "sh" {
+        true
+    } else if shell_override == "crsh" || shell_override == "crimson" {
+        false
+    } else {
+        use_host_shell
+    }
+
+    if !want_host {
+        let res = shell_eval(mut shell, script, timeout_ns)
+        let combined = "${res.stdout}${res.stderr}"
+        if !res.ok {
+            return ToolOutput {
+                ok: false,
+                summary: "run_command exited ${res.exit_code} (crsh, ${res.elapsed_ms}ms)",
+                body: trunc_output("Exit code: ${res.exit_code}\n$combined", 20_000),
+            }
+        }
+        return ToolOutput {
+            ok: true,
+            summary: "run_command ok (crsh, ${res.elapsed_ms}ms)",
+            body: if combined.is_empty() { "(command succeeded with no output)" } else { trunc_output(combined, 20_000) },
+        }
+    }
+
     let cmd = if std.os.target() is .Windows {
         let c = std.sys.command("powershell.exe")
         c.args = ["-NoProfile", "-Command", script]
@@ -732,8 +765,8 @@ priv fn run_shell_tool(workspace: str, mode: AgentMode, args: std.json.Cursor) -
         c.args = ["-c", script]
         c
     }
-    cmd.cwd = workspace.clone()
-    cmd.timeout_ns = (if timeout_sec > 300 { 300 } else { timeout_sec }) * 1_000_000_000
+    cmd.cwd = if shell.cwd.is_empty() { workspace.clone() } else { shell.host_cwd() }
+    cmd.timeout_ns = timeout_ns
     let result = try {
         std.sys.Process.run(cmd)?
     } catch {
@@ -745,7 +778,7 @@ priv fn run_shell_tool(workspace: str, mode: AgentMode, args: std.json.Cursor) -
             let combined = "${output.stdout}${output.stderr}"
             return ToolOutput {
                 ok: false,
-                summary: "run_command exited $code (${output.elapsed_ms}ms)",
+                summary: "run_command exited $code (host, ${output.elapsed_ms}ms)",
                 body: trunc_output("Exit code: $code\n$combined", 20_000),
             }
         }
@@ -758,7 +791,7 @@ priv fn run_shell_tool(workspace: str, mode: AgentMode, args: std.json.Cursor) -
     let combined = "${result.stdout}${result.stderr}"
     ToolOutput {
         ok: true,
-        summary: "run_command ok (${result.elapsed_ms}ms)",
+        summary: "run_command ok (host, ${result.elapsed_ms}ms)",
         body: if combined.is_empty() { "(command succeeded with no output)" } else { trunc_output(combined, 20_000) },
     }
 }
@@ -856,6 +889,17 @@ pub fn describe_tool_call(call: ToolCall) -> str {
     if call.name == "run_command" {
         let cmd = args.str_or("command", "") ?? ""
         "command: $cmd"
+    } else if call.name == "run_blood" {
+        let desc = args.str_or("description", "") ?? ""
+        let code = args.str_or("code", "") ?? ""
+        if !desc.is_empty() {
+            "blood code: $desc\n${trunc_output(code, 220)}"
+        } else {
+            "blood code:\n${trunc_output(code, 240)}"
+        }
+    } else if call.name == "sdk_docs" {
+        let flt = args.str_or("filter", "") ?? ""
+        "sdk_docs filter: $flt"
     } else if call.name == "write_file" || call.name == "edit_file" || call.name == "delete_file" {
         let p = args.str_or("path", "") ?? ""
         "path: $p"
@@ -864,12 +908,14 @@ pub fn describe_tool_call(call: ToolCall) -> str {
     }
 }
 
-/// Dispatches any of Crimson's 10 coding agent tools.
-pub fn execute_tool(
+/// Dispatches any of Crimson's 10 coding agent tools using a persistent `ShellState`.
+pub fn execute_tool_with_shell(
     workspace: str,
     mode: AgentMode,
+    use_host_shell: bool,
+    mut shell: ShellState,
     call: ToolCall,
-) -> ToolOutput needs { std.sys.Fs, std.sys.Process, http.Client } {
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let raw = std.bytes.Bytes.new()
     raw.push_str(if call.args_json.is_empty() { "{}" } else { call.args_json })
     let args = std.json.Cursor.new(raw.view_of())
@@ -889,7 +935,7 @@ pub fn execute_tool(
     } else if call.name == "delete_file" {
         run_delete_file(workspace, mode, args)
     } else if call.name == "run_command" {
-        run_shell_tool(workspace, mode, args)
+        run_shell_tool(workspace, mode, use_host_shell, mut shell, args)
     } else if call.name == "git_status" {
         run_git_status(workspace, args)
     } else if call.name == "web_fetch" {
@@ -904,8 +950,9 @@ pub fn execute_tool(
 }
 
 test "tools support regex search glob diff uniqueness check and delete" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig {}) } {
-        let w = execute_tool(".", .Build, ToolCall {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sh = ShellState.new_sandboxed(".")
+        let w = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
             id: "1",
             name: "write_file",
             args_json: "{\"path\":\"src/app.blood\",\"content\":\"fn alpha() {} \\nfn beta() {}\\nfn alpha() {}\\n\"}",
@@ -913,7 +960,7 @@ test "tools support regex search glob diff uniqueness check and delete" {
         assert w.ok
         assert w.body.contains("+fn alpha()")
 
-        let g = execute_tool(".", .Plan, ToolCall {
+        let g = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
             id: "2",
             name: "glob_files",
             args_json: "{\"pattern\":\"*.blood\"}",
@@ -921,7 +968,7 @@ test "tools support regex search glob diff uniqueness check and delete" {
         assert g.ok
         assert g.body.contains("src/app.blood")
 
-        let re = execute_tool(".", .Plan, ToolCall {
+        let re = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
             id: "3",
             name: "search_files",
             args_json: "{\"query\":\"fn [a-z]+\\\\(\",\"is_regex\":true,\"file_pattern\":\"*.blood\"}",
@@ -930,7 +977,7 @@ test "tools support regex search glob diff uniqueness check and delete" {
         assert re.body.contains("src/app.blood:2:")
 
         // Ambiguous edit without replace_all must be refused
-        let amb = execute_tool(".", .Build, ToolCall {
+        let amb = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
             id: "4",
             name: "edit_file",
             args_json: "{\"path\":\"src/app.blood\",\"target\":\"alpha\",\"replacement\":\"gamma\"}",
@@ -939,7 +986,7 @@ test "tools support regex search glob diff uniqueness check and delete" {
         assert amb.summary.contains("ambiguous")
 
         // Targeted unique edit produces inline diff
-        let ed = execute_tool(".", .Build, ToolCall {
+        let ed = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
             id: "5",
             name: "edit_file",
             args_json: "{\"path\":\"src/app.blood\",\"target\":\"beta\",\"replacement\":\"delta\"}",
@@ -954,14 +1001,33 @@ test "tools support regex search glob diff uniqueness check and delete" {
         assert expanded.contains("fn delta()")
 
         // Plan mode blocks delete; Build mode deletes
-        let del_plan = execute_tool(".", .Plan, ToolCall {
+        let del_plan = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
             id: "6",
             name: "delete_file",
             args_json: "{\"path\":\"src/app.blood\"}",
         })
         assert !del_plan.ok
 
-        let del_ok = execute_tool(".", .Build, ToolCall {
+        // run_command uses bundled pure-Blood crsh shell and persists cwd across calls
+        let sh_cd = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "8",
+            name: "run_command",
+            args_json: "{\"command\":\"cd src && grep -c delta app.blood\"}",
+        })
+        assert sh_cd.ok
+        assert sh_cd.summary.contains("crsh")
+        assert sh_cd.body.trim() == "1"
+        assert sh.cwd == "src"
+
+        let sh_pwd = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "9",
+            name: "run_command",
+            args_json: "{\"command\":\"pwd\"}",
+        })
+        assert sh_pwd.ok
+        assert sh_pwd.body.trim() == "src"
+
+        let del_ok = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
             id: "7",
             name: "delete_file",
             args_json: "{\"path\":\"src/app.blood\"}",

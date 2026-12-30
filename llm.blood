@@ -13,12 +13,30 @@ pub struct LlmTurn {
 /// System prompt sent to the model, enriched with workspace layout and project docs.
 pub fn system_prompt(cfg: Config, workspace_ctx: str, git_branch: str) -> str {
     let mode_note = match cfg.mode {
-        .Build => "You are in BUILD mode: you may read, search, glob, inspect git, fetch docs, write/edit/delete files, and run shell commands."
-        .Plan => "You are in PLAN mode (read-only): you may inspect, search, glob, inspect git, and fetch docs, but mutating tools (write_file, edit_file, delete_file, run_command) are blocked."
+        .Build => if cfg.code_mode {
+            "You are in BUILD + BLOOD CODE MODE: batch reads, searches, edits, shell commands, and MCP calls into a single sandboxed Blood script via `run_blood` (zero raw MCP schema overhead)."
+        } else {
+            "You are in BUILD mode: you may read, search, glob, inspect git, fetch docs, write/edit/delete files, and run shell commands."
+        }
+        .Plan => if cfg.code_mode {
+            "You are in PLAN + BLOOD CODE MODE (read-only): you may run read-only Blood scripts via `run_blood` (`fs_list`, `fs_glob`, `fs_read`, `fs_search`, `git_status`, `web_fetch`, read-only MCP calls); mutating calls (`fs_write`, `fs_edit`, `fs_delete`, `shell`, mutating MCP) are blocked by the bridge."
+        } else {
+            "You are in PLAN mode (read-only): you may inspect, search, glob, inspect git, and fetch docs, but mutating tools (write_file, edit_file, delete_file, run_command) are blocked."
+        }
+    }
+    let codemode_guide = if cfg.code_mode {
+        r#" Blood Code Mode SDK (auto-imported in `namespace codemode`; Blood syntax: NO semicolons, use string interpolation "${x}" NOT + for strings, `let` is mutable by default, `.len()` method, `if x is .Some(v)`): `fs_list(path, recursive)`, `fs_glob(pattern, path)`, `fs_read(path, start_line, end_line)`, `fs_search(query, is_regex, file_pattern, path)`, `fs_write(path, content)`, `fs_edit(path, target, replacement, replace_all)`, `fs_delete(path)`, `shell(command, timeout_sec)`, `git_status(show_diff)`, `web_fetch(url)`, `cli_list()`, `cli_run(cli, prompt, model, timeout_sec)`, `search_tools(query, limit)`, `task_list()`, `task_create(title, prompt, depends_on, assigned_cli)`, `task_update(task_id, status, summary)`, `mcp_call(server, tool, args_json)`, `println(s)`. Every SDK call returns `ToolResp { ok, summary, body }`. Pass bare Blood statements (or `fn run()`) to `run_blood`; call `sdk_docs(filter)` for BM25-ranked MCP wrappers (`mcp_<server>_<tool>`). Print only concise final results to stdout so intermediate data stays out of context."#
+    } else {
+        ""
+    }
+    let shell_note = if cfg.use_host_shell {
+        " Shell engine: host OS shell."
+    } else {
+        " Shell engine: Crimson pure-Blood shell (crsh — POSIX-style &&, ||, |, >, >>, 2>&1, ls, cat, head, tail, grep, find, wc, sort, uniq, cut, tr, cd, $$VAR, plus external binaries; pass shell:'host' only if OS PowerShell/sh is needed)."
     }
     let branch_note = if git_branch.is_empty() { "" } else { " Git branch: '${git_branch}'." }
     let ctx_note = if workspace_ctx.is_empty() { "" } else { "\n\n${workspace_ctx}" }
-    "You are Crimson, a fast terminal coding assistant written 100% in Blood. Workspace: '${cfg.workspace}'.${branch_note} ${mode_note} Be concise, surgical, and use tools directly when reading, searching, editing, or verifying code.${ctx_note}"
+    "You are Crimson, a fast terminal coding assistant written 100% in Blood. Workspace: '${cfg.workspace}'.${branch_note}${shell_note} ${mode_note}${codemode_guide} Be concise, surgical, and use tools directly when reading, searching, editing, or verifying code.${ctx_note}"
 }
 
 priv fn trim_trailing_slash(url: str) -> str {
@@ -37,15 +55,27 @@ priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bo
     std.json.push_str(mut out, val)
 }
 
+priv fn codemode_openai_tools_schema_json() -> str {
+    """
+[{"type":"function","function":{"name":"run_blood","description":"Compile and run a capability-sandboxed Blood Code Mode script (caps: [.Net, .Stdio, .Env]) against Crimson's typed Blood SDK (fs_list, fs_glob, fs_read, fs_search, fs_write, fs_edit, fs_delete, shell, git_status, web_fetch, mcp_call, and typed mcp_<server>_<tool> wrappers). Pass bare Blood statements (auto-wrapped in main) or fn run(). Batch multiple operations in one script and print only concise results via println(...).","parameters":{"type":"object","properties":{"code":{"type":"string","description":"Pure Blood statements or fn run() using Crimson SDK functions."},"description":{"type":"string","description":"Short summary of what this script does."},"timeout_sec":{"type":"integer","description":"Max runtime in seconds (default 60, max 180)."}},"required":["code"]}}},{"type":"function","function":{"name":"sdk_docs","description":"Inspect typed Blood Code Mode SDK function signatures and configured MCP server wrappers (pass filter to search a specific MCP server or keyword).","parameters":{"type":"object","properties":{"filter":{"type":"string","description":"Optional server name or keyword filter."}}}}}]
+"""
+}
+
+priv fn codemode_gemini_tools_schema_json() -> str {
+    """
+[{"functionDeclarations":[{"name":"run_blood","description":"Compile and run a capability-sandboxed Blood Code Mode script (caps: [.Net, .Stdio, .Env]) against Crimson's typed Blood SDK (fs_list, fs_glob, fs_read, fs_search, fs_write, fs_edit, fs_delete, shell, git_status, web_fetch, mcp_call, and typed mcp_<server>_<tool> wrappers). Pass bare Blood statements (auto-wrapped in main) or fn run(). Batch multiple operations in one script and print only concise results via println(...).","parameters":{"type":"OBJECT","properties":{"code":{"type":"STRING"},"description":{"type":"STRING"},"timeout_sec":{"type":"INTEGER"}},"required":["code"]}},{"name":"sdk_docs","description":"Inspect typed Blood Code Mode SDK function signatures and configured MCP server wrappers.","parameters":{"type":"OBJECT","properties":{"filter":{"type":"STRING"}}}}]}]
+"""
+}
+
 priv fn openai_tools_schema_json() -> str {
     """
-[{"type":"function","function":{"name":"list_files","description":"List files/folders in a workspace directory (set recursive:true for a tree).","parameters":{"type":"object","properties":{"path":{"type":"string"},"recursive":{"type":"boolean"},"max_entries":{"type":"integer"}}}}},{"type":"function","function":{"name":"glob_files","description":"Find workspace files matching a wildcard pattern like '*.blood' or '*test*'.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"read_file","description":"Read a UTF-8 file with line numbers.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"search_files","description":"Search workspace files by literal text or regex (is_regex:true), optionally filtered by file_pattern.","parameters":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"is_regex":{"type":"boolean"},"file_pattern":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a workspace file with diff preview (BUILD mode).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace an exact target snippet in a file (fails if ambiguous unless replace_all:true) with diff preview (BUILD mode).","parameters":{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","target","replacement"]}}},{"type":"function","function":{"name":"delete_file","description":"Delete a file inside the workspace (BUILD mode).","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"run_command","description":"Run a shell command in the workspace and capture stdout/stderr/exit code (BUILD mode).","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_sec":{"type":"integer"}},"required":["command"]}}},{"type":"function","function":{"name":"git_status","description":"Check git branch/status and optional git diff in the workspace.","parameters":{"type":"object","properties":{"show_diff":{"type":"boolean"}}}}},{"type":"function","function":{"name":"web_fetch","description":"Fetch an HTTP/HTTPS URL and return readable text.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}}]
+[{"type":"function","function":{"name":"list_files","description":"List files/folders in a workspace directory (set recursive:true for a tree).","parameters":{"type":"object","properties":{"path":{"type":"string"},"recursive":{"type":"boolean"},"max_entries":{"type":"integer"}}}}},{"type":"function","function":{"name":"glob_files","description":"Find workspace files matching a wildcard pattern like '*.blood' or '*test*'.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"read_file","description":"Read a UTF-8 file with line numbers.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"search_files","description":"Search workspace files by literal text or regex (is_regex:true), optionally filtered by file_pattern.","parameters":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"is_regex":{"type":"boolean"},"file_pattern":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a workspace file with diff preview (BUILD mode).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace an exact target snippet in a file (fails if ambiguous unless replace_all:true) with diff preview (BUILD mode).","parameters":{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","target","replacement"]}}},{"type":"function","function":{"name":"delete_file","description":"Delete a file inside the workspace (BUILD mode).","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"run_command","description":"Run a command in Crimson's bundled pure-Blood POSIX shell (crsh: &&, ||, |, >, ls, cat, grep, find, head, tail, wc, cd, external binaries) and capture stdout/stderr/exit code (BUILD mode). Pass shell:'host' to invoke the OS shell.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_sec":{"type":"integer"},"shell":{"type":"string"}},"required":["command"]}}},{"type":"function","function":{"name":"git_status","description":"Check git branch/status and optional git diff in the workspace.","parameters":{"type":"object","properties":{"show_diff":{"type":"boolean"}}}}},{"type":"function","function":{"name":"web_fetch","description":"Fetch an HTTP/HTTPS URL and return readable text.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}}]
 """
 }
 
 priv fn gemini_tools_schema_json() -> str {
     """
-[{"functionDeclarations":[{"name":"list_files","description":"List files/folders in a workspace directory (set recursive:true for a tree).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"recursive":{"type":"BOOLEAN"},"max_entries":{"type":"INTEGER"}}}},{"name":"glob_files","description":"Find workspace files matching a wildcard pattern like '*.blood'.","parameters":{"type":"OBJECT","properties":{"pattern":{"type":"STRING"},"path":{"type":"STRING"}},"required":["pattern"]}},{"name":"read_file","description":"Read a UTF-8 file with line numbers.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"start_line":{"type":"INTEGER"},"end_line":{"type":"INTEGER"}},"required":["path"]}},{"name":"search_files","description":"Search workspace files by literal text or regex (is_regex:true), optionally filtered by file_pattern.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING"},"path":{"type":"STRING"},"is_regex":{"type":"BOOLEAN"},"file_pattern":{"type":"STRING"}},"required":["query"]}},{"name":"write_file","description":"Create or overwrite a workspace file with diff preview (BUILD mode).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"content":{"type":"STRING"}},"required":["path","content"]}},{"name":"edit_file","description":"Replace an exact target snippet in a file (fails if ambiguous unless replace_all:true) with diff preview (BUILD mode).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"target":{"type":"STRING"},"replacement":{"type":"STRING"},"replace_all":{"type":"BOOLEAN"}},"required":["path","target","replacement"]}},{"name":"delete_file","description":"Delete a file inside the workspace (BUILD mode).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"}},"required":["path"]}},{"name":"run_command","description":"Run a shell command in the workspace and capture stdout/stderr/exit code (BUILD mode).","parameters":{"type":"OBJECT","properties":{"command":{"type":"STRING"},"timeout_sec":{"type":"INTEGER"}},"required":["command"]}},{"name":"git_status","description":"Check git branch/status and optional git diff in the workspace.","parameters":{"type":"OBJECT","properties":{"show_diff":{"type":"BOOLEAN"}}}},{"name":"web_fetch","description":"Fetch an HTTP/HTTPS URL and return readable text.","parameters":{"type":"OBJECT","properties":{"url":{"type":"STRING"}},"required":["url"]}}]}]
+[{"functionDeclarations":[{"name":"list_files","description":"List files/folders in a workspace directory (set recursive:true for a tree).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"recursive":{"type":"BOOLEAN"},"max_entries":{"type":"INTEGER"}}}},{"name":"glob_files","description":"Find workspace files matching a wildcard pattern like '*.blood'.","parameters":{"type":"OBJECT","properties":{"pattern":{"type":"STRING"},"path":{"type":"STRING"}},"required":["pattern"]}},{"name":"read_file","description":"Read a UTF-8 file with line numbers.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"start_line":{"type":"INTEGER"},"end_line":{"type":"INTEGER"}},"required":["path"]}},{"name":"search_files","description":"Search workspace files by literal text or regex (is_regex:true), optionally filtered by file_pattern.","parameters":{"type":"OBJECT","properties":{"query":{"type":"STRING"},"path":{"type":"STRING"},"is_regex":{"type":"BOOLEAN"},"file_pattern":{"type":"STRING"}},"required":["query"]}},{"name":"write_file","description":"Create or overwrite a workspace file with diff preview (BUILD mode).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"content":{"type":"STRING"}},"required":["path","content"]}},{"name":"edit_file","description":"Replace an exact target snippet in a file (fails if ambiguous unless replace_all:true) with diff preview (BUILD mode).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"target":{"type":"STRING"},"replacement":{"type":"STRING"},"replace_all":{"type":"BOOLEAN"}},"required":["path","target","replacement"]}},{"name":"delete_file","description":"Delete a file inside the workspace (BUILD mode).","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"}},"required":["path"]}},{"name":"run_command","description":"Run a command in Crimson's bundled pure-Blood POSIX shell (crsh: &&, ||, |, >, ls, cat, grep, find, head, tail, wc, cd, external binaries) and capture stdout/stderr/exit code (BUILD mode). Pass shell:'host' to invoke the OS shell.","parameters":{"type":"OBJECT","properties":{"command":{"type":"STRING"},"timeout_sec":{"type":"INTEGER"},"shell":{"type":"STRING"}},"required":["command"]}},{"name":"git_status","description":"Check git branch/status and optional git diff in the workspace.","parameters":{"type":"OBJECT","properties":{"show_diff":{"type":"BOOLEAN"}}}},{"name":"web_fetch","description":"Fetch an HTTP/HTTPS URL and return readable text.","parameters":{"type":"OBJECT","properties":{"url":{"type":"STRING"}},"required":["url"]}}]}]
 """
 }
 
@@ -112,7 +142,7 @@ pub fn build_openai_request_body(cfg: Config, history: Vec<ChatMessage>, workspa
     }
 
     out.push_str("],\"tools\":")
-    out.push_str(openai_tools_schema_json())
+    out.push_str(if cfg.code_mode { codemode_openai_tools_schema_json() } else { openai_tools_schema_json() })
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
@@ -179,19 +209,19 @@ pub fn build_gemini_request_body(cfg: Config, history: Vec<ChatMessage>, workspa
     }
 
     out.push_str("],\"tools\":")
-    out.push_str(gemini_tools_schema_json())
+    out.push_str(if cfg.code_mode { codemode_gemini_tools_schema_json() } else { gemini_tools_schema_json() })
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
 
-priv struct PendingToolCall {
-    index: u64
-    id: str
-    name: str
-    args: str
+pub struct PendingToolCall {
+    pub index: u64
+    pub id: str
+    pub name: str
+    pub args: str
 }
 
-priv fn upsert_pending_tool(mut pending: Vec<PendingToolCall>, idx: u64, id_part: str, name_part: str, args_part: str) {
+pub fn upsert_pending_tool(mut pending: Vec<PendingToolCall>, idx: u64, id_part: str, name_part: str, args_part: str) {
     for i in 0..pending.len() {
         if pending[i].index == idx {
             if !id_part.is_empty() { pending[i].id.push(id_part) }
@@ -368,6 +398,15 @@ priv fn process_sse_line(
             on_delta,
             on_thinking,
         )
+        .Anthropic => parse_anthropic_sse_payload(
+            payload.to_owned(),
+            mut full_text,
+            mut full_thinking,
+            mut pending_openai,
+            mut usage,
+            on_delta,
+            on_thinking,
+        )
         .Gemini => parse_gemini_sse_payload(
             payload.to_owned(),
             mut full_text,
@@ -377,6 +416,7 @@ priv fn process_sse_line(
             on_delta,
             on_thinking,
         )
+        _ => ()
     }
 }
 
@@ -393,14 +433,21 @@ pub fn stream_llm_turn(
     if should_cancel() {
         return .Ok(LlmTurn { cancelled: true })
     }
+    if is_cli_provider(cfg.provider) {
+        return .Err("Provider '${provider_label(cfg.provider)}' is a local CLI backend and does not use HTTP streaming.")
+    }
     let base = trim_trailing_slash(cfg.base_url)
     let url = match cfg.provider {
         .OpenAiCompat => "${base}/chat/completions"
+        .Anthropic => "${base}/messages"
         .Gemini => "${base}/models/${cfg.model}:streamGenerateContent?alt=sse"
+        _ => ""
     }
     let body = match cfg.provider {
         .OpenAiCompat => build_openai_request_body(cfg, history, workspace_ctx, git_branch)
+        .Anthropic => build_anthropic_request_body(cfg, history, workspace_ctx, git_branch)
         .Gemini => build_gemini_request_body(cfg, history, workspace_ctx, git_branch)
+        _ => "{}"
     }
 
     let req = http.ClientRequest.post(url).with_json_body(body)
@@ -408,6 +455,13 @@ pub fn stream_llm_turn(
         req.with_header("Accept", "text/event-stream")?
     } catch {
         _ => return .Err("Invalid Accept header")
+    }
+    if cfg.provider == .Anthropic {
+        req = try {
+            req.with_header("anthropic-version", "2023-06-01")?
+        } catch {
+            _ => return .Err("Invalid anthropic-version header")
+        }
     }
 
     if !cfg.api_key.is_empty() {
@@ -417,6 +471,13 @@ pub fn stream_llm_turn(
                     req.with_bearer(cfg.api_key)?
                 } catch {
                     _ => return .Err("Invalid API key / OAuth Bearer header value")
+                }
+            }
+            .Anthropic => {
+                req = try {
+                    req.with_header("x-api-key", cfg.api_key)?
+                } catch {
+                    _ => return .Err("Invalid Anthropic API key header value")
                 }
             }
             .Gemini => {
@@ -437,6 +498,7 @@ pub fn stream_llm_turn(
                     }
                 }
             }
+            _ => ()
         }
     }
 
@@ -528,7 +590,7 @@ pub fn stream_llm_turn(
 
     let final_tools: Vec<ToolCall> = []
     match cfg.provider {
-        .OpenAiCompat => {
+        .OpenAiCompat | .Anthropic => {
             for p in pending_openai {
                 if !p.name.is_empty() {
                     let cid = if p.id.is_empty() { "call_${p.index}" } else { p.id.clone() }
@@ -545,6 +607,7 @@ pub fn stream_llm_turn(
                 final_tools.push(t.clone())
             }
         }
+        _ => ()
     }
 
     .Ok(LlmTurn {
@@ -622,8 +685,13 @@ test "gemini sse parser extracts thoughts text function calls usage and native r
     let gem_body = build_gemini_request_body(Config { provider: .Gemini }, hist, "", "main")
     assert gem_body.contains("\"functionCall\"")
     assert gem_body.contains("\"functionResponse\"")
+    assert gem_body.contains("\"run_blood\"")
 
     let oai_body = build_openai_request_body(Config {}, hist, "", "main")
     assert oai_body.contains("\"tool_calls\"")
     assert oai_body.contains("\"role\":\"tool\"")
+    assert oai_body.contains("\"sdk_docs\"")
+
+    let classic_body = build_openai_request_body(Config { code_mode: false }, hist, "", "main")
+    assert classic_body.contains("\"read_file\"")
 }

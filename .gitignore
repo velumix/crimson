@@ -12,4 +12,6 @@ target/
 *.db-wal
 *.db-shm
 crimson-session.md
+crimson-session.jsonl
 /crimson
+/crsh

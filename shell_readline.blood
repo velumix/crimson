@@ -1,0 +1,602 @@
+// 100% Pure-Blood interactive line editor for Crimson Shell (crsh) — replacing PowerShell PSReadLine.
+// Features: raw-mode UTF-8 editing, persistent ~/.crsh_history, Up/Down history, Ctrl+R reverse search,
+// smart Tab completion (built-ins, aliases, functions, PATH commands, files/dirs), and dim ghost suggestions.
+namespace crimson
+
+/// Result of reading one interactive command line from `crsh`.
+@derive(Eq)
+pub enum ReadlineResult {
+    Line { text: str }
+    Cancelled
+    Eof
+}
+
+/// Loads persistent command history from `<home>/.crsh_history` (up to 1,000 recent lines).
+pub fn load_shell_history_file(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if home_dir.is_empty() || home_dir == "." { return [] }
+    let path = std.path.join_in(std.path.host_flavor(), home_dir, ".crsh_history")
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    if raw.is_empty() { return [] }
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    if out.len() > 1000u64 {
+        let trimmed: Vec<str> = []
+        for i in (out.len() - 1000u64)..out.len() {
+            trimmed.push(out[i].clone())
+        }
+        return trimmed
+    }
+    out
+}
+
+/// Persists command history to `<home>/.crsh_history` (deduplicated consecutive entries, max 1,000).
+pub fn save_shell_history_file(home_dir: str, history: Vec<str>) needs { std.sys.Fs } {
+    if home_dir.is_empty() || home_dir == "." || history.is_empty() { return }
+    let path = std.path.join_in(std.path.host_flavor(), home_dir, ".crsh_history")
+    let start = if history.len() > 1000u64 { history.len() - 1000u64 } else { 0u64 }
+    let b = std.bytes.Bytes.new()
+    for i in start..history.len() {
+        let item = history[i].trim()
+        if item.is_empty() || item.contains("\n") { continue }
+        b.push_str(item)
+        b.push_byte('\n')
+    }
+    if (try std.sys.write_text(path, b.to_str() ?? "")) is .Err(_) {
+        // Non-fatal if home directory is read-only
+        let _ = path.len()
+    }
+}
+
+/// Finds the most recent history entry starting with `prefix` (for fish/PSReadLine-style ghost suggestion).
+pub fn find_ghost_suggestion(history: Vec<str>, prefix: str) -> str {
+    if prefix.is_empty() || history.is_empty() { return "" }
+    let i = history.len()
+    while i > 0u64 {
+        i -= 1
+        let h = history[i]
+        if h.len() > prefix.len() && h.starts_with(prefix) {
+            let tail: view str = h[prefix.len()..]
+            return tail.to_owned()
+        }
+    }
+    ""
+}
+
+/// Finds the most recent history entry containing `needle` (case-insensitive, for Ctrl+R reverse search).
+pub fn find_reverse_history_match(history: Vec<str>, needle: str) -> str {
+    let q = std.text.ascii_lower_str(needle.trim())
+    if q.is_empty() || history.is_empty() { return "" }
+    let i = history.len()
+    while i > 0u64 {
+        i -= 1
+        if std.text.ascii_lower_str(history[i]).contains(q) {
+            return history[i].clone()
+        }
+    }
+    ""
+}
+
+/// Deletes the word immediately preceding the cursor (`Ctrl+W` behavior).
+pub fn delete_prev_word(text: str, cursor: u64) -> (str, u64) {
+    let pos = text.floor_char_boundary(if cursor > text.len() { text.len() } else { cursor })
+    if pos == 0u64 { return (text.clone(), 0u64) }
+    let i = pos
+    while i > 0u64 && (text.byte(i - 1u64) == ' ' || text.byte(i - 1u64) == '\t') {
+        i -= 1
+    }
+    while i > 0u64 && text.byte(i - 1u64) != ' ' && text.byte(i - 1u64) != '\t' {
+        i -= 1
+    }
+    let cut = text.floor_char_boundary(i)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let left_v: view str = text[0..cut]
+    let left = left_v.to_owned()
+    let right_v: view str = text[pos..]
+    let right = right_v.to_owned()
+    out.push_str(left)
+    out.push_str(right)
+    (out.to_str() ?? "", cut)
+}
+
+priv fn longest_common_prefix(items: Vec<str>) -> str {
+    if items.is_empty() { return "" }
+    let pref = items[0].clone()
+    for i in 1..items.len() {
+        let cur = items[i]
+        let lim = if pref.len() < cur.len() { pref.len() } else { cur.len() }
+        let k: u64 = 0
+        while k < lim && pref.byte(k) == cur.byte(k) {
+            k += 1
+        }
+        let safe_k = pref.floor_char_boundary(k)
+        let pv: view str = pref[0..safe_k]
+        pref = pv.to_owned()
+        if pref.is_empty() { break }
+    }
+    pref
+}
+
+priv fn all_builtin_command_names() -> Vec<str> {
+    [
+        "alias", "basename", "cat", "cd", "clear", "cls", "cols", "copy", "cp", "curl",
+        "date", "del", "dir", "dirname", "du", "echo", "env", "exit", "export", "false",
+        "fetch", "find", "for", "gc", "gci", "gcm", "gl", "grep", "hash", "head", "help",
+        "history", "host", "if", "irm", "iwr", "json", "kill", "ls", "md", "mkdir", "move",
+        "mv", "open", "path", "printf", "ps", "pwd", "quit", "realpath", "replace", "ri",
+        "rm", "seq", "set", "sha1", "sha256", "sleep", "sls", "sort", "source", "start",
+        "stat", "sysinfo", "tail", "tee", "test", "time", "touch", "tr", "tree", "true",
+        "type", "unalias", "uname", "uniq", "unset", "wc", "where", "which", "while", "xargs",
+    ]
+}
+
+priv fn complete_filesystem_entries(s: ShellState, token: str) -> Vec<str> needs { std.sys.Fs } {
+    let norm_tok = token.replace("\\", "/")
+    let dir_part = ""
+    let name_pref = norm_tok.clone()
+    let last_slash: Option<u64> = .None
+    for i in 0..norm_tok.len() {
+        if norm_tok.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(sl) {
+        let dv: view str = norm_tok[0..(sl + 1u64)]
+        dir_part = dv.to_owned()
+        let nv: view str = norm_tok[(sl + 1u64)..]
+        name_pref = nv.to_owned()
+    }
+    let search_dir = if dir_part.is_empty() {
+        s.host_cwd()
+    } else {
+        match shell_resolve_path(s, dir_part) {
+            .Ok((h, _)) => h
+            .Err(_) => return []
+        }
+    }
+    let entries = std.sys.Fs.list(search_dir) ?? []
+    let pref_low = std.text.ascii_lower_str(name_pref)
+    let is_win = std.os.target() is .Windows
+    let out: Vec<str> = []
+    for e in entries {
+        let matched = if pref_low.is_empty() {
+            !e.name.starts_with(".")
+        } else if is_win {
+            std.text.ascii_lower_str(e.name).starts_with(pref_low)
+        } else {
+            e.name.starts_with(name_pref)
+        }
+        if matched {
+            let suffix = if e.kind == .Dir { "/" } else { "" }
+            out.push("${dir_part}${e.name}${suffix}")
+            if out.len() >= 40u64 { break }
+        }
+    }
+    sort_strings_asc(mut out)
+    out
+}
+
+/// Computes Tab completion candidates for the token at `cursor` inside `line`.
+/// Returns `(token_start_byte, candidates)`.
+pub fn complete_shell_token(s: ShellState, line: str, cursor: u64) -> (u64, Vec<str>) needs { std.sys.Fs } {
+    let pos = line.floor_char_boundary(if cursor > line.len() { line.len() } else { cursor })
+    let tok_start = pos
+    while tok_start > 0u64 && line.byte(tok_start - 1u64) != ' ' && line.byte(tok_start - 1u64) != '\t' {
+        tok_start -= 1
+    }
+    let tok_v: view str = line[tok_start..pos]
+    let tok = tok_v.to_owned()
+    let before_v: view str = line[0..tok_start]
+    let before = before_v.to_owned().trim()
+    let is_cmd_pos = before.is_empty() || before.ends_with("|") || before.ends_with("&&") || before.ends_with("||") || before.ends_with(";")
+
+    if !is_cmd_pos || tok.contains("/") || tok.contains("\\") || tok.starts_with(".") || tok.starts_with("~") {
+        return (tok_start, complete_filesystem_entries(s, tok))
+    }
+
+    let low = std.text.ascii_lower_str(tok)
+    let out: Vec<str> = []
+    for bname in all_builtin_command_names() {
+        if low.is_empty() || bname.starts_with(low) {
+            out.push(bname.clone())
+        }
+    }
+    for al in s.aliases {
+        if low.is_empty() || std.text.ascii_lower_str(al.key).starts_with(low) {
+            out.push(al.key.clone())
+        }
+    }
+    for fn_item in s.funcs {
+        if low.is_empty() || std.text.ascii_lower_str(fn_item.key).starts_with(low) {
+            out.push(fn_item.key.clone())
+        }
+    }
+    // Also add common executables on PATH matching prefix when >= 2 chars typed
+    if low.len() >= 2u64 {
+        let path_str = shell_get_var(s, [], "PATH") ?? ""
+        let dirs = std.path.split_paths_in(std.path.host_flavor(), path_str)
+        let scanned_dirs: u64 = 0
+        for d in dirs {
+            if d.is_empty() { continue }
+            scanned_dirs += 1
+            if scanned_dirs > 16u64 || out.len() >= 36u64 { break }
+            let entries = std.sys.Fs.list(d) ?? []
+            for e in entries {
+                if e.kind != .File { continue }
+                let elow = std.text.ascii_lower_str(e.name)
+                if !elow.starts_with(low) { continue }
+                let stem = if elow.ends_with(".exe") || elow.ends_with(".cmd") || elow.ends_with(".bat") || elow.ends_with(".com") {
+                    let sv: view str = e.name[0..(e.name.len() - 4u64)]
+                    sv.to_owned()
+                } else {
+                    e.name.clone()
+                }
+                let dup = for existing in out {
+                    if std.text.ascii_lower_str(existing) == std.text.ascii_lower_str(stem) { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push(stem)
+                    if out.len() >= 36u64 { break }
+                }
+            }
+        }
+    }
+    sort_strings_asc(mut out)
+    (tok_start, out)
+}
+
+priv fn write_raw_ansi(mut host: terminal.Host, text: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if text.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let _ = host.write(b.view_of())
+}
+
+priv fn char_count_utf8(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn redraw_readline(
+    mut host: terminal.Host,
+    prompt_str: str,
+    ed: PromptEditor,
+    ghost: str,
+    search_mode: bool,
+    search_query: str,
+    search_match: str,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let frame = std.bytes.Bytes.with_capacity(prompt_str.len() + ed.text.len() + 96u64)
+    frame.push_str("\r\x1b[2K")
+    if search_mode {
+        frame.push_str("\x1b[33m(reverse-i-search)`")
+        frame.push_str(search_query)
+        frame.push_str("': \x1b[0m")
+        frame.push_str(search_match)
+    } else {
+        frame.push_str(prompt_str)
+        frame.push_str(ed.text)
+        let cur_pos = ed.text.floor_char_boundary(if ed.cursor > ed.text.len() { ed.text.len() } else { ed.cursor })
+        if cur_pos == ed.text.len() && !ghost.is_empty() {
+            frame.push_str("\x1b[90m")
+            frame.push_str(ghost)
+            frame.push_str("\x1b[0m")
+            let g_chars = char_count_utf8(ghost)
+            if g_chars > 0u64 {
+                frame.push_str("\x1b[${g_chars}D")
+            }
+        } else if cur_pos < ed.text.len() {
+            let tail_v: view str = ed.text[cur_pos..]
+            let tail_chars = char_count_utf8(tail_v.to_owned())
+            if tail_chars > 0u64 {
+                frame.push_str("\x1b[${tail_chars}D")
+            }
+        }
+    }
+    let _ = host.write(frame.view_of())
+}
+
+/// Interactive raw-mode Pure-Blood line editor (`crsh` REPL).
+/// Automatically restores cooked console mode via `defer terminal.Host.close` before returning.
+pub fn shell_readline_interactive(
+    s: ShellState,
+    prompt_str: str,
+) -> ReadlineResult needs {
+    std.sys.Fs,
+    std.sys.Env,
+    terminal.HostSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() {
+        return .Eof
+    }
+
+    let ed = PromptEditor.new()
+    ed.history = s.history.clone()
+    let draft_before_hist = ""
+    let search_mode = false
+    let search_query = ""
+    let last_tab_prefix = ""
+
+    let stream = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    let raw_buf: [u8; 256] = [0u8; 256]
+
+    redraw_readline(mut host, prompt_str, ed, "", false, "", "")
+
+    loop {
+        let now = host.now()
+        let deadline = terminal.InputStream.wait_deadline(stream, now + 100_000_000u64)
+        let n = host.read(deadline, mut raw_buf)
+        if n < 0i64 {
+            return .Eof
+        }
+        if n > 0i64 {
+            let nu = n.to_u64()
+            rx.push_bytes(raw_buf[0..nu])
+        }
+
+        let ev_now = host.now()
+        let dirty = false
+        loop {
+            let ev = terminal.decode(mut stream, rx.view_of(), ev_now)
+            match ev {
+                .None => break
+                .Paste { span } => {
+                    let st = span.off.to_u64()
+                    let en = st + span.len.to_u64()
+                    let view = rx.view_of()
+                    if en <= view.len() {
+                        let pb = std.bytes.Bytes.new()
+                        pb.push_bytes(view[st..en])
+                        let pasted = (pb.to_str() ?? "").replace("\r\n", " ").replace("\n", " ")
+                        if search_mode {
+                            search_query.push(pasted)
+                        } else {
+                            ed.insert_text(pasted)
+                        }
+                        dirty = true
+                    }
+                }
+                .Key { code, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    let ctrl = (mods & terminal.MOD_CTRL) != 0
+
+                    // Ctrl+C cancels current line cleanly
+                    if ctrl && (code == 'c' || code == 'C') {
+                        write_raw_ansi(mut host, "^C\r\n")
+                        return .Cancelled
+                    }
+                    // Ctrl+D exits on empty line
+                    if ctrl && (code == 'd' || code == 'D') {
+                        if ed.text.is_empty() && !search_mode {
+                            write_raw_ansi(mut host, "\r\n")
+                            return .Eof
+                        }
+                        ed.delete_forward()
+                        dirty = true
+                        continue
+                    }
+                    // Ctrl+R toggles incremental reverse history search
+                    if ctrl && (code == 'r' || code == 'R') {
+                        search_mode = !search_mode
+                        if search_mode { search_query = "" }
+                        dirty = true
+                        continue
+                    }
+
+                    if search_mode {
+                        if code == terminal.KEY_ENTER {
+                            let hit = find_reverse_history_match(ed.history, search_query)
+                            if !hit.is_empty() {
+                                ed.text = hit
+                                ed.cursor = ed.text.len()
+                            }
+                            search_mode = false
+                            write_raw_ansi(mut host, "\r\n")
+                            return .Line { text: ed.text }
+                        } else if code == terminal.KEY_ESCAPE || (ctrl && (code == 'g' || code == 'G')) {
+                            search_mode = false
+                            dirty = true
+                        } else if code == terminal.KEY_BACKSPACE {
+                            if !search_query.is_empty() {
+                                let tmp = PromptEditor { text: search_query.clone(), cursor: search_query.len() }
+                                tmp.backspace()
+                                search_query = tmp.text
+                                dirty = true
+                            }
+                        } else if code >= 32u32 && code < 0xE000u32 && !ctrl {
+                            let tmp = PromptEditor { text: search_query.clone(), cursor: search_query.len() }
+                            tmp.insert_scalar(code)
+                            search_query = tmp.text
+                            dirty = true
+                        }
+                        continue
+                    }
+
+                    if code == terminal.KEY_ENTER {
+                        // Clear any ghost text before advancing line
+                        redraw_readline(mut host, prompt_str, ed, "", false, "", "")
+                        write_raw_ansi(mut host, "\r\n")
+                        return .Line { text: ed.text }
+                    } else if ctrl && (code == 'l' || code == 'L') {
+                        write_raw_ansi(mut host, "\x1b[2J\x1b[H")
+                        dirty = true
+                    } else if ctrl && (code == 'a' || code == 'A') {
+                        ed.move_home()
+                        dirty = true
+                    } else if ctrl && (code == 'e' || code == 'E') {
+                        let ghost = find_ghost_suggestion(ed.history, ed.text)
+                        if ed.cursor == ed.text.len() && !ghost.is_empty() {
+                            ed.insert_text(ghost)
+                        } else {
+                            ed.move_end()
+                        }
+                        dirty = true
+                    } else if ctrl && (code == 'u' || code == 'U') {
+                        let pos = ed.text.floor_char_boundary(ed.cursor)
+                        let rv: view str = ed.text[pos..]
+                        ed.text = rv.to_owned()
+                        ed.cursor = 0
+                        dirty = true
+                    } else if ctrl && (code == 'k' || code == 'K') {
+                        let pos = ed.text.floor_char_boundary(ed.cursor)
+                        let lv: view str = ed.text[0..pos]
+                        ed.text = lv.to_owned()
+                        dirty = true
+                    } else if ctrl && (code == 'w' || code == 'W') {
+                        let (nt, nc) = delete_prev_word(ed.text, ed.cursor)
+                        ed.text = nt
+                        ed.cursor = nc
+                        dirty = true
+                    } else if code == terminal.KEY_LEFT {
+                        ed.move_left()
+                        dirty = true
+                    } else if code == terminal.KEY_RIGHT {
+                        let ghost = find_ghost_suggestion(ed.history, ed.text)
+                        if ed.cursor == ed.text.len() && !ghost.is_empty() {
+                            ed.insert_text(ghost)
+                        } else {
+                            ed.move_right()
+                        }
+                        dirty = true
+                    } else if code == terminal.KEY_HOME {
+                        ed.move_home()
+                        dirty = true
+                    } else if code == terminal.KEY_END {
+                        let ghost = find_ghost_suggestion(ed.history, ed.text)
+                        if ed.cursor == ed.text.len() && !ghost.is_empty() {
+                            ed.insert_text(ghost)
+                        } else {
+                            ed.move_end()
+                        }
+                        dirty = true
+                    } else if code == terminal.KEY_UP {
+                        if ed.history_idx is .None { draft_before_hist = ed.text.clone() }
+                        ed.history_prev()
+                        dirty = true
+                    } else if code == terminal.KEY_DOWN {
+                        if ed.history_idx is .Some(hi) {
+                            if hi + 1u64 >= ed.history.len() {
+                                ed.history_idx = .None
+                                ed.text = draft_before_hist.clone()
+                                ed.cursor = ed.text.len()
+                            } else {
+                                ed.history_next()
+                            }
+                            dirty = true
+                        }
+                    } else if code == terminal.KEY_BACKSPACE {
+                        ed.backspace()
+                        last_tab_prefix = ""
+                        dirty = true
+                    } else if code == terminal.KEY_DELETE {
+                        ed.delete_forward()
+                        last_tab_prefix = ""
+                        dirty = true
+                    } else if code == terminal.KEY_TAB {
+                        let (tstart, cands) = complete_shell_token(s, ed.text, ed.cursor)
+                        if cands.len() == 1u64 {
+                            let match_val = cands[0].clone()
+                            let quoted = if match_val.contains(" ") { "\"$match_val\"" } else { match_val }
+                            let add_sp = if quoted.ends_with("/") { "" } else { " " }
+                            let pos = ed.text.floor_char_boundary(ed.cursor)
+                            let lv: view str = ed.text[0..tstart]
+                            let left = lv.to_owned()
+                            let rv: view str = ed.text[pos..]
+                            let right = rv.to_owned()
+                            ed.text = "${left}${quoted}${add_sp}${right}"
+                            ed.cursor = left.len() + quoted.len() + add_sp.len()
+                            last_tab_prefix = ""
+                            dirty = true
+                        } else if cands.len() > 1u64 {
+                            let lcp = longest_common_prefix(cands)
+                            let pos = ed.text.floor_char_boundary(ed.cursor)
+                            let cur_tok_v: view str = ed.text[tstart..pos]
+                            let cur_tok = cur_tok_v.to_owned()
+                            if lcp.len() > cur_tok.len() {
+                                let lv: view str = ed.text[0..tstart]
+                                let left = lv.to_owned()
+                                let rv: view str = ed.text[pos..]
+                                let right = rv.to_owned()
+                                ed.text = "${left}${lcp}${right}"
+                                ed.cursor = left.len() + lcp.len()
+                                last_tab_prefix = lcp
+                                dirty = true
+                            } else if last_tab_prefix == cur_tok {
+                                // Second Tab: display matching candidates cleanly below prompt
+                                let list = std.bytes.Bytes.new()
+                                list.push_str("\r\n\x1b[36m")
+                                let shown = if cands.len() > 24u64 { 24u64 } else { cands.len() }
+                                for ci in 0..shown {
+                                    if ci > 0u64 { list.push_str("  ") }
+                                    list.push_str(cands[ci])
+                                }
+                                if cands.len() > 24u64 {
+                                    list.push_str("  ... (+${cands.len() - 24u64} more)")
+                                }
+                                list.push_str("\x1b[0m\r\n")
+                                write_raw_ansi(mut host, list.to_str() ?? "\r\n")
+                                dirty = true
+                            } else {
+                                last_tab_prefix = cur_tok
+                            }
+                        }
+                    } else if code >= 32u32 && code < 0xE000u32 && !ctrl && (mods & terminal.MOD_ALT) == 0 {
+                        ed.insert_scalar(code)
+                        last_tab_prefix = ""
+                        dirty = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        terminal.compact_input(mut stream, mut rx)
+        if dirty {
+            let ghost = if search_mode { "" } else { find_ghost_suggestion(ed.history, ed.text) }
+            let smatch = if search_mode { find_reverse_history_match(ed.history, search_query) } else { "" }
+            redraw_readline(mut host, prompt_str, ed, ghost, search_mode, search_query, smatch)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless Unit Tests
+// ---------------------------------------------------------------------------
+
+test "crsh readline completion ghost suggestions reverse search and word delete" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/main.blood", "fn main() {}\n")?
+        std.sys.write_text("src/shell.blood", "fn sh() {}\n")?
+
+        let sh = ShellState.new_sandboxed(".")
+        sh.aliases.push(ShellEnvVar { key: "ll", value: "ls -la" })
+
+        let (s1, c1) = complete_shell_token(sh, "sha", 3u64)
+        assert s1 == 0u64
+        assert c1.len() >= 2
+        assert c1[0] == "sha1"
+        assert c1[1] == "sha256"
+
+        let (s2, c2) = complete_shell_token(sh, "cat src/m", 9u64)
+        assert s2 == 4u64
+        assert c2 == ["src/main.blood"]
+
+        let hist: Vec<str> = ["blood check", "git status", "blood test --all"]
+        assert find_ghost_suggestion(hist, "blood t") == "est --all"
+        assert find_reverse_history_match(hist, "stat") == "git status"
+
+        let (t3, p3) = delete_prev_word("git commit -m", 13u64)
+        assert t3 == "git commit "
+        assert p3 == 11u64
+    }
+}

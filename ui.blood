@@ -1,52 +1,5 @@
 namespace crimson
 
-/// Semantic color palette for Crimson's OpenCode-inspired dark TUI.
-priv struct CrimsonPalette {
-    bg: ui.tokens.PackedColor
-    sidebar: ui.tokens.PackedColor
-    card: ui.tokens.PackedColor
-    code_bg: ui.tokens.PackedColor
-    think_bg: ui.tokens.PackedColor
-    input_bg: ui.tokens.PackedColor
-    border: ui.tokens.PackedColor
-    crimson: ui.tokens.PackedColor
-    crimson_dim: ui.tokens.PackedColor
-    text: ui.tokens.PackedColor
-    muted: ui.tokens.PackedColor
-    ok: ui.tokens.PackedColor
-    warn: ui.tokens.PackedColor
-    info: ui.tokens.PackedColor
-    danger: ui.tokens.PackedColor
-    purple: ui.tokens.PackedColor
-    orange: ui.tokens.PackedColor
-    diff_add_bg: ui.tokens.PackedColor
-    diff_del_bg: ui.tokens.PackedColor
-}
-
-priv fn crimson_palette() -> CrimsonPalette {
-    CrimsonPalette {
-        bg: ui.tokens.PackedColor.rgb(12, 12, 17),
-        sidebar: ui.tokens.PackedColor.rgb(18, 18, 25),
-        card: ui.tokens.PackedColor.rgb(24, 24, 34),
-        code_bg: ui.tokens.PackedColor.rgb(16, 16, 23),
-        think_bg: ui.tokens.PackedColor.rgb(20, 18, 28),
-        input_bg: ui.tokens.PackedColor.rgb(21, 21, 30),
-        border: ui.tokens.PackedColor.rgb(48, 48, 66),
-        crimson: ui.tokens.PackedColor.rgb(225, 29, 72),
-        crimson_dim: ui.tokens.PackedColor.rgb(136, 19, 55),
-        text: ui.tokens.PackedColor.rgb(241, 245, 249),
-        muted: ui.tokens.PackedColor.rgb(148, 163, 184),
-        ok: ui.tokens.PackedColor.rgb(52, 211, 153),
-        warn: ui.tokens.PackedColor.rgb(251, 191, 36),
-        info: ui.tokens.PackedColor.rgb(56, 189, 248),
-        danger: ui.tokens.PackedColor.rgb(248, 113, 113),
-        purple: ui.tokens.PackedColor.rgb(192, 132, 252),
-        orange: ui.tokens.PackedColor.rgb(251, 146, 60),
-        diff_add_bg: ui.tokens.PackedColor.rgb(14, 36, 28),
-        diff_del_bg: ui.tokens.PackedColor.rgb(44, 16, 22),
-    }
-}
-
 priv struct PaletteEntry {
     label: str
     hint: str
@@ -55,6 +8,20 @@ priv struct PaletteEntry {
 
 priv fn default_palette_entries() -> Vec<PaletteEntry> {
     [
+        PaletteEntry { label: "Setup & Onboarding Wizard (OpenCode first)", hint: "/setup", msg: .OpenSetupWizard },
+        PaletteEntry { label: "Use CLI: OpenCode (Step 1 primary)", hint: "/cli opencode", msg: .SelectCliBackend { preset: "opencode" } },
+        PaletteEntry { label: "Use CLI: Antigravity (agy)", hint: "/cli antigravity", msg: .SelectCliBackend { preset: "antigravity" } },
+        PaletteEntry { label: "Use CLI: Muse", hint: "/cli muse", msg: .SelectCliBackend { preset: "muse" } },
+        PaletteEntry { label: "Use CLI: ChatGPT (Codex)", hint: "/cli chatgpt", msg: .SelectCliBackend { preset: "chatgpt" } },
+        PaletteEntry { label: "Session Branch Tree (switch branch)", hint: "/tree", msg: .ShowTree },
+        PaletteEntry { label: "Fork Active Branch into New Session", hint: "/fork", msg: .ForkSession { entry_id: 0 } },
+        PaletteEntry { label: "Browse Unified Model Catalog & Costs", hint: "/models", msg: .ShowModels { filter: "" } },
+        PaletteEntry { label: "List Discovered Skills (SKILL.md)", hint: "/skills", msg: .ShowSkills },
+        PaletteEntry { label: "List Prompt Templates", hint: "/templates", msg: .ShowTemplates },
+        PaletteEntry { label: "View Durable Task Graph", hint: "/tasks", msg: .ShowTasks },
+        PaletteEntry { label: "Cycle UI Theme (crimson/dark/light/midnight/amber)", hint: "/theme", msg: .CycleTheme },
+        PaletteEntry { label: "Cycle Thinking Budget (off..xhigh)", hint: "/thinking", msg: .CycleThinking },
+        PaletteEntry { label: "Hot-Reload Skills, Templates, Hooks & Models", hint: "/reload", msg: .ReloadHarness },
         PaletteEntry { label: "Sign in with OAuth: OpenRouter", hint: "/login openrouter", msg: .StartOAuthLogin { provider: "openrouter" } },
         PaletteEntry { label: "Sign in with OAuth: Google Gemini", hint: "/login google", msg: .StartOAuthLogin { provider: "google" } },
         PaletteEntry { label: "Show OAuth account status", hint: "/auth", msg: .ShowAuthStatus },
@@ -63,14 +30,20 @@ priv fn default_palette_entries() -> Vec<PaletteEntry> {
         PaletteEntry { label: "Pick @file to mention", hint: "Ctrl+P / /files", msg: .OpenFilePicker },
         PaletteEntry { label: "Toggle Build / Plan mode", hint: "Tab", msg: .ToggleMode },
         PaletteEntry { label: "Toggle Auto / Ask tool approval", hint: "Ctrl+A", msg: .ToggleApproval },
+        PaletteEntry { label: "Toggle Blood Code Mode (CODE / TOOLS)", hint: "/codemode on|off", msg: .ToggleCodeMode },
+        PaletteEntry { label: "Sync MCP servers -> Blood Code Mode SDK", hint: "/codemode sync", msg: .SyncCodeMode },
+        PaletteEntry { label: "Show Blood Code Mode SDK docs", hint: "/sdk", msg: .ShowSdkDocs { filter: "" } },
+        PaletteEntry { label: "Toggle Crimson (crsh) / Host shell", hint: "/shell crimson|host", msg: .ToggleShellEngine },
         PaletteEntry { label: "Toggle Thinking blocks", hint: "Ctrl+O", msg: .ToggleThinking },
         PaletteEntry { label: "Toggle Expanded tool output", hint: "Ctrl+T", msg: .ToggleExpandTools },
         PaletteEntry { label: "Toggle sessions sidebar", hint: "Ctrl+B", msg: .ToggleSidebar },
-        PaletteEntry { label: "Compact conversation context", hint: "/compact", msg: .CompactSession },
+        PaletteEntry { label: "Compact conversation context (non-destructive)", hint: "/compact", msg: .CompactSession },
         PaletteEntry { label: "Export session to Markdown", hint: "/export", msg: .ExportSession },
         PaletteEntry { label: "Save config to .crimson/config.json", hint: "/save", msg: .SaveConfig },
+        PaletteEntry { label: "Use provider: Anthropic Claude (native)", hint: "claude-sonnet-4-6", msg: .RunPreset { preset: "anthropic" } },
         PaletteEntry { label: "Use provider: Ollama (local)", hint: "localhost:11434", msg: .RunPreset { preset: "ollama" } },
         PaletteEntry { label: "Use provider: LM Studio (local)", hint: "localhost:1234", msg: .RunPreset { preset: "lmstudio" } },
+        PaletteEntry { label: "Use provider: llama.cpp (local GGUF)", hint: "localhost:8080", msg: .RunPreset { preset: "llamacpp" } },
         PaletteEntry { label: "Use provider: Google Gemini", hint: "gemini-2.5-flash", msg: .RunPreset { preset: "gemini" } },
         PaletteEntry { label: "Use provider: OpenAI", hint: "gpt-4o-mini", msg: .RunPreset { preset: "openai" } },
         PaletteEntry { label: "Use provider: OpenRouter", hint: "openrouter.ai", msg: .RunPreset { preset: "openrouter" } },
@@ -91,13 +64,21 @@ pub struct PendingApproval {
 /// Full mutable TUI state owned by `tui.run`.
 pub struct AppState {
     pub cfg: Config
+    pub shell: ShellState = ShellState.new_sandboxed(".")
+    pub palette: ThemePalette = builtin_theme_palette("crimson")
     pub workspace_ctx: str = ""
     pub git_branch: str = ""
     pub workspace_files: Vec<str> = []
+    pub skills: Vec<SkillEntry> = []
+    pub templates: Vec<PromptTemplate> = []
+    pub ext_reg: ExtensionRegistry = ExtensionRegistry {}
+    pub model_catalog: Vec<ModelEntry> = []
     pub sessions: Vec<SessionSummary> = []
     pub active_session_id: i64 = 0
+    pub active_leaf_id: i64 = 0
     pub active_title: str = "New Session"
     pub session_tokens: u64 = 0
+    pub session_cost_micro_usd: u64 = 0
     pub messages: Vec<ChatMessage> = []
     pub editor: PromptEditor = PromptEditor.new()
     pub streaming: bool = false
@@ -109,6 +90,11 @@ pub struct AppState {
     pub pending_approval: Option<PendingApproval> = .None
     pub oauth_prompt: Option<OAuthPromptInfo> = .None
     pub oauth_request_id: u64 = 0
+    pub detected_clis: Vec<CliBackendInfo> = []
+    pub show_onboarding: bool = false
+    pub onboarding_step: u8 = 0
+    pub onboarding_status: str = ""
+    pub onboarding_request_id: u64 = 0
     pub scroll_y: u32 = 0
     pub show_sidebar: bool = true
     pub show_palette: bool = false
@@ -122,7 +108,29 @@ pub struct AppState {
 }
 
 pub fn AppState.new(cfg: Config) -> AppState {
-    AppState { cfg: cfg.clone() }
+    AppState {
+        cfg: cfg.clone(),
+        shell: ShellState.new_sandboxed(cfg.workspace),
+        palette: builtin_theme_palette(cfg.theme_name),
+        model_catalog: builtin_model_catalog(),
+    }
+}
+
+/// Hot-reloads Pi-style Skills, Prompt Templates, Hooks/Blood Extensions, Theme palette, and Model Catalog.
+pub fn reload_pi_harness(mut s: AppState) needs { std.sys.Fs } {
+    s.skills = discover_skills(s.cfg.workspace, s.shell.home_dir)
+    s.templates = discover_prompt_templates(s.cfg.workspace, s.shell.home_dir)
+    s.ext_reg = load_extension_registry(s.cfg.workspace)
+    s.model_catalog = load_model_catalog(s.cfg.workspace)
+    s.palette = resolve_theme_palette(s.cfg.theme_name, s.cfg.workspace)
+    let ws_ctx = discover_workspace_context(s.cfg.workspace)
+    let cm_ctx = codemode_prompt_catalog_summary(s.cfg.workspace, s.cfg.mcp_config_path, s.cfg.codemode_dir)
+    let sk_ctx = format_skills_for_system_prompt(s.skills)
+    let b = std.bytes.Bytes.new()
+    if !ws_ctx.is_empty() { b.push_str(ws_ctx); b.push_byte('\n') }
+    if !cm_ctx.is_empty() { b.push_str(cm_ctx); b.push_byte('\n') }
+    if !sk_ctx.is_empty() { b.push_str(sk_ctx) }
+    s.workspace_ctx = b.to_str() ?? ""
 }
 
 priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
@@ -139,24 +147,31 @@ priv fn format_tokens(n: u64) -> str {
     }
 }
 
-/// Loads sessions from SQLite or initializes the first session.
+/// Loads sessions from SQLite or initializes the first session (with Pi tree & durable tables).
 pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Clock } {
     if !s.db_enabled { return }
     try {
         init_session_db()?
+        init_pi_durable_db()?
     } catch {
         err => {
             s.notice = "DB init warning: $err"
             return
         }
     }
+    let now_s = now_unix_s()
+    let recovered = durable_recover_interrupted(now_s) ?? 0u64
+    if recovered > 0u64 {
+        s.notice = "Recovered $recovered interrupted durable task(s) from previous run."
+    }
     let loaded = list_sessions() ?? []
     if loaded.is_empty() {
-        let now_s = now_unix_s()
         let sid = create_session("New Session", provider_label(s.cfg.provider), s.cfg.model, now_s) ?? 0
         s.active_session_id = sid
+        s.active_leaf_id = 0
         s.active_title = "New Session"
         s.session_tokens = 0
+        s.session_cost_micro_usd = 0
         s.sessions = list_sessions() ?? []
         s.messages = []
     } else {
@@ -164,7 +179,14 @@ pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Clock } {
         s.active_session_id = s.sessions[0].id
         s.active_title = s.sessions[0].title.clone()
         s.session_tokens = (s.sessions[0].prompt_tokens + s.sessions[0].completion_tokens).to_u64()
-        s.messages = load_messages(s.active_session_id) ?? []
+        s.active_leaf_id = get_session_leaf_id(s.active_session_id)
+        s.session_cost_micro_usd = get_session_cost_micro_usd(s.active_session_id)
+        let tree_entries = load_session_entries(s.active_session_id) ?? []
+        if !tree_entries.is_empty() {
+            s.messages = build_active_branch_messages(tree_entries, s.active_leaf_id)
+        } else {
+            s.messages = load_messages(s.active_session_id) ?? []
+        }
     }
 }
 
@@ -177,6 +199,8 @@ priv fn start_new_session(mut s: AppState) needs { sql.Db, std.sys.Clock } {
     s.scroll_y = 0
     s.messages = []
     s.session_tokens = 0
+    s.session_cost_micro_usd = 0
+    s.active_leaf_id = 0
     s.active_title = "New Session"
     if s.db_enabled {
         let now_s = now_unix_s()
@@ -196,7 +220,14 @@ priv fn select_session_by_id(mut s: AppState, sid: i64) needs { sql.Db } {
     s.pending_approval = .None
     s.status_activity = "ready"
     s.scroll_y = 0
-    s.messages = load_messages(sid) ?? []
+    s.active_leaf_id = get_session_leaf_id(sid)
+    s.session_cost_micro_usd = get_session_cost_micro_usd(sid)
+    let tree_entries = load_session_entries(sid) ?? []
+    if !tree_entries.is_empty() {
+        s.messages = build_active_branch_messages(tree_entries, s.active_leaf_id)
+    } else {
+        s.messages = load_messages(sid) ?? []
+    }
     s.session_tokens = 0
     for item in s.sessions {
         if item.id == sid {
@@ -227,6 +258,9 @@ priv fn persist_message(mut s: AppState, move raw_msg: ChatMessage) needs { sql.
     if s.db_enabled && s.active_session_id > 0 {
         try {
             let _ = append_message(msg)?
+            if msg.role != .System {
+                s.active_leaf_id = append_tree_message(s.active_session_id, s.active_leaf_id, msg, "")?
+            }
             if is_user && s.active_title == "New Session" {
                 let new_title = derive_session_title(user_text)
                 s.active_title = new_title.clone()
@@ -271,7 +305,7 @@ priv fn filtered_file_indices(files: Vec<str>, query: str) -> Vec<u64> {
     out
 }
 
-priv fn tone_color(tone: syntax.Tone, pal: CrimsonPalette) -> ui.tokens.PackedColor {
+priv fn tone_color(tone: syntax.Tone, pal: ThemePalette) -> ui.tokens.PackedColor {
     match tone {
         .Keyword => pal.crimson
         .StringLit => pal.ok
@@ -288,7 +322,7 @@ priv fn tone_color(tone: syntax.Tone, pal: CrimsonPalette) -> ui.tokens.PackedCo
 }
 
 /// Renders one syntax-highlighted code line via Blood's first-party `syntax` lexer.
-priv fn draw_syntax_code_line(mut v: tui.View<AppMsg>, mut lexer: syntax.Lexer, line: str, pal: CrimsonPalette) {
+priv fn draw_syntax_code_line(mut v: tui.View<AppMsg>, mut lexer: syntax.Lexer, line: str, pal: ThemePalette) {
     if line.is_empty() {
         v.text(" ", .{ background: pal.code_bg, width: .Fill })
         return
@@ -327,7 +361,7 @@ priv fn draw_syntax_code_line(mut v: tui.View<AppMsg>, mut lexer: syntax.Lexer, 
 }
 
 /// Renders Markdown assistant output with syntax-highlighted fenced code blocks and headings.
-priv fn draw_markdown_lines(mut v: tui.View<AppMsg>, text: str, pal: CrimsonPalette) {
+priv fn draw_markdown_lines(mut v: tui.View<AppMsg>, text: str, pal: ThemePalette) {
     let lines = text.lines()
     let in_code = false
     let lexer = syntax.start("text")
@@ -360,7 +394,7 @@ priv fn draw_markdown_lines(mut v: tui.View<AppMsg>, text: str, pal: CrimsonPale
 }
 
 /// Renders tool output with colorized unified diffs when `+`/`-`/`@@` lines are present.
-priv fn draw_tool_output_body(mut v: tui.View<AppMsg>, text: str, expanded: bool, pal: CrimsonPalette) {
+priv fn draw_tool_output_body(mut v: tui.View<AppMsg>, text: str, expanded: bool, pal: ThemePalette) {
     let lines = text.lines()
     let limit: u64 = if expanded { 80 } else { 10 }
     let shown: u64 = 0
@@ -386,25 +420,26 @@ priv fn draw_tool_output_body(mut v: tui.View<AppMsg>, text: str, expanded: bool
     }
 }
 
-priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: CrimsonPalette) {
+priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: ThemePalette) {
     v.col(tui.Box { padding: .xy(2, 1), gap: 1, width: .Fill }) { mut v =>
-        v.text("◆  C R I M S O N  v0.2", .{ foreground: pal.crimson, bold: true })
-        v.text("100% Pure-Blood Coding Agent  •  10 Tools  •  Syntax & Diffs  •  Zero GC", .{ foreground: pal.muted })
+        v.text("◆  C R I M S O N  v0.3 (Pi Core in Pure Blood)", .{ foreground: pal.crimson, bold: true })
+        v.text("100% Pure-Blood Agent Harness  •  Multi-CLI  •  Anthropic/OpenAI/Gemini  •  BM25 Blood Code Mode", .{ foreground: pal.muted })
         v.divider(.{ foreground: pal.border })
         let branch_str = if s.git_branch.is_empty() { "" } else { "  •  git:${s.git_branch}" }
-        v.text("Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}", .{ foreground: pal.text, bold: true })
-        v.text("Endpoint: ${s.cfg.base_url}   •   Approval: ${approval_label(s.cfg.auto_approve)}", .{ foreground: pal.muted })
-        v.text("Workspace: ${s.cfg.workspace} (${s.workspace_files.len()} files indexed)", .{ foreground: pal.muted })
+        v.text("Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}", .{ foreground: pal.text, bold: true, wrap: true })
+        v.text("Endpoint: ${s.cfg.base_url}  •  Thinking: ${thinking_level_label(s.cfg.thinking_level)}  •  Theme: ${s.cfg.theme_name}", .{ foreground: pal.muted, wrap: true })
+        v.text("Workspace: ${s.cfg.workspace} (${s.workspace_files.len()} files, ${s.skills.len()} skills, ${s.templates.len()} templates, ${s.ext_reg.hooks.len()} hooks)", .{ foreground: pal.muted })
         v.divider(.{ foreground: pal.border })
         v.text("Power features:", .{ foreground: pal.crimson, bold: true })
-        v.text("  • Type @path/to/file (or press Ctrl+P) to attach workspace files to any prompt", .{ foreground: pal.text })
-        v.text("  • Shift+Enter / Alt+Enter for multi-line prompts  •  Esc to cancel live stream", .{ foreground: pal.text })
-        v.text("  • Tab = BUILD/PLAN   Ctrl+A = AUTO/ASK approvals   Ctrl+O = Thinking   Ctrl+T = Tool diffs", .{ foreground: pal.text })
-        v.text("  • /login openrouter|google|custom  •  /auth  •  /logout  •  /save  •  /help", .{ foreground: pal.muted })
+        v.text("  • Multi-CLI & Unified AI: /setup (OpenCode first)  •  /cli opencode|antigravity|muse|chatgpt  •  /models", .{ foreground: pal.text })
+        v.text("  • Pi Harness in Blood: /tree & /fork (branching sessions), /skills & /skill:<name>, /templates, /tasks, /theme, /thinking, /reload", .{ foreground: pal.text })
+        v.text("  • Ranked Blood Code Mode (${code_mode_label(s.cfg.code_mode)}): ALL CLIs + APIs + /blood <code> + /sdk + /codemode sync + `crimson mcp-serve`", .{ foreground: pal.text })
+        v.text("  • Type !cmd or /sh <cmd> for crsh shell  •  @file (Ctrl+P)  •  /steer <msg> mid-run  •  Esc stop", .{ foreground: pal.text })
+        v.text("  • Tab = BUILD/PLAN   Ctrl+A = AUTO/ASK   Ctrl+K = Palette   Ctrl+O = Thinking   Ctrl+T = Tool diffs", .{ foreground: pal.muted })
     }
 }
 
-priv fn draw_message_card(mut v: tui.View<AppMsg>, idx: u64, m: ChatMessage, s: AppState, pal: CrimsonPalette) {
+priv fn draw_message_card(mut v: tui.View<AppMsg>, idx: u64, m: ChatMessage, s: AppState, pal: ThemePalette) {
     v.indexed(idx) { mut v =>
         match m.role {
             .User => {
@@ -470,9 +505,147 @@ priv fn draw_message_card(mut v: tui.View<AppMsg>, idx: u64, m: ChatMessage, s: 
     }
 }
 
-/// Top-level declarative Blood TUI render function for Crimson v0.2.
+priv fn cli_is_installed_in_list(clis: Vec<CliBackendInfo>, cid: str) -> bool {
+    for c in clis {
+        if c.id == cid { return c.installed }
+    }
+    false
+}
+
+priv fn draw_onboarding_modal(s: AppState, mut v: tui.View<AppMsg>, pal: ThemePalette) {
+    let title = if s.onboarding_step == 2u8 {
+        "◆ Crimson Setup — Running OpenCode Bootstrap..."
+    } else if s.onboarding_step == 1u8 {
+        "◆ Crimson Setup — Step 2: Switch Active AI CLI Backend"
+    } else {
+        "◆ Crimson Setup & Onboarding — Step 1: OpenCode First"
+    }
+    tui.kit.modal(mut v, "onboarding_modal", title, tui.Overlay {
+        background: pal.card,
+        border: .Rounded,
+        border_color: pal.crimson,
+        padding: .all(1),
+        gap: 1,
+        width: .Fixed(78),
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        if s.onboarding_step == 2u8 {
+            let st_text = if s.onboarding_status.is_empty() {
+                "Initializing OpenCode setup & Blood Code Mode SDK..."
+            } else {
+                s.onboarding_status.clone()
+            }
+            v.text("● $st_text", .{ foreground: pal.ok, bold: true, wrap: true })
+            v.text("OpenCode is inspecting this workspace while Crimson configures Blood Code Mode and multi-CLI routing.", .{ foreground: pal.muted, wrap: true })
+            v.row(tui.Box { gap: 2, justify: .End, width: .Fill }) { mut v =>
+                v.button("onb_cancel", "[Esc] Cancel Setup", .CancelRequest, .{
+                    foreground: pal.bg,
+                    background: pal.danger,
+                    bold: true,
+                })
+            }
+            return
+        }
+
+        if s.onboarding_step == 1u8 {
+            v.text("Choose which installed AI CLI drives Crimson right now (uses each CLI's existing login):", .{ foreground: pal.text, wrap: true })
+            let items: Vec<(str, str, str)> = [
+                ("1", "opencode", "OpenCode (opencode) — Primary setup & coding agent"),
+                ("2", "antigravity", "Antigravity (agy) — Google Antigravity agent CLI"),
+                ("3", "muse", "Muse (muse) — Meta Muse coding agent CLI"),
+                ("4", "chatgpt", "ChatGPT (codex) — OpenAI Codex CLI"),
+            ]
+            for idx in 0..items.len() {
+                let (key_lbl, cid, desc) = items[idx]
+                let inst = cli_is_installed_in_list(s.detected_clis, cid)
+                let badge = if inst { "[✓ READY]" } else { "[NOT ON PATH]" }
+                let preset_id = cid.clone()
+                v.indexed(idx) { mut v =>
+                    v.button("pick_cli", "[$key_lbl] $badge  $desc", .SelectCliBackend { preset: preset_id.clone() }, .{
+                        foreground: if inst { pal.text } else { pal.muted },
+                        background: if inst { pal.code_bg } else { pal.card },
+                        width: .Fill,
+                        bold: inst,
+                    })
+                }
+            }
+            v.text("Tip: Switch anytime with /cli <name>, Ctrl+K, or cli_run(...) in Blood Code Mode.", .{ foreground: pal.muted, italic: true })
+            v.row(tui.Box { gap: 2, justify: .SpaceBetween, width: .Fill }) { mut v =>
+                v.button("onb_back", "[B] Back to Step 1 (OpenCode)", .SetupSelectStep { step: 0u8 }, .{
+                    foreground: pal.text,
+                    background: pal.sidebar,
+                    bold: true,
+                })
+                v.button("onb_skip1", "[Esc] Close", .CloseSetupWizard, .{
+                    foreground: pal.muted,
+                    background: pal.sidebar,
+                })
+            }
+            return
+        }
+
+        // Step 0: OpenCode-First Guided Setup
+        v.text("Step 1: Use OpenCode to bootstrap Crimson & Blood Code Mode, then use Antigravity, Muse, or ChatGPT anytime.", .{ foreground: pal.text, bold: true, wrap: true })
+
+        v.col(tui.Box {
+            background: pal.code_bg,
+            border: .LeftThin,
+            border_color: pal.info,
+            padding: .xy(1, 0),
+            width: .Fill,
+        }) { mut v =>
+            v.text("Detected AI CLIs on this PC:", .{ foreground: pal.info, bold: true })
+            if s.detected_clis.is_empty() {
+                v.text("  (scanning PATH...)", .{ foreground: pal.muted, dim: true })
+            } else {
+                for i in 0..s.detected_clis.len() {
+                    let c = s.detected_clis[i]
+                    let mark = if c.installed { "[✓]" } else { "[○]" }
+                    let st = if c.installed { "installed" } else { "not on PATH" }
+                    v.indexed(i) { mut v =>
+                        v.text("  $mark ${c.label} (${c.binary}) — ${c.role_hint} [$st]", .{
+                            foreground: if c.installed { pal.ok } else { pal.muted },
+                        })
+                    }
+                }
+            }
+        }
+
+        v.button("onb_oc_full", "[1 / Enter] Setup with OpenCode (Recommended — inspect workspace + Blood Code Mode)", .StartOpenCodeSetup { with_ai: true }, .{
+            foreground: pal.text,
+            background: pal.crimson_dim,
+            width: .Fill,
+            bold: true,
+        })
+        v.button("onb_oc_quick", "[2] Quick-Start with OpenCode (Instant — init Blood Code Mode & enable all CLIs)", .StartOpenCodeSetup { with_ai: false }, .{
+            foreground: pal.text,
+            background: pal.code_bg,
+            width: .Fill,
+            bold: true,
+        })
+        v.button("onb_other_cli", "[3] Pick Another CLI First (Antigravity / Muse / ChatGPT)", .SetupSelectStep { step: 1u8 }, .{
+            foreground: pal.info,
+            background: pal.code_bg,
+            width: .Fill,
+        })
+        v.row(tui.Box { gap: 2, justify: .SpaceBetween, width: .Fill }) { mut v =>
+            v.button("onb_api", "[4] Cloud API / OAuth / Local (Ctrl+K)", .OpenPalette, .{
+                foreground: pal.muted,
+                background: pal.sidebar,
+            })
+            v.button("onb_skip", "[Esc] Skip Setup", .CloseSetupWizard, .{
+                foreground: pal.muted,
+                background: pal.sidebar,
+            })
+        }
+    }
+}
+
+/// Top-level declarative Blood TUI render function for Crimson v0.3.
 pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
-    let pal = crimson_palette()
+    let pal = s.palette
     let mode_color = match s.cfg.mode {
         .Build => pal.crimson
         .Plan => pal.warn
@@ -502,8 +675,11 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
             v.row(tui.Box { gap: 1, align: .Center }) { mut v =>
                 v.badge(mode_label(s.cfg.mode), .{ foreground: pal.bg, background: mode_color, bold: true })
                 v.badge(approval_label(s.cfg.auto_approve), .{ foreground: pal.bg, background: appr_color, bold: true })
+                v.badge(code_mode_label(s.cfg.code_mode), .{ foreground: pal.bg, background: if s.cfg.code_mode { pal.purple } else { pal.muted }, bold: true })
+                v.badge(shell_engine_label(s.cfg.use_host_shell), .{ foreground: pal.bg, background: pal.info, bold: true })
                 v.text("${provider_label(s.cfg.provider)}/${s.cfg.model}", .{ foreground: pal.muted })
-                v.text(format_tokens(s.session_tokens), .{ foreground: pal.muted, dim: true })
+                let cost_lbl = if s.session_cost_micro_usd > 0u64 { " ${format_cost_micro_usd(s.session_cost_micro_usd)}" } else { "" }
+                v.text("${format_tokens(s.session_tokens)}${cost_lbl}", .{ foreground: pal.muted, dim: true })
                 v.text(status_dot, .{ foreground: status_color, bold: s.streaming })
             }
         }
@@ -549,16 +725,20 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
                         }
                     }
                     v.divider(.{ foreground: pal.border })
-                    let auth_state = if !s.cfg.auth_profile.is_empty() {
+                    let auth_state = if cli_provider_id(s.cfg.provider) is .Some(cid) {
+                        "cli: $cid (ready)"
+                    } else if !s.cfg.auth_profile.is_empty() {
                         "auth: ${s.cfg.auth_profile} (oauth)"
                     } else if !s.cfg.api_key.is_empty() {
                         "auth: api key"
                     } else {
-                        "auth: local (/login)"
+                        "setup: /setup or /cli"
                     }
-                    v.text("dir: ${s.cfg.workspace}", .{ foreground: pal.muted, dim: true })
-                    v.text("files: ${s.workspace_files.len()}  tools: 10", .{ foreground: pal.muted, dim: true })
-                    v.text(auth_state, .{ foreground: if !s.cfg.auth_profile.is_empty() { pal.ok } else { pal.muted }, dim: s.cfg.auth_profile.is_empty() })
+                    let auth_ok = is_cli_provider(s.cfg.provider) || !s.cfg.auth_profile.is_empty() || !s.cfg.api_key.is_empty()
+                    v.text("dir: ${s.shell.display_cwd()}", .{ foreground: pal.muted, dim: true })
+                    v.text("files: ${s.workspace_files.len()}  shell: ${shell_engine_label(s.cfg.use_host_shell)}", .{ foreground: pal.muted, dim: true })
+                    v.text("skills:${s.skills.len()} tpls:${s.templates.len()} th:${s.cfg.theme_name}", .{ foreground: pal.muted, dim: true })
+                    v.text(auth_state, .{ foreground: if auth_ok { pal.ok } else { pal.muted }, dim: !auth_ok })
                 }
             }
 
@@ -632,7 +812,7 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
                 }) { mut v =>
                     let is_empty = s.editor.text.is_empty()
                     let shown = if is_empty {
-                        "Ask Crimson... (@file to attach, Shift+Enter newline, Enter send, /help)"
+                        "Ask Crimson... (!cmd for shell, @file to attach, Shift+Enter newline, /help)"
                     } else {
                         s.editor.text.clone()
                     }
@@ -711,6 +891,11 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
                 }
                 v.text("Waiting for browser sign-in... Press Esc to skip (use local Ollama or /login later).", .{ foreground: pal.muted, italic: true })
             }
+        }
+
+        // 4c. Guided OpenCode-First Setup & Onboarding modal (/setup)
+        if s.show_onboarding {
+            draw_onboarding_modal(s, mut v, pal)
         }
 
         // 5. Fuzzy File Picker modal (Ctrl+P)
@@ -860,6 +1045,290 @@ pub fn handle_app_msg(
             s.notice = "Tool approval set to ${approval_label(s.cfg.auto_approve)}."
             .Redraw
         }
+        .ToggleShellEngine => {
+            s.show_palette = false
+            s.cfg.use_host_shell = !s.cfg.use_host_shell
+            s.notice = "Shell engine set to ${shell_engine_label(s.cfg.use_host_shell)}."
+            .Redraw
+        }
+        .ToggleCodeMode => {
+            s.show_palette = false
+            s.cfg.code_mode = !s.cfg.code_mode
+            s.notice = if s.cfg.code_mode {
+                "Blood Code Mode ON (run_blood + sdk_docs; zero MCP schema bloat)."
+            } else {
+                "Classic 10-Tool Mode active (/codemode on to re-enable Blood Code Mode)."
+            }
+            .Redraw
+        }
+        .SyncCodeMode => {
+            s.show_palette = false
+            if s.streaming {
+                s.notice = "Request already running — press Esc to cancel first."
+                return .Redraw
+            }
+            let rid = s.next_request_id
+            s.next_request_id += 1
+            s.active_request_id = rid
+            s.streaming = true
+            s.status_activity = "syncing mcp->blood..."
+            s.notice = "Introspecting MCP servers and generating typed Blood SDK..."
+            dispatch(.SyncMcp {
+                request_id: rid,
+                workspace: s.cfg.workspace.clone(),
+                mcp_config_path: s.cfg.mcp_config_path.clone(),
+                codemode_dir: s.cfg.codemode_dir.clone(),
+                base_env: s.shell.base_env.clone(),
+            })
+            .Redraw
+        }
+        .ShowSdkDocs { filter } => {
+            s.show_palette = false
+            let flavor = std.path.host_flavor()
+            let mcp_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                s.cfg.mcp_config_path.clone()
+            } else {
+                std.path.join_in(flavor, s.cfg.workspace, s.cfg.mcp_config_path)
+            }
+            let cat_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                std.path.join_in(flavor, s.cfg.codemode_dir, "catalog.json")
+            } else {
+                std.path.join_in(flavor, std.path.join_in(flavor, s.cfg.workspace, s.cfg.codemode_dir), "catalog.json")
+            }
+            let servers = load_mcp_config(mcp_path)
+            let tools = load_mcp_catalog(cat_path)
+            let docs = format_sdk_docs(tools, servers, filter)
+            persist_message(mut s, ChatMessage { role: .System, content: docs })
+            s.notice = "Displayed Blood Code Mode SDK docs."
+            .Redraw
+        }
+        .OpenSetupWizard => {
+            s.show_palette = false
+            s.show_file_picker = false
+            s.detected_clis = detect_installed_clis(s.shell.base_env)
+            s.show_onboarding = true
+            s.onboarding_step = 0u8
+            s.onboarding_status = ""
+            .Redraw
+        }
+        .CloseSetupWizard => {
+            s.show_onboarding = false
+            s.onboarding_step = 0u8
+            s.notice = "Setup skipped — run /setup or /cli anytime."
+            .Redraw
+        }
+        .SetupSelectStep { step } => {
+            s.show_onboarding = true
+            s.onboarding_step = step
+            .Redraw
+        }
+        .StartOpenCodeSetup { with_ai } => {
+            if s.onboarding_request_id > 0 {
+                s.notice = "Setup already in progress (press Esc to cancel)."
+                return .Redraw
+            }
+            let rid = s.next_request_id
+            s.next_request_id += 1
+            s.onboarding_request_id = rid
+            s.show_onboarding = true
+            s.onboarding_step = 2u8
+            s.onboarding_status = if with_ai {
+                "Starting OpenCode-first workspace setup..."
+            } else {
+                "Quick-starting OpenCode & Blood Code Mode..."
+            }
+            s.status_activity = "opencode setup..."
+            dispatch(.RunOnboarding {
+                request_id: rid,
+                opts: OnboardingOptions {
+                    workspace: s.cfg.workspace.clone(),
+                    codemode_dir: s.cfg.codemode_dir.clone(),
+                    mcp_config_path: s.cfg.mcp_config_path.clone(),
+                    run_opencode_ai: with_ai,
+                    timeout_sec: 90,
+                },
+                base_env: s.shell.base_env.clone(),
+            })
+            .Redraw
+        }
+        .SelectCliBackend { preset } => {
+            s.show_palette = false
+            s.show_onboarding = false
+            s.onboarding_step = 0u8
+            if apply_provider_preset(mut s.cfg, preset) {
+                s.cfg.onboarded = true
+                if s.detected_clis.is_empty() {
+                    s.detected_clis = detect_installed_clis(s.shell.base_env)
+                }
+                if s.cfg.enabled_clis.is_empty() {
+                    let ids: Vec<str> = []
+                    for c in s.detected_clis {
+                        if c.installed { ids.push(c.id.clone()) }
+                    }
+                    s.cfg.enabled_clis = ids
+                }
+                let flavor = std.path.host_flavor()
+                let cm_dir = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                    s.cfg.codemode_dir.clone()
+                } else {
+                    std.path.join_in(flavor, s.cfg.workspace, s.cfg.codemode_dir)
+                }
+                let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+                let _ = ensure_codemode_sdk_files(cm_dir, load_mcp_catalog(cat_path))
+                let _ = save_config_file(s.cfg)
+                let lbl = cli_display_name(provider_label(s.cfg.provider))
+                s.notice = "Active CLI set to $lbl (saved to ${s.cfg.config_path}). Switch anytime via /cli."
+            } else {
+                s.notice = "Unknown CLI backend '$preset'. Use: opencode, antigravity, muse, or chatgpt."
+            }
+            .Redraw
+        }
+        .OnboardingProgress { request_id, message } => {
+            if request_id != s.onboarding_request_id { return .None }
+            s.onboarding_status = message.clone()
+            s.notice = message
+            .Redraw
+        }
+        .OnboardingDone { request_id, report } => {
+            if request_id != s.onboarding_request_id { return .None }
+            s.onboarding_request_id = 0
+            s.show_onboarding = false
+            s.onboarding_step = 0u8
+            s.onboarding_status = ""
+            s.status_activity = "ready"
+            s.detected_clis = report.detected_clis
+            s.cfg.enabled_clis = report.enabled_clis
+            s.cfg.onboarded = true
+            let _ = apply_provider_preset(mut s.cfg, report.primary_preset)
+            if !report.primary_model.is_empty() && report.primary_model != "default" {
+                s.cfg.model = report.primary_model
+            }
+            let _ = save_config_file(s.cfg)
+            persist_message(mut s, ChatMessage {
+                role: .System,
+                content: report.details,
+            })
+            s.notice = report.summary
+            .Redraw
+        }
+        .ShowTree => {
+            s.show_palette = false
+            let entries = load_session_entries(s.active_session_id) ?? []
+            let ascii = render_session_tree_ascii(entries, s.active_leaf_id)
+            persist_message(mut s, ChatMessage { role: .System, content: ascii })
+            s.notice = "Displayed branching session tree (use /tree <id> to jump)."
+            .Redraw
+        }
+        .ForkSession { entry_id } => {
+            s.show_palette = false
+            if s.db_enabled && s.active_session_id > 0 {
+                let target = if entry_id > 0i64 { entry_id } else { s.active_leaf_id }
+                let now_s = now_unix_s()
+                let fork_title = "Fork: ${s.active_title}"
+                match try fork_session_branch(s.active_session_id, target, fork_title, provider_label(s.cfg.provider), s.cfg.model, now_s) {
+                    .Ok((new_sid, _)) => {
+                        s.sessions = list_sessions() ?? s.sessions.clone()
+                        select_session_by_id(mut s, new_sid)
+                        s.notice = "Forked branch into new session #$new_sid."
+                    }
+                    .Err(e) => s.notice = "Fork failed: $e"
+                }
+            }
+            .Redraw
+        }
+        .ShowSkills => {
+            s.show_palette = false
+            persist_message(mut s, ChatMessage { role: .System, content: format_skills_list(s.skills) })
+            s.notice = "Listed ${s.skills.len()} discovered skill(s)."
+            .Redraw
+        }
+        .ShowTemplates => {
+            s.show_palette = false
+            persist_message(mut s, ChatMessage { role: .System, content: format_templates_list(s.templates) })
+            s.notice = "Listed ${s.templates.len()} prompt template(s)."
+            .Redraw
+        }
+        .ShowModels { filter } => {
+            s.show_palette = false
+            persist_message(mut s, ChatMessage { role: .System, content: format_model_catalog(s.model_catalog, filter) })
+            s.notice = "Displayed unified model catalog."
+            .Redraw
+        }
+        .ShowTasks => {
+            s.show_palette = false
+            let tasks = durable_list_tasks() ?? []
+            persist_message(mut s, ChatMessage { role: .System, content: format_durable_tasks(tasks) })
+            s.notice = "Displayed durable task graph (${tasks.len()} tasks)."
+            .Redraw
+        }
+        .CycleTheme => {
+            s.show_palette = false
+            let cur = std.text.ascii_lower_str(s.cfg.theme_name)
+            let next_th = if cur == "crimson" {
+                "dark"
+            } else if cur == "dark" {
+                "light"
+            } else if cur == "light" {
+                "midnight"
+            } else if cur == "midnight" {
+                "amber"
+            } else {
+                "crimson"
+            }
+            s.cfg.theme_name = next_th.clone()
+            s.palette = resolve_theme_palette(next_th, s.cfg.workspace)
+            let _ = save_config_file(s.cfg)
+            s.notice = "Theme set to '${s.cfg.theme_name}'."
+            .Redraw
+        }
+        .CycleThinking => {
+            s.show_palette = false
+            s.cfg.thinking_level = match s.cfg.thinking_level {
+                .Off => .Minimal
+                .Minimal => .Low
+                .Low => .Medium
+                .Medium => .High
+                .High => .XHigh
+                .XHigh => .Off
+            }
+            let _ = save_config_file(s.cfg)
+            s.notice = "Thinking level set to ${thinking_level_label(s.cfg.thinking_level)}."
+            .Redraw
+        }
+        .ReloadHarness => {
+            s.show_palette = false
+            reload_pi_harness(mut s)
+            s.notice = "Reloaded: ${s.skills.len()} skills, ${s.templates.len()} templates, ${s.ext_reg.hooks.len()} hooks, ${s.ext_reg.commands.len()} Blood extensions, theme '${s.cfg.theme_name}'."
+            .Redraw
+        }
+        .ExtensionFinished { request_id, session_id: _, command, ok, summary, output, shell } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            s.shell = shell
+            let badge = if ok { "✓" } else { "✗" }
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$badge [ext:/$command] $summary\n$output",
+                tool_name: "ext:$command",
+            })
+            s.notice = "Extension /$command finished: $summary"
+            .Redraw
+        }
+        .BloodFinished { request_id, session_id: _, ok, summary, output, shell } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            s.shell = shell
+            let badge = if ok { "✓" } else { "✗" }
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$badge $summary\n$output",
+                tool_name: "run_blood",
+            })
+            s.notice = "Blood Code Mode: $summary"
+            .Redraw
+        }
         .ToggleThinking => {
             s.show_palette = false
             s.cfg.show_thinking = !s.cfg.show_thinking
@@ -879,6 +1348,7 @@ pub fn handle_app_msg(
         }
         .OpenPalette => {
             s.show_file_picker = false
+            s.show_onboarding = false
             s.show_palette = true
             s.palette_query = ""
             s.palette_selected = 0
@@ -903,8 +1373,16 @@ pub fn handle_app_msg(
         .CompactSession => {
             s.show_palette = false
             let before = s.messages.len()
-            s.messages = compact_history(s.messages, 6)
-            s.notice = "Compacted conversation (${before} -> ${s.messages.len()} messages)."
+            let compacted = compact_history(s.messages, 6)
+            if s.db_enabled && s.active_session_id > 0 && !compacted.is_empty() {
+                let now_s = now_unix_s()
+                let sum_txt = compacted[0].content.clone()
+                if (try append_compaction_entry(s.active_session_id, s.active_leaf_id, sum_txt, now_s)) is .Ok(cid) {
+                    s.active_leaf_id = cid
+                }
+            }
+            s.messages = compacted
+            s.notice = "Compacted conversation (${before} -> ${s.messages.len()} messages; original entries preserved in /tree)."
             .Redraw
         }
         .ExportSession => {
@@ -1000,6 +1478,7 @@ pub fn handle_app_msg(
             s.oauth_request_id = 0
             s.status_activity = "ready"
             apply_auth_profile_to_config(mut s.cfg, profile.clone())
+            s.cfg.onboarded = true
             let _ = save_config_file(s.cfg)
             persist_message(mut s, ChatMessage {
                 role: .System,
@@ -1045,6 +1524,12 @@ pub fn handle_app_msg(
             .None
         }
         .CancelRequest => {
+            if s.onboarding_request_id > 0 {
+                on_cancel(s.onboarding_request_id)
+                s.onboarding_status = "Cancelling setup..."
+                s.notice = "Cancelling OpenCode setup..."
+                return .Redraw
+            }
             if s.oauth_prompt is .Some(_) {
                 on_cancel(s.oauth_request_id)
                 s.oauth_prompt = .None
@@ -1082,10 +1567,16 @@ pub fn handle_app_msg(
             if request_id != s.active_request_id { return .None }
             let added = if usage.total_tokens > 0 { usage.total_tokens } else { usage.prompt_tokens + usage.completion_tokens }
             s.session_tokens += added
+            let turn_cost = match lookup_model_entry(s.model_catalog, provider_label(s.cfg.provider), s.cfg.model) {
+                .Some(me) => compute_usage_cost_micro_usd(me, usage)
+                .None => 0u64
+            }
+            s.session_cost_micro_usd += turn_cost
             if s.db_enabled && session_id > 0 {
                 let now_s = now_unix_s()
                 try {
                     record_session_usage(session_id, usage, now_s)?
+                    add_session_cost_micro_usd(session_id, turn_cost)?
                     s.sessions = list_sessions() ?? s.sessions.clone()
                 } catch {
                     err => s.notice = "Usage save warning: $err"
@@ -1095,7 +1586,13 @@ pub fn handle_app_msg(
         }
         .AssistantToolTurn { request_id, session_id: _, text, thinking, tool_calls_json } => {
             if request_id != s.active_request_id { return .None }
-            let saved_text = if !s.streaming_text.is_empty() { s.streaming_text.clone() } else { text }
+            let saved_text = if is_cli_provider(s.cfg.provider) {
+                text
+            } else if !s.streaming_text.is_empty() {
+                s.streaming_text.clone()
+            } else {
+                text
+            }
             let saved_think = if !s.streaming_thinking.is_empty() { s.streaming_thinking.clone() } else { thinking }
             s.streaming_text = ""
             s.streaming_thinking = ""
@@ -1196,21 +1693,90 @@ pub fn handle_app_msg(
             s.notice = "Request failed (see transcript)."
             .Redraw
         }
+        .ShellFinished { request_id, session_id: _, command, ok, exit_code, output, elapsed_ms, shell } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            s.shell = shell
+            let badge = if ok { "✓" } else { "✗" }
+            let engine = if s.cfg.use_host_shell { "host" } else { "crsh" }
+            let status_hdr = "$badge [$engine] $$ $command  (exit $exit_code, ${elapsed_ms}ms)"
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$status_hdr\n$output",
+                tool_name: engine,
+            })
+            s.notice = if ok {
+                "Shell ok (${elapsed_ms}ms) • cwd: ${s.shell.display_cwd()}"
+            } else {
+                "Shell exited $exit_code (${elapsed_ms}ms)"
+            }
+            .Redraw
+        }
+        .CodeModeSynced { request_id, summary, details } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            persist_message(mut s, ChatMessage { role: .System, content: details })
+            s.notice = summary
+            .Redraw
+        }
     }
 }
 
-/// Submits the current prompt (executes slash commands or dispatches an LLM request with `@file` expansion).
+/// Submits the current prompt (executes slash commands, prompt templates, skills, Blood extensions, or dispatches an LLM/CLI turn).
 pub fn submit_prompt(
     mut s: AppState,
     dispatch: (move WorkerJob) -> (),
     on_approve: bool -> (),
     on_cancel: u64 -> (),
+    on_steer: str -> (),
 ) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let prompt = s.editor.submit()
     if prompt.is_empty() { return .None }
+    let expanded_override = ""
 
     if parse_slash_command(prompt) is .Some(cmd) {
-        return match cmd {
+        match cmd {
+            .SkillInvoke { name, args } => {
+                match expand_skill_invocation(s.skills, name, args) {
+                    .Ok(skill_prompt) => {
+                        expanded_override = skill_prompt
+                    }
+                    .Err(e) => {
+                        s.notice = e
+                        return .Redraw
+                    }
+                }
+            }
+            .CustomSlash { name, arg } => {
+                if find_extension_command(s.ext_reg, name) is .Some(ext) {
+                    if s.streaming {
+                        s.notice = "Request already running — press Esc to cancel first."
+                        return .Redraw
+                    }
+                    let rid = s.next_request_id
+                    s.next_request_id += 1
+                    s.active_request_id = rid
+                    s.streaming = true
+                    s.status_activity = "ext:/${ext.command}..."
+                    dispatch(.RunBloodExtension {
+                        request_id: rid,
+                        session_id: s.active_session_id,
+                        command: ext.command,
+                        script_path: ext.script_path,
+                        cfg: s.cfg.clone(),
+                        shell: s.shell.clone(),
+                    })
+                    return .Redraw
+                } else if try_expand_prompt_template(s.templates, name, arg) is .Some(tpl_prompt) {
+                    expanded_override = tpl_prompt
+                } else {
+                    s.notice = "Unknown command '/$name'. Type /help, /templates, or /reload."
+                    return .Redraw
+                }
+            }
+            _ => return match cmd {
             .Quit => .Quit
             .NewSession => handle_app_msg(mut s, .NewSession, dispatch, on_approve, on_cancel)
             .ClearChat => handle_app_msg(mut s, .ClearChat, dispatch, on_approve, on_cancel)
@@ -1218,6 +1784,114 @@ pub fn submit_prompt(
             .DeleteSession => handle_app_msg(mut s, .DeleteActiveSession, dispatch, on_approve, on_cancel)
             .OpenFiles => handle_app_msg(mut s, .OpenFilePicker, dispatch, on_approve, on_cancel)
             .SaveConfig => handle_app_msg(mut s, .SaveConfig, dispatch, on_approve, on_cancel)
+            .OpenSetup => handle_app_msg(mut s, .OpenSetupWizard, dispatch, on_approve, on_cancel)
+            .Tree { target_id } => {
+                if target_id > 0i64 && s.db_enabled && s.active_session_id > 0 {
+                    s.active_leaf_id = target_id
+                    let entries = load_session_entries(s.active_session_id) ?? []
+                    s.messages = build_active_branch_messages(entries, target_id)
+                    s.notice = match try set_session_leaf_id(s.active_session_id, target_id) {
+                        .Ok(_) => "Switched active branch to entry #$target_id (${s.messages.len()} msgs)."
+                        .Err(e) => "Switched view to #$target_id (save warning: $e)"
+                    }
+                    .Redraw
+                } else {
+                    handle_app_msg(mut s, .ShowTree, dispatch, on_approve, on_cancel)
+                }
+            }
+            .Fork { target_id } => handle_app_msg(mut s, .ForkSession { entry_id: target_id }, dispatch, on_approve, on_cancel)
+            .ExportJsonl { path } => {
+                let entries = load_session_entries(s.active_session_id) ?? []
+                let jsonl = export_session_pi_jsonl(s.active_session_id, s.active_title, s.cfg.workspace, entries)
+                match resolve_workspace_path(s.cfg.workspace, path) {
+                    .Ok(target) => {
+                        try {
+                            std.sys.write_text(target, jsonl)?
+                            s.notice = "Exported Pi v3 JSONL tree to $path"
+                        } catch {
+                            std.sys.IoError { path: p, kind } => s.notice = "JSONL export failed ('$p'): $kind"
+                        }
+                    }
+                    .Err(e) => s.notice = "Export denied: $e"
+                }
+                .Redraw
+            }
+            .SkillsList => handle_app_msg(mut s, .ShowSkills, dispatch, on_approve, on_cancel)
+            .TemplatesList => handle_app_msg(mut s, .ShowTemplates, dispatch, on_approve, on_cancel)
+            .ModelsList { filter } => handle_app_msg(mut s, .ShowModels { filter }, dispatch, on_approve, on_cancel)
+            .SetTheme { name } => {
+                if name.trim().is_empty() {
+                    handle_app_msg(mut s, .CycleTheme, dispatch, on_approve, on_cancel)
+                } else {
+                    s.cfg.theme_name = name.trim()
+                    s.palette = resolve_theme_palette(s.cfg.theme_name, s.cfg.workspace)
+                    let _ = save_config_file(s.cfg)
+                    s.notice = "Theme switched to '${s.cfg.theme_name}'."
+                    .Redraw
+                }
+            }
+            .SetThinking { level } => {
+                if level.trim().is_empty() {
+                    handle_app_msg(mut s, .CycleThinking, dispatch, on_approve, on_cancel)
+                } else if parse_thinking_level(level) is .Some(tl) {
+                    s.cfg.thinking_level = tl
+                    let _ = save_config_file(s.cfg)
+                    s.notice = "Thinking level set to ${thinking_level_label(tl)}."
+                    .Redraw
+                } else {
+                    s.notice = "Usage: /thinking off | minimal | low | medium | high | xhigh"
+                    .Redraw
+                }
+            }
+            .TasksCmd { arg } => {
+                let t = arg.trim()
+                let low = std.text.ascii_lower_str(t)
+                if low.is_empty() || low == "list" {
+                    handle_app_msg(mut s, .ShowTasks, dispatch, on_approve, on_cancel)
+                } else if low.starts_with("add ") {
+                    let title_v: view str = t[4..]
+                    let title = title_v.to_owned().trim()
+                    let now_s = now_unix_s()
+                    match try durable_create_task(NewDurableTask { title: title.clone() }, now_s) {
+                        .Ok(tid) => s.notice = "Created durable task #$tid: $title"
+                        .Err(e) => s.notice = "Task create failed: $e"
+                    }
+                    .Redraw
+                } else if low.starts_with("done ") {
+                    let rest_v: view str = t[5..]
+                    let tid = (parse_u64_digits(rest_v.to_owned().trim().replace("#", "")) ?? 0u64).to_i64()
+                    let now_s = now_unix_s()
+                    s.notice = match try durable_update_task_status(tid, "done", "Marked done in TUI", false, now_s) {
+                        .Ok(_) => "Marked durable task #$tid done."
+                        .Err(e) => "Failed updating task #$tid: $e"
+                    }
+                    .Redraw
+                } else {
+                    s.notice = "Usage: /tasks [list | add <title> | done <id>]"
+                    .Redraw
+                }
+            }
+            .Steer { message } => {
+                on_steer(message.clone())
+                s.notice = "Queued steering instruction for next turn: $message"
+                .Redraw
+            }
+            .ReloadHarness => handle_app_msg(mut s, .ReloadHarness, dispatch, on_approve, on_cancel)
+            .CliCommand { arg } => {
+                s.detected_clis = detect_installed_clis(s.shell.base_env)
+                let low = std.text.ascii_lower_str(arg.trim())
+                if low.is_empty() || low == "list" || low == "status" {
+                    let table = format_cli_status_table(s.detected_clis, s.cfg.provider)
+                    persist_message(mut s, ChatMessage { role: .System, content: table })
+                    s.notice = "Listed detected AI CLI backends."
+                    .Redraw
+                } else if normalize_cli_id(low) is .Some(cid) {
+                    handle_app_msg(mut s, .SelectCliBackend { preset: cid }, dispatch, on_approve, on_cancel)
+                } else {
+                    s.notice = "Usage: /cli [list | opencode | antigravity | muse | chatgpt]"
+                    .Redraw
+                }
+            }
             .Login { provider } => handle_app_msg(mut s, .StartOAuthLogin { provider }, dispatch, on_approve, on_cancel)
             .Logout { provider } => handle_app_msg(mut s, .LogoutOAuth { provider }, dispatch, on_approve, on_cancel)
             .AuthStatus => handle_app_msg(mut s, .ShowAuthStatus, dispatch, on_approve, on_cancel)
@@ -1259,8 +1933,115 @@ pub fn submit_prompt(
             .Help => {
                 persist_message(mut s, ChatMessage {
                     role: .System,
-                    content: "Commands: /login [openrouter|google|custom], /logout [provider], /auth, /new, /clear, /compact, /rename <title>, /delete, /export [file.md], /files, /save, /mode build|plan, /approve auto|ask, /provider <preset>, /model <id>, /url <base>, /key <secret>, /quit",
+                    content: "Commands: /setup, /cli [list|opencode|antigravity|muse|chatgpt], /blood <code>, /codemode on|off|sync|sdk|run <code>, /sdk [filter], /mcp list|sync|add|remove, /models [filter], /tree [id], /fork [id], /export-jsonl [file], /skills, /skill:<name> [args], /templates, /tasks [add|done], /theme [crimson|dark|light|midnight|amber], /thinking [off..xhigh], /steer <msg>, /reload, !<cmd>, /sh <cmd>, /shell crimson|host, /login, /auth, /new, /clear, /compact, /rename, /delete, /export, /files, /save, /mode build|plan, /approve auto|ask, /provider <preset>, /model <id|@alias>, /url <base>, /key <secret>, /quit",
                 })
+                .Redraw
+            }
+            .SetCodeMode { enabled } => {
+                s.cfg.code_mode = enabled
+                s.notice = if enabled { "Blood Code Mode ON (CODE)." } else { "Classic 10-Tool Mode (TOOLS)." }
+                .Redraw
+            }
+            .SyncCodeMode => handle_app_msg(mut s, .SyncCodeMode, dispatch, on_approve, on_cancel)
+            .ShowSdkDocs { filter } => handle_app_msg(mut s, .ShowSdkDocs { filter }, dispatch, on_approve, on_cancel)
+            .RunBlood { code } => {
+                if s.streaming {
+                    s.notice = "Request already running — press Esc to cancel first."
+                    return .Redraw
+                }
+                let rid = s.next_request_id
+                s.next_request_id += 1
+                s.active_request_id = rid
+                s.streaming = true
+                s.streaming_text = ""
+                s.streaming_thinking = ""
+                s.status_activity = "run_blood..."
+                s.notice = "Compiling & running Blood Code Mode script..."
+                dispatch(.RunBlood {
+                    request_id: rid,
+                    session_id: s.active_session_id,
+                    code,
+                    cfg: s.cfg.clone(),
+                    shell: s.shell.clone(),
+                })
+                .Redraw
+            }
+            .McpList => handle_app_msg(mut s, .ShowSdkDocs { filter: "" }, dispatch, on_approve, on_cancel)
+            .McpAdd { raw } => {
+                let parts = raw.split(" ")
+                let toks: Vec<str> = []
+                for p in parts {
+                    let t = p.trim()
+                    if !t.is_empty() { toks.push(t) }
+                }
+                if toks.len() < 3 {
+                    s.notice = "Usage: /mcp add <name> <cmd> [args...] OR /mcp add-url <name> <url>"
+                    return .Redraw
+                }
+                let sub = std.text.ascii_lower_str(toks[0])
+                let name = toks[1].clone()
+                let flavor = std.path.host_flavor()
+                let mcp_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                    s.cfg.mcp_config_path.clone()
+                } else {
+                    std.path.join_in(flavor, s.cfg.workspace, s.cfg.mcp_config_path)
+                }
+                let servers = load_mcp_config(mcp_path)
+                if sub == "add-url" {
+                    upsert_mcp_server(mut servers, McpServerConfig { name: name.clone(), url: toks[2].clone() })
+                } else {
+                    let cmd_args: Vec<str> = []
+                    for ai in 3..toks.len() { cmd_args.push(toks[ai].clone()) }
+                    upsert_mcp_server(mut servers, McpServerConfig { name: name.clone(), command: toks[2].clone(), args: cmd_args })
+                }
+                match save_mcp_config(mcp_path, servers) {
+                    .Ok(_) => s.notice = "Saved MCP server '$name' to $mcp_path. Run /codemode sync to generate typed Blood SDK."
+                    .Err(e) => s.notice = "Failed saving MCP config: $e"
+                }
+                .Redraw
+            }
+            .McpRemove { name } => {
+                let flavor = std.path.host_flavor()
+                let mcp_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                    s.cfg.mcp_config_path.clone()
+                } else {
+                    std.path.join_in(flavor, s.cfg.workspace, s.cfg.mcp_config_path)
+                }
+                let servers = load_mcp_config(mcp_path)
+                if remove_mcp_server(mut servers, name) {
+                    let _ = save_mcp_config(mcp_path, servers)
+                    s.notice = "Removed MCP server '$name'. Run /codemode sync to refresh SDK."
+                } else {
+                    s.notice = "No MCP server named '$name' found."
+                }
+                .Redraw
+            }
+            .RunShell { command } => {
+                if s.streaming {
+                    s.notice = "Request already running — press Esc to cancel first."
+                    return .Redraw
+                }
+                let rid = s.next_request_id
+                s.next_request_id += 1
+                s.active_request_id = rid
+                s.streaming = true
+                s.streaming_text = ""
+                s.streaming_thinking = ""
+                s.status_activity = if s.cfg.use_host_shell { "host shell..." } else { "crsh..." }
+                s.notice = "Running: $command"
+                dispatch(.ShellExec {
+                    request_id: rid,
+                    session_id: s.active_session_id,
+                    command,
+                    shell: s.shell.clone(),
+                    use_host_shell: s.cfg.use_host_shell,
+                    read_only: s.cfg.mode == .Plan,
+                })
+                .Redraw
+            }
+            .SetShellEngine { use_host } => {
+                s.cfg.use_host_shell = use_host
+                s.notice = "Shell engine set to ${shell_engine_label(use_host)}."
                 .Redraw
             }
             .SetMode { mode } => {
@@ -1275,8 +2056,15 @@ pub fn submit_prompt(
             }
             .SetProvider { preset } => handle_app_msg(mut s, .RunPreset { preset }, dispatch, on_approve, on_cancel)
             .SetModel { model } => {
-                s.cfg.model = model.clone()
-                s.notice = "Model set to $model."
+                if lookup_model_entry(s.model_catalog, "", model) is .Some(me) {
+                    let _ = apply_provider_preset(mut s.cfg, me.provider)
+                    s.cfg.model = me.id.clone()
+                    if !me.base_url.is_empty() { s.cfg.base_url = me.base_url }
+                    s.notice = "Switched via catalog to ${provider_label(s.cfg.provider)}/${s.cfg.model}."
+                } else {
+                    s.cfg.model = model.clone()
+                    s.notice = "Model set to $model."
+                }
                 .Redraw
             }
             .SetUrl { url } => {
@@ -1295,19 +2083,23 @@ pub fn submit_prompt(
                 s.notice = raw
                 .Redraw
             }
+            .SkillInvoke { .. } | .CustomSlash { .. } => .None
+            }
         }
     }
 
     if s.streaming {
-        s.notice = "Request already running — press Esc to cancel first."
+        s.notice = "Request already running — use /steer <msg> to steer mid-run or Esc to cancel."
         return .Redraw
     }
 
-    let (expanded_prompt, attached_n) = expand_at_file_mentions(s.cfg.workspace, prompt)
+    let effective_input = if !expanded_override.is_empty() { expanded_override } else { prompt.clone() }
+    let hooked_input = apply_before_prompt_hooks(s.ext_reg, effective_input)
+    let (expanded_prompt, attached_n) = expand_at_file_mentions(s.cfg.workspace, hooked_input)
     persist_message(mut s, ChatMessage { role: .User, content: prompt })
 
     let llm_history = s.messages.clone()
-    if attached_n > 0 && !llm_history.is_empty() {
+    if !llm_history.is_empty() {
         let last_idx = llm_history.len() - 1
         llm_history[last_idx].content = expanded_prompt
     }
@@ -1326,6 +2118,8 @@ pub fn submit_prompt(
             request_id: rid,
             session_id: s.active_session_id,
             cfg: s.cfg.clone(),
+            shell: s.shell.clone(),
+            ext_reg: s.ext_reg.clone(),
             workspace_ctx: s.workspace_ctx.clone(),
             git_branch: s.git_branch.clone(),
             history: llm_history,
@@ -1342,6 +2136,7 @@ pub fn handle_app_event(
     dispatch: (move WorkerJob) -> (),
     on_approve: bool -> (),
     on_cancel: u64 -> (),
+    on_steer: str -> (),
 ) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     match ev {
         .Paste { span } => {
@@ -1385,6 +2180,47 @@ pub fn handle_app_event(
                     return handle_app_msg(mut s, .ApproveTool { approved: false }, dispatch, on_approve, on_cancel)
                 } else if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C') {
                     return .Quit
+                }
+                return .None
+            }
+
+            // Guided Onboarding Wizard modal captures keys cleanly
+            if s.show_onboarding {
+                if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C') {
+                    return .Quit
+                }
+                if s.onboarding_step == 2u8 {
+                    if code == terminal.KEY_ESCAPE {
+                        return handle_app_msg(mut s, .CancelRequest, dispatch, on_approve, on_cancel)
+                    }
+                    return .None
+                }
+                if code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .CloseSetupWizard, dispatch, on_approve, on_cancel)
+                }
+                if s.onboarding_step == 0u8 {
+                    if code == '1' || code == terminal.KEY_ENTER {
+                        return handle_app_msg(mut s, .StartOpenCodeSetup { with_ai: true }, dispatch, on_approve, on_cancel)
+                    } else if code == '2' {
+                        return handle_app_msg(mut s, .StartOpenCodeSetup { with_ai: false }, dispatch, on_approve, on_cancel)
+                    } else if code == '3' {
+                        return handle_app_msg(mut s, .SetupSelectStep { step: 1u8 }, dispatch, on_approve, on_cancel)
+                    } else if code == '4' {
+                        return handle_app_msg(mut s, .OpenPalette, dispatch, on_approve, on_cancel)
+                    }
+                    return .None
+                }
+                // Step 1: Choose active CLI backend
+                if code == '1' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "opencode" }, dispatch, on_approve, on_cancel)
+                } else if code == '2' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "antigravity" }, dispatch, on_approve, on_cancel)
+                } else if code == '3' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "muse" }, dispatch, on_approve, on_cancel)
+                } else if code == '4' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "chatgpt" }, dispatch, on_approve, on_cancel)
+                } else if code == 'b' || code == 'B' || code == terminal.KEY_BACKSPACE {
+                    return handle_app_msg(mut s, .SetupSelectStep { step: 0u8 }, dispatch, on_approve, on_cancel)
                 }
                 return .None
             }
@@ -1522,7 +2358,7 @@ pub fn handle_app_event(
                     s.editor.insert_newline()
                     return .Redraw
                 }
-                return submit_prompt(mut s, dispatch, on_approve, on_cancel)
+                return submit_prompt(mut s, dispatch, on_approve, on_cancel, on_steer)
             } else if code == terminal.KEY_BACKSPACE {
                 s.editor.backspace()
                 return .Redraw
@@ -1589,7 +2425,7 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
         // Trigger OAuth login via /login openrouter and verify OAuth modal renders
         let oauth_jobs: u64 = 0
         s.editor.insert_text("/login openrouter")
-        let _ = submit_prompt(mut s, { move _ => oauth_jobs += 1 }, { _ => () }, { _ => () })
+        let _ = submit_prompt(mut s, { move _ => oauth_jobs += 1 }, { _ => () }, { _ => () }, { _ => () })
         assert oauth_jobs == 1
         let _ = app.draw { mut v => draw_app(s, mut v) }
         assert app.contains("OAuth Sign-In: openrouter")
@@ -1609,7 +2445,7 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
         // Submit prompt with @main.blood attachment
         s.editor.insert_text("Check @main.blood")
         let sent_count: u64 = 0
-        let _ = submit_prompt(mut s, { move _ => sent_count += 1 }, { _ => () }, { _ => () })
+        let _ = submit_prompt(mut s, { move _ => sent_count += 1 }, { _ => () }, { _ => () }, { _ => () })
         assert sent_count == 1
         assert s.streaming
 
@@ -1651,5 +2487,119 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
         let _ = handle_app_msg(mut s, .OpenFilePicker, { move _ => () }, { _ => () }, { _ => () })
         let _ = app.draw { mut v => draw_app(s, mut v) }
         assert app.contains("@main.blood")
+
+        // Direct !cmd shell shortcut dispatches ShellExec and renders result card
+        let _ = handle_app_msg(mut s, .CloseFilePicker, { move _ => () }, { _ => () }, { _ => () })
+        let sh_jobs: u64 = 0
+        s.editor.insert_text("!echo hello crsh")
+        let _ = submit_prompt(mut s, { move _ => sh_jobs += 1 }, { _ => () }, { _ => () }, { _ => () })
+        assert sh_jobs == 1
+        assert s.streaming
+        let _ = handle_app_msg(mut s, .ShellFinished {
+            request_id: s.active_request_id,
+            session_id: s.active_session_id,
+            command: "echo hello crsh",
+            ok: true,
+            exit_code: 0,
+            output: "hello crsh\n",
+            elapsed_ms: 1,
+            shell: s.shell.clone(),
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.streaming
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("echo hello crsh")
+    }
+}
+
+test "crimson onboarding wizard guides opencode setup first then cli switching" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        let s = AppState.new(Config {})
+        init_app_sessions(mut s)
+        s.detected_clis = [
+            CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", resolved_path: "opencode.exe", installed: true, role_hint: "Step 1 primary" },
+            CliBackendInfo { id: "antigravity", label: "Antigravity (agy)", binary: "agy", resolved_path: "agy.exe", installed: true, role_hint: "Google CLI" },
+            CliBackendInfo { id: "muse", label: "Muse", binary: "muse", resolved_path: "muse.exe", installed: true, role_hint: "Meta CLI" },
+            CliBackendInfo { id: "chatgpt", label: "ChatGPT (Codex)", binary: "codex", resolved_path: "codex.exe", installed: true, role_hint: "OpenAI CLI" },
+        ]
+        s.show_onboarding = true
+        s.onboarding_step = 0u8
+
+        let app = tui.TestApp.new<AppMsg>(120, 34)
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("Step 1: OpenCode First")
+        assert app.contains("OpenCode")
+        assert app.contains("Antigravity")
+        assert app.contains("Muse")
+        assert app.contains("ChatGPT")
+
+        // Trigger Step 1 OpenCode setup and verify worker job + progress modal
+        let setup_jobs: u64 = 0
+        let _ = handle_app_msg(mut s, .StartOpenCodeSetup { with_ai: false }, { move _ => setup_jobs += 1 }, { _ => () }, { _ => () })
+        assert setup_jobs == 1
+        assert s.onboarding_step == 2u8
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("Running OpenCode Bootstrap")
+
+        // Complete onboarding -> sets onboarded=true, primary=opencode
+        let _ = handle_app_msg(mut s, .OnboardingDone {
+            request_id: s.onboarding_request_id,
+            report: OnboardingReport {
+                ok: true,
+                summary: "Onboarding complete!",
+                details: "OpenCode setup done.",
+                detected_clis: s.detected_clis.clone(),
+                enabled_clis: ["opencode", "antigravity", "muse", "chatgpt"],
+                primary_preset: "opencode",
+            },
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.show_onboarding
+        assert s.cfg.onboarded
+        assert s.cfg.provider == .CliOpenCode
+
+        // Switch seamlessly to Antigravity, Muse, and ChatGPT via /cli
+        s.editor.insert_text("/cli antigravity")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliAntigravity
+
+        s.editor.insert_text("/cli muse")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliMuse
+
+        s.editor.insert_text("/cli chatgpt")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliChatGpt
+
+        // Verify Pi harness slash commands (/theme, /thinking, /model @smart, /tasks add)
+        s.editor.insert_text("/theme amber")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.theme_name == "amber"
+
+        s.editor.insert_text("/thinking xhigh")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.thinking_level == .XHigh
+
+        s.editor.insert_text("/model @smart")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .Anthropic
+        assert s.cfg.model == "claude-opus-4-6"
+
+        // Verify direct in-TUI /blood Code Mode dispatch and tool card rendering
+        let blood_jobs: u64 = 0
+        s.editor.insert_text("/blood println(\"hello blood\")")
+        let _ = submit_prompt(mut s, { move _ => blood_jobs += 1 }, { _ => () }, { _ => () }, { _ => () })
+        assert blood_jobs == 1
+        assert s.streaming
+        let _ = handle_app_msg(mut s, .BloodFinished {
+            request_id: s.active_request_id,
+            session_id: s.active_session_id,
+            ok: true,
+            summary: "run_blood ok (1 calls, 42ms)",
+            output: "hello blood\n",
+            shell: s.shell.clone(),
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.streaming
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("run_blood")
+        assert app.contains("hello blood")
     }
 }

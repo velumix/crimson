@@ -1,0 +1,47 @@
+namespace crimson.sh
+
+/// Standalone entry point for Crimson Shell (`blood build crimson.sh.main -o crsh.exe`).
+///
+/// Running `crsh` with no arguments (or `--window`) opens Crimson Shell's own standalone native
+/// GPU desktop terminal window — zero PowerShell / zero Windows Terminal required.
+/// Passing `-c "<cmd>"`, `<script.sh>`, `--repl`, or piped stdin/stdout runs directly on stdio.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        pty.PtySys,
+        terminal.HostSys,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+    } {
+        let args = std.os.args()
+        let force_cli = false
+        let force_window = false
+        let workspace = "."
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--window" || a == "--desktop" {
+                force_window = true
+            } else if a == "--workspace" && i + 1 < args.len() {
+                i += 1
+                workspace = args[i].clone()
+            } else if a == "--repl" || a == "-c" || a == "-h" || a == "--help" || a == "-v" || a == "--version" || a == "--sandbox" || a == "install-shell" || a == "--install-default" || a == "uninstall-shell" || a == "--uninstall-default" || !a.starts_with("-") {
+                force_cli = true
+            }
+            i += 1
+        }
+        let interactive_launch = force_window || (!force_cli && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1))
+        if interactive_launch {
+            crimson.run_crimson_desktop(workspace, [], true)
+        } else {
+            crimson.run_shell_cli(args, false)
+        }
+    }
+}

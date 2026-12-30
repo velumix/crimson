@@ -1,9 +1,9 @@
 // 1. Install strip tabs + click-to-copy (blood-lang.org style)
 const INSTALL_COMMANDS = {
-  win: "git clone https://github.com/velumix/crimson && cd crimson && blood build crimson.main -o crimson.exe && .\\crimson.exe",
-  unix: "git clone https://github.com/velumix/crimson && cd crimson && blood build crimson.main -o crimson && ./crimson",
-  oauth: ".\\crimson.exe auth login openrouter   # or: .\\crimson.exe auth login google",
-  local: ".\\crimson.exe --provider ollama --model qwen2.5-coder:7b",
+  win: "git clone https://github.com/velumix/crimson && cd crimson && blood build --release -o crimson.exe && .\\crimson.exe",
+  unix: "git clone https://github.com/velumix/crimson && cd crimson && blood build --release -o crimson && ./crimson",
+  codemode: "crimson codemode init && crimson mcp-serve   # 2-tool Blood Code Mode MCP server",
+  crsh: "blood build sh_main.blood --release -o crsh.exe && .\\crsh.exe install-shell",
 };
 
 const installText = document.getElementById("bs-install-text");
@@ -66,10 +66,15 @@ document.querySelectorAll(".mode-tab").forEach((btn) => {
     document.querySelectorAll(".mode-tab").forEach((b) => b.removeAttribute("data-current"));
     btn.setAttribute("data-current", "");
     const isPlan = mode === "plan";
-    document.querySelectorAll("#tools-gate-list .bs-cap-row").forEach((row) => {
+    const rows = document.querySelectorAll("#tools-gate-list .bs-cap-row");
+    let total = 0;
+    let blocked = 0;
+    rows.forEach((row) => {
+      total += 1;
       const mutating = row.getAttribute("data-mutating") === "true";
       const badge = row.querySelector(".bs-cap-ok");
       if (isPlan && mutating) {
+        blocked += 1;
         row.classList.add("bs-cap-denied");
         if (badge) badge.textContent = "blocked in PLAN";
       } else {
@@ -78,7 +83,9 @@ document.querySelectorAll(".mode-tab").forEach((btn) => {
       }
     });
     if (modeSummary) {
-      modeSummary.textContent = isPlan ? "6 / 10 read-only tools permitted · 4 blocked" : "10 / 10 tools permitted";
+      modeSummary.textContent = isPlan
+        ? `${total - blocked} / ${total} read-only capabilities permitted · ${blocked} blocked`
+        : `${total} / ${total} capabilities permitted`;
     }
   });
 });

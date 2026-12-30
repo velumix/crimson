@@ -1,0 +1,3503 @@
+namespace crimson
+
+/// One session-local environment variable binding in Crimson Shell (`crsh`).
+@derive(Eq)
+pub struct ShellEnvVar {
+    pub key: str
+    pub value: str
+}
+
+/// Persistent state for a Crimson Shell (`crsh`) session.
+///
+/// When `sandbox` is `true` (default inside Crimson's `run_command` agent tool and TUI `!cmd`),
+/// `cwd` is stored relative to `workspace_root` (`""` = root) and path built-ins cannot escape
+/// outside `workspace_root`. When `sandbox` is `false` (standalone `crimson sh` / `crsh` REPL),
+/// `cwd` is a host directory path and full filesystem navigation is allowed.
+@derive(Eq)
+pub struct ShellState {
+    pub workspace_root: str = "."
+    pub cwd: str = ""
+    pub old_cwd: str = ""
+    pub env: Vec<ShellEnvVar> = []
+    pub base_env: Vec<ShellEnvVar> = []
+    pub unset_env: Vec<str> = []
+    pub aliases: Vec<ShellEnvVar> = []
+    pub funcs: Vec<ShellEnvVar> = []
+    pub pos_args: Vec<str> = []
+    pub home_dir: str = "."
+    pub last_status: u64 = 0
+    pub sandbox: bool = true
+    pub read_only: bool = false
+    pub exit_requested: bool = false
+    pub exit_code: u8 = 0u8
+    pub history: Vec<str> = []
+    pub interactive_inherit: bool = false
+}
+
+/// Output produced by executing a shell command line in `shell_eval`.
+@derive(Eq)
+pub struct ShellResult {
+    pub ok: bool
+    pub exit_code: u64
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+    pub exit_requested: bool
+}
+
+/// Creates a workspace-sandboxed shell state anchored at `workspace`.
+pub fn ShellState.new_sandboxed(workspace: str) -> ShellState {
+    let root = if workspace.trim().is_empty() { "." } else { workspace.trim() }
+    ShellState {
+        workspace_root: root,
+        cwd: "",
+        old_cwd: "",
+        sandbox: true,
+        read_only: false,
+    }
+}
+
+/// Creates an unsandboxed host shell state for standalone interactive/script `crsh`.
+pub fn ShellState.new_host(start_dir: str) -> ShellState {
+    let dir = if start_dir.trim().is_empty() { "." } else { start_dir.trim() }
+    ShellState {
+        workspace_root: dir.clone(),
+        cwd: dir.clone(),
+        old_cwd: dir,
+        sandbox: false,
+        read_only: false,
+    }
+}
+
+/// Returns the host directory path used for `std.sys.Command.cwd` and `std.sys.Fs`.
+pub fn ShellState.host_cwd(s: ShellState) -> str {
+    if !s.sandbox {
+        return if s.cwd.is_empty() { "." } else { s.cwd.clone() }
+    }
+    if s.cwd.is_empty() || s.cwd == "." {
+        if s.workspace_root.is_empty() { "." } else { s.workspace_root.clone() }
+    } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+        s.cwd.clone()
+    } else {
+        std.path.join_in(std.path.host_flavor(), s.workspace_root, s.cwd)
+    }
+}
+
+/// Returns a clean human-readable current working directory string for prompts and `pwd`.
+pub fn ShellState.display_cwd(s: ShellState) -> str {
+    if !s.sandbox {
+        return if s.cwd.is_empty() { "." } else { s.cwd.clone() }
+    }
+    if s.cwd.is_empty() || s.cwd == "." {
+        s.workspace_root.clone()
+    } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+        s.cwd.clone()
+    } else {
+        "${s.workspace_root}/${s.cwd}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment helpers
+// ---------------------------------------------------------------------------
+
+priv fn shell_is_unset(s: ShellState, key: str) -> bool {
+    for k in s.unset_env {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn shell_set_var(mut s: ShellState, key: str, value: str) {
+    // Remove from unset_env if previously unset
+    let kept_unset: Vec<str> = []
+    for k in s.unset_env {
+        if k != key { kept_unset.push(k.clone()) }
+    }
+    s.unset_env = kept_unset
+
+    for i in 0..s.env.len() {
+        if s.env[i].key == key {
+            s.env[i].value = value.clone()
+            return
+        }
+    }
+    s.env.push(ShellEnvVar { key: key.clone(), value: value.clone() })
+}
+
+priv fn shell_unset_var(mut s: ShellState, key: str) {
+    let kept: Vec<ShellEnvVar> = []
+    for kv in s.env {
+        if kv.key != key { kept.push(kv.clone()) }
+    }
+    s.env = kept
+    if !shell_is_unset(s, key) {
+        s.unset_env.push(key.clone())
+    }
+}
+
+/// Snapshots the host process environment into `s` on the main thread so worker threads
+/// can evaluate `$VAR`, `which`, `env`, and child-process overrides without touching non-shareable `std.sys.Env`.
+pub fn ShellState.load_host_env(mut s: ShellState) needs { std.sys.Env } {
+    let base: Vec<ShellEnvVar> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = entry.key.to_str() ?? ""
+        let v = entry.value.to_str() ?? ""
+        if !k.is_empty() {
+            base.push(ShellEnvVar { key: k, value: v })
+        }
+    }
+    s.base_env = base
+    let h = std.sys.Env.var("HOME") ?? ""
+    if !h.is_empty() {
+        s.home_dir = h
+    } else {
+        let up = std.sys.Env.var("USERPROFILE") ?? ""
+        s.home_dir = if !up.is_empty() { up } else { "." }
+    }
+}
+
+priv fn shell_get_var(s: ShellState, extra: Vec<ShellEnvVar>, key: str) -> Option<str> {
+    if key == "?" {
+        return .Some("${s.last_status}")
+    }
+    if key == "#" {
+        return .Some("${s.pos_args.len()}")
+    }
+    if key == "@" || key == "*" {
+        let b = std.bytes.Bytes.new()
+        for i in 0..s.pos_args.len() {
+            if i > 0u64 { b.push_byte(' ') }
+            b.push_str(s.pos_args[i])
+        }
+        return .Some(b.to_str() ?? "")
+    }
+    if key.len() == 1u64 && key.byte(0) >= '1' && key.byte(0) <= '9' {
+        let idx = (key.byte(0) - '1').to_u64()
+        if idx < s.pos_args.len() {
+            return .Some(s.pos_args[idx].clone())
+        }
+        return .Some("")
+    }
+    if key == "PWD" {
+        return .Some(s.display_cwd())
+    }
+    if key == "OLDPWD" {
+        return .Some(s.old_cwd.clone())
+    }
+    let is_win = std.os.target() is .Windows
+    let key_low = if is_win { std.text.ascii_lower_str(key) } else { "" }
+
+    // Check per-command prefix assignments first (latest wins)
+    let ei = extra.len()
+    while ei > 0 {
+        ei -= 1
+        let same = if is_win { std.text.ascii_lower_str(extra[ei].key) == key_low } else { extra[ei].key == key }
+        if same {
+            return .Some(extra[ei].value.clone())
+        }
+    }
+    for kv in s.env {
+        let same = if is_win { std.text.ascii_lower_str(kv.key) == key_low } else { kv.key == key }
+        if same {
+            return .Some(kv.value.clone())
+        }
+    }
+    if shell_is_unset(s, key) {
+        return .None
+    }
+    for kv in s.base_env {
+        let same = if is_win { std.text.ascii_lower_str(kv.key) == key_low } else { kv.key == key }
+        if same {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn shell_which(s: ShellState, extra: Vec<ShellEnvVar>, prog: str, allow_scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    if prog.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    let is_win = std.os.target() is .Windows
+    if prog.contains("/") || prog.contains("\\") {
+        if (try std.sys.Fs.stat(prog)) is .Ok(st) {
+            if st.kind == .File { return .Some(prog.clone()) }
+        }
+        return .None
+    }
+    let path_str = shell_get_var(s, extra, "PATH") ?? ""
+    if path_str.is_empty() { return .None }
+    let dirs = std.path.split_paths_in(flavor, path_str)
+    let low = std.text.ascii_lower_str(prog)
+    let has_ext = is_win && (low.ends_with(".exe") || low.ends_with(".com") || low.ends_with(".cmd") || low.ends_with(".bat"))
+    let exts: Vec<str> = if !is_win || has_ext {
+        [""]
+    } else if allow_scripts {
+        [".exe", ".com", ".cmd", ".bat"]
+    } else {
+        [".exe", ".com"]
+    }
+    for d in dirs {
+        if d.is_empty() { continue }
+        for ext in exts {
+            let cand = std.path.join_in(flavor, d, "${prog}${ext}")
+            if (try std.sys.Fs.stat(cand)) is .Ok(st) {
+                if st.kind == .File { return .Some(cand) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn shell_build_child_env(s: ShellState, extra: Vec<ShellEnvVar>) -> Option<Vec<str>> {
+    if s.env.is_empty() && s.unset_env.is_empty() && extra.is_empty() {
+        return .None
+    }
+    let merged: Vec<ShellEnvVar> = []
+    let is_win = std.os.target() is .Windows
+    for entry in s.base_env {
+        if entry.key.is_empty() { continue }
+        if shell_is_unset(s, entry.key) { continue }
+        merged.push(entry.clone())
+    }
+    let apply_list: Vec<ShellEnvVar> = []
+    for kv in s.env { apply_list.push(kv.clone()) }
+    for kv in extra { apply_list.push(kv.clone()) }
+
+    for ov in apply_list {
+        let replaced = false
+        let ov_low = if is_win { std.text.ascii_lower_str(ov.key) } else { "" }
+        for i in 0..merged.len() {
+            let same = if is_win {
+                std.text.ascii_lower_str(merged[i].key) == ov_low
+            } else {
+                merged[i].key == ov.key
+            }
+            if same {
+                merged[i].value = ov.value.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            merged.push(ov.clone())
+        }
+    }
+
+    let out: Vec<str> = []
+    for kv in merged {
+        out.push("${kv.key}=${kv.value}")
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Path resolution & sandboxing
+// ---------------------------------------------------------------------------
+
+priv fn is_drive_abs(p: str) -> bool {
+    p.len() >= 2 && p.byte(1) == ':'
+}
+
+priv fn expand_tilde(s: ShellState, raw: str) -> str {
+    if s.sandbox { return raw.clone() }
+    if raw == "~" {
+        return s.home_dir.clone()
+    }
+    if raw.starts_with("~/") || raw.starts_with("~\\") {
+        let rest: view str = raw[2..]
+        return std.path.join_in(std.path.host_flavor(), s.home_dir, rest.to_owned())
+    }
+    raw.clone()
+}
+
+/// Resolves `raw_path` relative to `s.cwd`, enforcing workspace sandboxing when `s.sandbox` is `true`.
+/// Returns `(host_path, new_rel_cwd)` where `new_rel_cwd` is meaningful when `s.sandbox` is `true`.
+pub fn shell_resolve_path(s: ShellState, raw_path: str) -> Result<(str, str), str> {
+    let trimmed = raw_path.trim()
+    let flavor = std.path.host_flavor()
+
+    if !s.sandbox {
+        let expanded = expand_tilde(s, trimmed)
+        if expanded.is_empty() || expanded == "." {
+            let cur = s.host_cwd()
+            return .Ok((cur.clone(), cur))
+        }
+        let target = if std.path.is_abs_in(flavor, expanded) || is_drive_abs(expanded) {
+            std.path.normalize_in(flavor, expanded)
+        } else {
+            std.path.normalize_in(flavor, std.path.join_in(flavor, s.host_cwd(), expanded))
+        }
+        return .Ok((target.clone(), target))
+    }
+
+    // Sandboxed mode: strictly confine paths inside s.workspace_root
+    if trimmed.is_empty() || trimmed == "." {
+        return .Ok((s.host_cwd(), s.cwd.clone()))
+    }
+    let clean_slashes = trimmed.replace("\\", "/")
+    if clean_slashes.starts_with("/") || is_drive_abs(clean_slashes) {
+        return .Err("Path denied in sandboxed workspace: '$raw_path' (use a relative path)")
+    }
+    let combined = if s.cwd.is_empty() || s.cwd == "." {
+        clean_slashes
+    } else {
+        "${s.cwd}/${clean_slashes}"
+    }
+    let norm_rel = std.path.normalize(combined)
+    if norm_rel == ".." || norm_rel.starts_with("../") {
+        return .Err("Path escapes workspace root: '$raw_path'")
+    }
+    let rel = if norm_rel == "." { "" } else { norm_rel }
+    let host = if rel.is_empty() {
+        if s.workspace_root.is_empty() { "." } else { s.workspace_root.clone() }
+    } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+        rel.clone()
+    } else {
+        std.path.join_in(flavor, s.workspace_root, rel)
+    }
+    .Ok((host, rel))
+}
+
+// ---------------------------------------------------------------------------
+// Lexer & Parser
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv enum WordPart {
+    Single { text: str }
+    Double { text: str }
+    Plain { text: str }
+}
+
+@derive(Eq)
+priv struct LexWord {
+    parts: Vec<WordPart> = []
+}
+
+@derive(Eq, Copy)
+priv enum RedirKind {
+    Out
+    Append
+    In
+    ErrOut
+    ErrAppend
+    ErrToOut
+    BothOut
+    BothAppend
+}
+
+@derive(Eq)
+priv struct Redir {
+    kind: RedirKind
+    target: LexWord = LexWord {}
+}
+
+@derive(Eq)
+priv struct AssignSpec {
+    key: str
+    val: LexWord
+}
+
+@derive(Eq)
+priv struct SimpleCmd {
+    assigns: Vec<AssignSpec> = []
+    words: Vec<LexWord> = []
+    redirs: Vec<Redir> = []
+}
+
+@derive(Eq)
+priv struct Pipeline {
+    negate: bool = false
+    stages: Vec<SimpleCmd> = []
+}
+
+@derive(Eq, Copy)
+priv enum ListOp {
+    Seq
+    And
+    Or
+}
+
+@derive(Eq)
+priv struct ListItem {
+    op_before: ListOp
+    pipeline: Pipeline
+}
+
+@derive(Eq)
+priv enum Token {
+    Word { w: LexWord }
+    Semi
+    AndIf
+    OrIf
+    Pipe
+    Redir { kind: RedirKind }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn is_op_start(b: u8) -> bool {
+    b == ';' || b == '\n' || b == '|' || b == '&' || b == '>' || b == '<'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn lex_shell(input: str) -> Result<Vec<Token>, str> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(input)
+    let data = raw.view_of()
+    let n = data.len()
+    let i: u64 = 0
+    let tokens: Vec<Token> = []
+
+    while i < n {
+        // Skip horizontal whitespace
+        while i < n && is_ws_byte(data[i]) {
+            i += 1
+        }
+        if i >= n { break }
+
+        let b = data[i]
+
+        // Comment until end of line
+        if b == '#' {
+            while i < n && data[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+
+        // Line continuation: \<newline>
+        if b == '\\' && i + 1 < n && data[i + 1] == '\n' {
+            i += 2
+            continue
+        }
+        if b == '\\' && i + 2 < n && data[i + 1] == '\r' && data[i + 2] == '\n' {
+            i += 3
+            continue
+        }
+
+        // Operators
+        if b == ';' || b == '\n' {
+            tokens.push(.Semi)
+            i += 1
+            continue
+        }
+        if b == '|' {
+            if i + 1 < n && data[i + 1] == '|' {
+                tokens.push(.OrIf)
+                i += 2
+            } else {
+                tokens.push(.Pipe)
+                i += 1
+            }
+            continue
+        }
+        if b == '&' {
+            if i + 1 < n && data[i + 1] == '&' {
+                tokens.push(.AndIf)
+                i += 2
+                continue
+            } else if i + 1 < n && data[i + 1] == '>' {
+                if i + 2 < n && data[i + 2] == '>' {
+                    tokens.push(.Redir { kind: .BothAppend })
+                    i += 3
+                } else {
+                    tokens.push(.Redir { kind: .BothOut })
+                    i += 2
+                }
+                continue
+            } else {
+                tokens.push(.Semi)
+                i += 1
+                continue
+            }
+        }
+        if b == '>' {
+            if i + 1 < n && data[i + 1] == '>' {
+                tokens.push(.Redir { kind: .Append })
+                i += 2
+            } else {
+                tokens.push(.Redir { kind: .Out })
+                i += 1
+            }
+            continue
+        }
+        if b == '<' {
+            tokens.push(.Redir { kind: .In })
+            i += 1
+            continue
+        }
+        // Check 2>&1, 2>>, 2>, 1>&2 (treat 1> as >)
+        if b == '2' && i + 1 < n && data[i + 1] == '>' {
+            if i + 3 < n && data[i + 2] == '&' && data[i + 3] == '1' {
+                tokens.push(.Redir { kind: .ErrToOut })
+                i += 4
+                continue
+            } else if i + 2 < n && data[i + 2] == '>' {
+                tokens.push(.Redir { kind: .ErrAppend })
+                i += 3
+                continue
+            } else {
+                tokens.push(.Redir { kind: .ErrOut })
+                i += 2
+                continue
+            }
+        }
+        if b == '1' && i + 1 < n && data[i + 1] == '>' {
+            if i + 2 < n && data[i + 2] == '>' {
+                tokens.push(.Redir { kind: .Append })
+                i += 3
+            } else {
+                tokens.push(.Redir { kind: .Out })
+                i += 2
+            }
+            continue
+        }
+
+        // Parse a word made of single-quoted, double-quoted, and unquoted parts
+        let parts: Vec<WordPart> = []
+        let plain_buf = std.bytes.Bytes.new()
+
+        while i < n && !is_ws_byte(data[i]) && !is_op_start(data[i]) {
+            let c = data[i]
+            if c == '\'' {
+                if !plain_buf.is_empty() {
+                    parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+                    plain_buf = std.bytes.Bytes.new()
+                }
+                i += 1
+                let sq = std.bytes.Bytes.new()
+                let closed = false
+                while i < n {
+                    if data[i] == '\'' {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    sq.push_byte(data[i])
+                    i += 1
+                }
+                if !closed {
+                    return .Err("Syntax error: unterminated single quote")
+                }
+                parts.push(.Single { text: sq.to_str() ?? "" })
+            } else if c == '"' {
+                if !plain_buf.is_empty() {
+                    parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+                    plain_buf = std.bytes.Bytes.new()
+                }
+                i += 1
+                let dq = std.bytes.Bytes.new()
+                let closed = false
+                while i < n {
+                    let dc = data[i]
+                    if dc == '"' {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    if dc == '\\' && i + 1 < n {
+                        let next_c = data[i + 1]
+                        if next_c == '"' || next_c == '\\' || next_c == '$' || next_c == '`' {
+                            // Keep \$ escaped as a sentinel or literal? Preserve backslash for \$ so expander skips it
+                            if next_c == '$' {
+                                dq.push_byte('\\')
+                                dq.push_byte('$')
+                            } else {
+                                dq.push_byte(next_c)
+                            }
+                            i += 2
+                            continue
+                        }
+                    }
+                    // Keep $(...) balanced inside double quotes
+                    if dc == '$' && i + 1 < n && data[i + 1] == '(' {
+                        dq.push_byte('$')
+                        dq.push_byte('(')
+                        i += 2
+                        let depth: u64 = 1
+                        while i < n && depth > 0 {
+                            let sc = data[i]
+                            if sc == '(' { depth += 1 }
+                            else if sc == ')' { depth -= 1 }
+                            dq.push_byte(sc)
+                            i += 1
+                        }
+                        continue
+                    }
+                    dq.push_byte(dc)
+                    i += 1
+                }
+                if !closed {
+                    return .Err("Syntax error: unterminated double quote")
+                }
+                parts.push(.Double { text: dq.to_str() ?? "" })
+            } else if c == '\\' && i + 1 < n {
+                // On Windows, keep backslash literal if followed by alphanumeric/path char?
+                // Allow escaping spaces, quotes, $, |, ;, >, <, \, &
+                let next_c = data[i + 1]
+                if next_c == ' ' || next_c == '"' || next_c == '\'' || next_c == '$' || next_c == '|' || next_c == ';' || next_c == '>' || next_c == '<' || next_c == '&' || next_c == '\\' {
+                    if !plain_buf.is_empty() {
+                        parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+                        plain_buf = std.bytes.Bytes.new()
+                    }
+                    let esc = std.bytes.Bytes.new()
+                    esc.push_byte(next_c)
+                    parts.push(.Single { text: esc.to_str() ?? "" })
+                    i += 2
+                } else {
+                    plain_buf.push_byte(c)
+                    i += 1
+                }
+            } else if c == '$' && i + 1 < n && data[i + 1] == '(' {
+                // Capture balanced $(...) inside plain word so spaces inside $(...) stay part of the word
+                plain_buf.push_byte('$')
+                plain_buf.push_byte('(')
+                i += 2
+                let depth: u64 = 1
+                while i < n && depth > 0 {
+                    let sc = data[i]
+                    if sc == '(' { depth += 1 }
+                    else if sc == ')' { depth -= 1 }
+                    plain_buf.push_byte(sc)
+                    i += 1
+                }
+                if depth != 0 {
+                    return .Err("Syntax error: unterminated command substitution '$('")
+                }
+            } else {
+                plain_buf.push_byte(c)
+                i += 1
+            }
+        }
+        if !plain_buf.is_empty() {
+            parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+        }
+        tokens.push(.Word { w: LexWord { parts } })
+    }
+
+    .Ok(tokens)
+}
+
+/// Checks if a `LexWord` begins with an unquoted `KEY=` assignment prefix and splits it.
+priv fn split_word_assignment(w: LexWord) -> Option<AssignSpec> {
+    if w.parts.is_empty() { return .None }
+    match w.parts[0] {
+        .Plain { text } => {
+            let eq_pos = match try text.find("=") {
+                .Ok(pos) => pos
+                .Err(_) => return .None
+            }
+            if eq_pos == 0 { return .None }
+            let key_view: view str = text[0..eq_pos]
+            let key = key_view.to_owned()
+            if !is_ident_start(key.byte(0)) { return .None }
+            for k in 1..key.len() {
+                if !is_ident_cont(key.byte(k)) { return .None }
+            }
+            let val_parts: Vec<WordPart> = []
+            if eq_pos + 1 < text.len() {
+                let rest: view str = text[(eq_pos + 1)..]
+                val_parts.push(.Plain { text: rest.to_owned() })
+            }
+            for p in 1..w.parts.len() {
+                val_parts.push(w.parts[p].clone())
+            }
+            .Some(AssignSpec { key, val: LexWord { parts: val_parts } })
+        }
+        _ => .None
+    }
+}
+
+priv fn is_literal_bang(w: LexWord) -> bool {
+    if w.parts.len() != 1 { return false }
+    match w.parts[0] {
+        .Plain { text } => text == "!"
+        _ => false
+    }
+}
+
+priv fn parse_shell(tokens: Vec<Token>) -> Result<Vec<ListItem>, str> {
+    let items: Vec<ListItem> = []
+    let i: u64 = 0
+    let n = tokens.len()
+    let pending_op: ListOp = .Seq
+
+    while i < n {
+        // Skip empty separators
+        while i < n {
+            match tokens[i] {
+                .Semi => {
+                    pending_op = .Seq
+                    i += 1
+                }
+                _ => break
+            }
+        }
+        if i >= n { break }
+
+        let negate = false
+        if tokens[i] is .Word { w } {
+            if is_literal_bang(w) {
+                negate = true
+                i += 1
+            }
+        }
+
+        let stages: Vec<SimpleCmd> = []
+        loop {
+            let cmd = SimpleCmd {}
+            let seen_word = false
+            while i < n {
+                match tokens[i] {
+                    .Word { w } => {
+                        if !seen_word {
+                            if split_word_assignment(w) is .Some(asgn) {
+                                cmd.assigns.push(asgn)
+                                i += 1
+                                continue
+                            }
+                        }
+                        seen_word = true
+                        cmd.words.push(w.clone())
+                        i += 1
+                    }
+                    .Redir { kind } => {
+                        i += 1
+                        if kind == .ErrToOut {
+                            cmd.redirs.push(Redir { kind: .ErrToOut })
+                        } else {
+                            if i >= n {
+                                return .Err("Syntax error: expected file path after redirection operator")
+                            }
+                            match tokens[i] {
+                                .Word { w } => {
+                                    cmd.redirs.push(Redir { kind, target: w.clone() })
+                                    i += 1
+                                }
+                                _ => return .Err("Syntax error: expected file path after redirection operator")
+                            }
+                        }
+                    }
+                    _ => break
+                }
+            }
+
+            if cmd.words.is_empty() && cmd.assigns.is_empty() && cmd.redirs.is_empty() {
+                if !stages.is_empty() {
+                    return .Err("Syntax error: expected command after '|'")
+                }
+                return .Err("Syntax error: unexpected operator")
+            }
+            stages.push(cmd)
+
+            if i < n && (tokens[i] is .Pipe) {
+                i += 1
+                continue
+            }
+            break
+        }
+
+        items.push(ListItem {
+            op_before: pending_op,
+            pipeline: Pipeline { negate, stages },
+        })
+
+        if i < n {
+            match tokens[i] {
+                .Semi => {
+                    pending_op = .Seq
+                    i += 1
+                }
+                .AndIf => {
+                    pending_op = .And
+                    i += 1
+                }
+                .OrIf => {
+                    pending_op = .Or
+                    i += 1
+                }
+                _ => {
+                    pending_op = .Seq
+                }
+            }
+        }
+    }
+
+    .Ok(items)
+}
+
+// ---------------------------------------------------------------------------
+// Variable, Command-Substitution, and Glob Expansion
+// ---------------------------------------------------------------------------
+
+priv fn expand_text_vars(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    text: str,
+    depth: u64,
+    timeout_ns: u64,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let data = raw.view_of()
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+
+    while i < n {
+        // Handle escaped \$ from double quotes
+        if data[i] == '\\' && i + 1 < n && data[i + 1] == '$' {
+            out.push_byte('$')
+            i += 2
+            continue
+        }
+        if data[i] != '$' {
+            out.push_byte(data[i])
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            out.push_byte('$')
+            break
+        }
+        let next = data[i + 1]
+
+        // Arithmetic expansion $(( expr ))
+        if next == '(' && i + 2 < n && data[i + 2] == '(' {
+            let start = i + 3
+            let j = start
+            let adepth: u64 = 0
+            let found_end: Option<u64> = .None
+            while j + 1 < n {
+                if data[j] == '(' {
+                    adepth += 1
+                    j += 1
+                } else if data[j] == ')' && data[j + 1] == ')' && adepth == 0u64 {
+                    found_end = .Some(j)
+                    break
+                } else if data[j] == ')' && adepth > 0u64 {
+                    adepth -= 1
+                    j += 1
+                } else {
+                    j += 1
+                }
+            }
+            if found_end is .Some(end_j) {
+                let abuf = std.bytes.Bytes.new()
+                if end_j > start { abuf.push_bytes(data[start..end_j]) }
+                let aval = eval_shell_arith(abuf.to_str() ?? "", s, extra)
+                out.push_str("$aval")
+                i = end_j + 2u64
+                continue
+            }
+        }
+
+        // Command substitution $(...)
+        if next == '(' {
+            let start = i + 2
+            let j = start
+            let pdepth: u64 = 1
+            while j < n && pdepth > 0 {
+                if data[j] == '(' { pdepth += 1 }
+                else if data[j] == ')' { pdepth -= 1 }
+                if pdepth > 0 { j += 1 }
+            }
+            if pdepth == 0 {
+                let sub_buf = std.bytes.Bytes.new()
+                if j > start {
+                    sub_buf.push_bytes(data[start..j])
+                }
+                let sub_cmd = sub_buf.to_str() ?? ""
+                if depth < 6 && !sub_cmd.trim().is_empty() {
+                    let sub_state = s.clone()
+                    sub_state.interactive_inherit = false
+                    let res = shell_eval_depth(mut sub_state, sub_cmd, timeout_ns, depth + 1)
+                    // Strip trailing newlines per POSIX $(...) semantics
+                    let val = res.stdout.clone()
+                    while val.ends_with("\n") || val.ends_with("\r") {
+                        let cut = val.len() - 1
+                        let head: view str = val[0..cut]
+                        val = head.to_owned()
+                    }
+                    out.push_str(val)
+                }
+                i = j + 1
+                continue
+            }
+            out.push_byte('$')
+            i += 1
+            continue
+        }
+
+        // Braced variable ${VAR} or ${VAR:-default}
+        if next == '{' {
+            let j = i + 2
+            while j < n && data[j] != '}' {
+                j += 1
+            }
+            if j < n && data[j] == '}' {
+                let inner_buf = std.bytes.Bytes.new()
+                if j > i + 2 {
+                    inner_buf.push_bytes(data[(i + 2)..j])
+                }
+                let inner = inner_buf.to_str() ?? ""
+                if (try inner.find(":-")) is .Ok(sep) {
+                    let kv: view str = inner[0..sep]
+                    let kname = kv.to_owned()
+                    let dv: view str = inner[(sep + 2)..]
+                    let def_val = dv.to_owned()
+                    let val = shell_get_var(s, extra, kname) ?? ""
+                    if val.is_empty() {
+                        out.push_str(def_val)
+                    } else {
+                        out.push_str(val)
+                    }
+                } else {
+                    let val = shell_get_var(s, extra, inner) ?? ""
+                    out.push_str(val)
+                }
+                i = j + 1
+                continue
+            }
+            out.push_byte('$')
+            i += 1
+            continue
+        }
+
+        // Special $?, $@, $#, $1..$9
+        if next == '?' {
+            out.push_str("${s.last_status}")
+            i += 2
+            continue
+        }
+        if next == '#' {
+            out.push_str("${s.pos_args.len()}")
+            i += 2
+            continue
+        }
+        if next == '@' || next == '*' {
+            out.push_str(shell_get_var(s, extra, "@") ?? "")
+            i += 2
+            continue
+        }
+        if next >= '1' && next <= '9' {
+            let pos = (next - '1').to_u64()
+            if pos < s.pos_args.len() { out.push_str(s.pos_args[pos]) }
+            i += 2
+            continue
+        }
+
+        // Simple $IDENT
+        if is_ident_start(next) {
+            let start = i + 1
+            let j = start + 1
+            while j < n && is_ident_cont(data[j]) {
+                j += 1
+            }
+            let name_buf = std.bytes.Bytes.new()
+            name_buf.push_bytes(data[start..j])
+            let name = name_buf.to_str() ?? ""
+            let val = shell_get_var(s, extra, name) ?? ""
+            out.push_str(val)
+            i = j
+            continue
+        }
+
+        out.push_byte('$')
+        i += 1
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn expand_word_single(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    w: LexWord,
+    depth: u64,
+    timeout_ns: u64,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let out = std.bytes.Bytes.new()
+    let can_glob = false
+    for part in w.parts {
+        match part {
+            .Single { text } => out.push_str(text)
+            .Double { text } => out.push_str(expand_text_vars(mut s, extra, text, depth, timeout_ns))
+            .Plain { text } => {
+                let expanded = expand_text_vars(mut s, extra, text, depth, timeout_ns)
+                if expanded.contains("*") || expanded.contains("?") {
+                    can_glob = true
+                }
+                out.push_str(expanded)
+            }
+        }
+    }
+    let val = out.to_str() ?? ""
+    if !s.sandbox && w.parts.len() == 1 && (w.parts[0] is .Plain { .. }) {
+        (expand_tilde(s, val), can_glob)
+    } else {
+        (val, can_glob)
+    }
+}
+
+priv fn sort_strings_asc(mut items: Vec<str>) {
+    let n = items.len()
+    if n <= 1 { return }
+    // Insertion sort (small directory/glob lists, zero recursion)
+    for i in 1..n {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0 && items[j - 1] > cur {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = cur
+    }
+}
+
+priv fn expand_glob_arg(s: ShellState, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let norm = pattern.replace("\\", "/")
+    let dir_part: str = ""
+    let file_pat: str = norm.clone()
+
+    // Find last '/'
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(pos) {
+        let d: view str = norm[0..pos]
+        dir_part = d.to_owned()
+        let f: view str = norm[(pos + 1)..]
+        file_pat = f.to_owned()
+    }
+
+    let search_dir = match shell_resolve_path(s, if dir_part.is_empty() { "." } else { dir_part }) {
+        .Ok((host, _)) => host
+        .Err(_) => return [pattern.clone()]
+    }
+
+    let entries = std.sys.Fs.list(search_dir) ?? []
+    let matches: Vec<str> = []
+    let show_dot = file_pat.starts_with(".")
+    for e in entries {
+        if !show_dot && e.name.starts_with(".") { continue }
+        if glob_match(file_pat, e.name) {
+            if dir_part.is_empty() {
+                matches.push(e.name.clone())
+            } else {
+                matches.push("${dir_part}/${e.name}")
+            }
+        }
+    }
+    if matches.is_empty() {
+        [pattern.clone()]
+    } else {
+        sort_strings_asc(mut matches)
+        matches
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Commands (100% Pure Blood)
+// ---------------------------------------------------------------------------
+
+priv struct StageResult {
+    code: u64
+    stdout: str
+    stderr: str
+}
+
+/// Returns `true` if `name` is handled natively by Crimson Shell (`crsh`).
+pub fn is_shell_builtin(name: str) -> bool {
+    name == "pwd" || name == "cd" || name == "echo" || name == "printf" || name == "true" || name == "false" || name == "exit" || name == "quit" || name == "export" || name == "unset" || name == "env" || name == "set" || name == "which" || name == "type" || name == "help" || name == "history" || name == "clear" || name == "ls" || name == "cat" || name == "head" || name == "tail" || name == "wc" || name == "grep" || name == "find" || name == "sort" || name == "uniq" || name == "cut" || name == "tr" || name == "tee" || name == "touch" || name == "mkdir" || name == "rm" || name == "cp" || name == "mv" || name == "stat" || name == "basename" || name == "dirname" || name == "realpath" || name == "test" || name == "[" || name == "host" || is_power_shell_builtin(name)
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if acc > 1_000_000_000_000u64 { return .None }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_digits(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let neg = t.starts_with("-")
+    let body = if neg || t.starts_with("+") {
+        let rest: view str = t[1..]
+        rest.to_owned()
+    } else {
+        t
+    }
+    let u = match parse_u64_digits(body) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let iv = u.to_i64()
+    .Some(if neg { 0 - iv } else { iv })
+}
+
+priv fn unescape_c_escapes(s: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(s)
+    let d = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 1 < d.len() {
+            let nx = d[i + 1]
+            if nx == 'n' { out.push_byte('\n'); i += 2; continue }
+            if nx == 't' { out.push_byte('\t'); i += 2; continue }
+            if nx == 'r' { out.push_byte('\r'); i += 2; continue }
+            if nx == '\\' { out.push_byte('\\'); i += 2; continue }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_file_or_err(s: ShellState, path_arg: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (host, _) = match shell_resolve_path(s, path_arg) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    try {
+        .Ok(std.sys.Fs.read_text(host)?)
+    } catch {
+        std.sys.IoError { path, kind } => .Err("$path_arg: $kind ($path)")
+        std.Malformed { .. } => .Err("$path_arg: invalid UTF-8")
+    }
+}
+
+priv fn write_file_mode(s: ShellState, path_arg: str, content: str, append: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if s.read_only {
+        return .Err("Blocked in read-only mode: cannot write '$path_arg'")
+    }
+    let (host, _) = match shell_resolve_path(s, path_arg) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), host) ?? ""
+    if !parent.is_empty() && parent != "." && parent != host {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("mkdir '$path': $kind")
+        }
+    }
+    let final_text = if append {
+        let prev = std.sys.Fs.read_text(host) ?? ""
+        "${prev}${content}"
+    } else {
+        content.clone()
+    }
+    try {
+        std.sys.write_text(host, final_text)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("$path_arg: $kind ($path)")
+    }
+    .Ok(())
+}
+
+priv fn builtin_ls_dir(
+    host_dir: str,
+    header: str,
+    show_all: bool,
+    long_fmt: bool,
+    recursive: bool,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(host_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("ls: cannot list '$path': $kind")
+    }
+    if !header.is_empty() {
+        out.push_str(header)
+        out.push_str(":\n")
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if !show_all && e.name.starts_with(".") { continue }
+        names.push(e.name.clone())
+    }
+    sort_strings_asc(mut names)
+    let subdirs: Vec<str> = []
+    let flavor = std.path.host_flavor()
+
+    for name in names {
+        let child_host = std.path.join_in(flavor, host_dir, name)
+        let is_dir = false
+        let size_bytes: u64 = 0
+        if (try std.sys.Fs.stat(child_host)) is .Ok(st) {
+            is_dir = st.kind == .Dir
+            size_bytes = st.len
+        }
+        if is_dir { subdirs.push(name.clone()) }
+        if long_fmt {
+            let kind_ch = if is_dir { "d" } else { "-" }
+            let sz_str = "${size_bytes}"
+            out.push_str(kind_ch)
+            out.push_str("  ")
+            if sz_str.len() < 10 {
+                for _ in 0..(10 - sz_str.len()) { out.push_byte(' ') }
+            }
+            out.push_str(sz_str)
+            out.push_str("  ")
+            out.push_str(name)
+            if is_dir { out.push_byte('/') }
+            out.push_byte('\n')
+        } else {
+            out.push_str(name)
+            if is_dir { out.push_byte('/') }
+            out.push_byte('\n')
+        }
+    }
+
+    if recursive && depth < 6 {
+        for sub in subdirs {
+            if sub == ".git" || sub == "node_modules" || sub == "target" || sub == ".blood" { continue }
+            out.push_byte('\n')
+            let child_host = std.path.join_in(flavor, host_dir, sub)
+            let next_hdr = if header.is_empty() { sub.clone() } else { "${header}/${sub}" }
+            let _ = builtin_ls_dir(child_host, next_hdr, show_all, long_fmt, true, depth + 1, mut out)
+        }
+    }
+    .Ok(())
+}
+
+priv fn builtin_ls(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let show_all = false
+    let long_fmt = false
+    let recursive = false
+    let targets: Vec<str> = []
+
+    for i in 1..args.len() {
+        let a = args[i]
+        if a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'a' { show_all = true }
+                else if c == 'l' { long_fmt = true }
+                else if c == 'R' { recursive = true }
+                else if c == '1' || c == 'h' { () }
+            }
+        } else {
+            targets.push(a.clone())
+        }
+    }
+    if targets.is_empty() { targets.push(".") }
+
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    let multi = targets.len() > 1
+
+    for t in targets {
+        match shell_resolve_path(s, t) {
+            .Err(e) => {
+                err.push_str("ls: $e\n")
+                code = 1
+            }
+            .Ok((host, _)) => {
+                if (try std.sys.Fs.stat(host)) is .Ok(st) {
+                    if st.kind == .Dir {
+                        let hdr = if multi || recursive { t.clone() } else { "" }
+                        if builtin_ls_dir(host, hdr, show_all, long_fmt, recursive, 0, mut out) is .Err(e) {
+                            err.push_str("$e\n")
+                            code = 1
+                        }
+                    } else {
+                        if long_fmt {
+                            out.push_str("-  ${st.len}  $t\n")
+                        } else {
+                            out.push_str("$t\n")
+                        }
+                    }
+                } else {
+                    err.push_str("ls: cannot access '$t': not found\n")
+                    code = 1
+                }
+            }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn builtin_cat(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let numbered = false
+    let files: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-n" { numbered = true }
+        else { files.push(args[i].clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    let line_no: u64 = 1
+
+    if files.is_empty() {
+        if numbered {
+            for line in stdin_data.lines() {
+                out.push_u64(line_no)
+                out.push_str("\t")
+                out.push_str(line)
+                out.push_byte('\n')
+                line_no += 1
+            }
+        } else {
+            out.push_str(stdin_data)
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+
+    for f in files {
+        if f == "-" {
+            if numbered {
+                for line in stdin_data.lines() {
+                    out.push_u64(line_no)
+                    out.push_str("\t")
+                    out.push_str(line)
+                    out.push_byte('\n')
+                    line_no += 1
+                }
+            } else {
+                out.push_str(stdin_data)
+            }
+            continue
+        }
+        let text = match read_file_or_err(s, f) {
+            .Ok(t) => t
+            .Err(e) => {
+                err.push_str("cat: $e\n")
+                code = 1
+                continue
+            }
+        }
+        if numbered {
+            for line in text.lines() {
+                out.push_u64(line_no)
+                out.push_str("\t")
+                out.push_str(line)
+                out.push_byte('\n')
+                line_no += 1
+            }
+        } else {
+            out.push_str(text)
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn builtin_head_tail(s: ShellState, args: Vec<str>, stdin_data: str, is_tail: bool) -> StageResult needs { std.sys.Fs } {
+    let count: u64 = 10
+    let files: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-n" && i + 1 < args.len() {
+            i += 1
+            count = parse_u64_digits(args[i]) ?? 10
+        } else if a.starts_with("-n") && a.len() > 2 {
+            let num_v: view str = a[2..]
+            count = parse_u64_digits(num_v.to_owned()) ?? 10
+        } else if a.starts_with("-") && a.len() > 1 {
+            let num_v: view str = a[1..]
+            if parse_u64_digits(num_v.to_owned()) is .Some(n) {
+                count = n
+            } else {
+                files.push(a.clone())
+            }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+
+    let inputs: Vec<(str, str)> = []
+    if files.is_empty() {
+        inputs.push(("", stdin_data.clone()))
+    } else {
+        for f in files {
+            match read_file_or_err(s, f) {
+                .Ok(t) => inputs.push((f.clone(), t))
+                .Err(e) => {
+                    err.push_str("${args[0]}: $e\n")
+                    code = 1
+                }
+            }
+        }
+    }
+
+    let show_hdr = inputs.len() > 1
+    for idx in 0..inputs.len() {
+        let (label, content) = inputs[idx]
+        if show_hdr {
+            if idx > 0 { out.push_byte('\n') }
+            out.push_str("==> $label <==\n")
+        }
+        let lines = content.lines()
+        let total = lines.len()
+        if is_tail {
+            let start = if total > count { total - count } else { 0 }
+            for li in start..total {
+                out.push_str(lines[li])
+                out.push_byte('\n')
+            }
+        } else {
+            let end = if count < total { count } else { total }
+            for li in 0..end {
+                out.push_str(lines[li])
+                out.push_byte('\n')
+            }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn count_words(text: str) -> u64 {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let d = raw.view_of()
+    let in_word = false
+    let words: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            words += 1
+        }
+    }
+    words
+}
+
+priv fn count_newlines(text: str) -> u64 {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let d = raw.view_of()
+    let n: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == '\n' { n += 1 }
+    }
+    n
+}
+
+priv fn builtin_wc(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let opt_l = false
+    let opt_w = false
+    let opt_c = false
+    let files: Vec<str> = []
+    for i in 1..args.len() {
+        let a = args[i]
+        if a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'l' { opt_l = true }
+                else if c == 'w' { opt_w = true }
+                else if c == 'c' || c == 'm' { opt_c = true }
+            }
+        } else {
+            files.push(a.clone())
+        }
+    }
+    if !opt_l && !opt_w && !opt_c {
+        opt_l = true
+        opt_w = true
+        opt_c = true
+    }
+
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    let tot_l: u64 = 0
+    let tot_w: u64 = 0
+    let tot_c: u64 = 0
+
+    let targets: Vec<(str, str)> = []
+    if files.is_empty() {
+        targets.push(("", stdin_data.clone()))
+    } else {
+        for f in files {
+            match read_file_or_err(s, f) {
+                .Ok(t) => targets.push((f.clone(), t))
+                .Err(e) => {
+                    err.push_str("wc: $e\n")
+                    code = 1
+                }
+            }
+        }
+    }
+
+    for (label, text) in targets {
+        let l = count_newlines(text)
+        let w = count_words(text)
+        let c = text.len()
+        tot_l += l
+        tot_w += w
+        tot_c += c
+        let parts: Vec<str> = []
+        if opt_l { parts.push("$l") }
+        if opt_w { parts.push("$w") }
+        if opt_c { parts.push("$c") }
+        for pi in 0..parts.len() {
+            if pi > 0 { out.push_byte(' ') }
+            out.push_str(parts[pi])
+        }
+        if !label.is_empty() {
+            out.push_byte(' ')
+            out.push_str(label)
+        }
+        out.push_byte('\n')
+    }
+    if targets.len() > 1 {
+        let parts: Vec<str> = []
+        if opt_l { parts.push("$tot_l") }
+        if opt_w { parts.push("$tot_w") }
+        if opt_c { parts.push("$tot_c") }
+        for pi in 0..parts.len() {
+            if pi > 0 { out.push_byte(' ') }
+            out.push_str(parts[pi])
+        }
+        out.push_str(" total\n")
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv struct GrepOpts {
+    pattern: str
+    ignore_case: bool
+    line_num: bool
+    invert: bool
+    count_only: bool
+    files_only: bool
+    fixed: bool
+    re_opt: Option<regex.Matcher>
+}
+
+priv fn grep_line_matches(opts: GrepOpts, line: str) -> bool {
+    let raw_match = if opts.fixed {
+        if opts.ignore_case {
+            std.text.ascii_lower_str(line).contains(std.text.ascii_lower_str(opts.pattern))
+        } else {
+            line.contains(opts.pattern)
+        }
+    } else {
+        match opts.re_opt {
+            .Some(m) => {
+                let target = if opts.ignore_case { std.text.ascii_lower_str(line) } else { line.clone() }
+                let lb = std.bytes.Bytes.new()
+                lb.push_str(target)
+                m.find_bytes_at(lb.view_of(), 0) is .Some(_)
+            }
+            .None => line.contains(opts.pattern)
+        }
+    }
+    if opts.invert { !raw_match } else { raw_match }
+}
+
+priv fn grep_one_text(
+    opts: GrepOpts,
+    label: str,
+    show_label: bool,
+    text: str,
+    mut total_hits: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let lines = text.lines()
+    let file_hits: u64 = 0
+    for i in 0..lines.len() {
+        if grep_line_matches(opts, lines[i]) {
+            file_hits += 1
+            total_hits += 1
+            if opts.files_only {
+                out.push_str(label)
+                out.push_byte('\n')
+                return
+            }
+            if !opts.count_only {
+                if show_label && !label.is_empty() {
+                    out.push_str(label)
+                    out.push_byte(':')
+                }
+                if opts.line_num {
+                    out.push_u64(i + 1)
+                    out.push_byte(':')
+                }
+                out.push_str(lines[i])
+                out.push_byte('\n')
+            }
+        }
+    }
+    if opts.count_only {
+        if show_label && !label.is_empty() {
+            out.push_str(label)
+            out.push_byte(':')
+        }
+        out.push_u64(file_hits)
+        out.push_byte('\n')
+    }
+}
+
+priv fn grep_collect_recursive(dir: str, prefix: str, depth: u64, mut files: Vec<(str, str)>) needs { std.sys.Fs } {
+    if depth > 7 || files.len() >= 600 { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        if files.len() >= 600 { return }
+        if e.name == ".git" || e.name == "node_modules" || e.name == "target" || e.name == ".blood" { continue }
+        let full = std.path.join_in(flavor, dir, e.name)
+        let shown = if prefix.is_empty() || prefix == "." { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => grep_collect_recursive(full, shown, depth + 1, mut files)
+            .File => files.push((full, shown))
+            _ => ()
+        }
+    }
+}
+
+priv fn builtin_grep(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let ignore_case = false
+    let line_num = false
+    let invert = false
+    let count_only = false
+    let files_only = false
+    let recursive = false
+    let fixed = false
+    let pattern: str = ""
+    let has_pat = false
+    let paths: Vec<str> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-e" && i + 1 < args.len() {
+            i += 1
+            pattern = args[i].clone()
+            has_pat = true
+        } else if !has_pat && a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'i' { ignore_case = true }
+                else if c == 'n' { line_num = true }
+                else if c == 'v' { invert = true }
+                else if c == 'c' { count_only = true }
+                else if c == 'l' { files_only = true }
+                else if c == 'r' || c == 'R' { recursive = true }
+                else if c == 'F' { fixed = true }
+                else if c == 'E' { fixed = false }
+            }
+        } else if !has_pat {
+            pattern = a.clone()
+            has_pat = true
+        } else {
+            paths.push(a.clone())
+        }
+        i += 1
+    }
+
+    if !has_pat {
+        return StageResult { code: 2, stdout: "", stderr: "grep: missing search pattern\n" }
+    }
+
+    let re_opt: Option<regex.Matcher> = if fixed {
+        .None
+    } else {
+        let pat_compiled = if ignore_case { std.text.ascii_lower_str(pattern) } else { pattern.clone() }
+        match try regex.Matcher.compile(pat_compiled, regex.CompileOptions {}) {
+            .Ok(m) => .Some(m)
+            .Err(err) => return StageResult { code: 2, stdout: "", stderr: "grep: invalid regex '$pattern': $err\n" }
+        }
+    }
+
+    let opts = GrepOpts {
+        pattern,
+        ignore_case,
+        line_num,
+        invert,
+        count_only,
+        files_only,
+        fixed,
+        re_opt,
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let total_hits: u64 = 0
+
+    if paths.is_empty() && !recursive {
+        grep_one_text(opts, "(stdin)", false, stdin_data, mut total_hits, mut out)
+        return StageResult {
+            code: if total_hits > 0 { 0 } else { 1 },
+            stdout: out.to_str() ?? "",
+            stderr: "",
+        }
+    }
+
+    if paths.is_empty() && recursive {
+        paths.push(".")
+    }
+
+    let targets: Vec<(str, str)> = []
+    for p in paths {
+        match shell_resolve_path(s, p) {
+            .Err(e) => err.push_str("grep: $e\n")
+            .Ok((host, _)) => {
+                if (try std.sys.Fs.stat(host)) is .Ok(st) {
+                    if st.kind == .Dir {
+                        if recursive {
+                            grep_collect_recursive(host, p, 0, mut targets)
+                        } else {
+                            err.push_str("grep: '$p' is a directory (use -r)\n")
+                        }
+                    } else {
+                        targets.push((host, p.clone()))
+                    }
+                } else {
+                    err.push_str("grep: '$p': not found\n")
+                }
+            }
+        }
+    }
+
+    let show_label = targets.len() > 1 || recursive
+    for (host, label) in targets {
+        let text = std.sys.Fs.read_text(host) ?? ""
+        if text.is_empty() { continue }
+        grep_one_text(opts, label, show_label, text, mut total_hits, mut out)
+    }
+
+    StageResult {
+        code: if total_hits > 0 { 0 } else { 1 },
+        stdout: out.to_str() ?? "",
+        stderr: err.to_str() ?? "",
+    }
+}
+
+priv struct FindSpec {
+    name_pat: str
+    type_filter: str
+    max_depth: u64
+}
+
+priv fn find_walk(
+    host_dir: str,
+    prefix: str,
+    spec: FindSpec,
+    depth: u64,
+    mut count: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if depth >= spec.max_depth || count >= 500 { return }
+    let entries = std.sys.Fs.list(host_dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        if count >= 500 { return }
+        if e.name == ".git" || e.name == "node_modules" || e.name == "target" || e.name == ".blood" { continue }
+        let full = std.path.join_in(flavor, host_dir, e.name)
+        let shown = if prefix == "." { "./${e.name}" } else if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        let is_dir = e.kind == .Dir
+        let type_ok = spec.type_filter.is_empty() || (spec.type_filter == "d" && is_dir) || (spec.type_filter == "f" && !is_dir)
+        let name_ok = spec.name_pat.is_empty() || glob_match(spec.name_pat, e.name)
+        if type_ok && name_ok {
+            out.push_str(shown)
+            out.push_byte('\n')
+            count += 1
+        }
+        if is_dir {
+            find_walk(full, shown, spec, depth + 1, mut count, mut out)
+        }
+    }
+}
+
+priv fn builtin_find(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let start = "."
+    let name_pat = ""
+    let type_filter = ""
+    let max_depth: u64 = 8
+    let i: u64 = 1
+    if i < args.len() && !args[i].starts_with("-") {
+        start = args[i].clone()
+        i += 1
+    }
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-name" || a == "-iname") && i + 1 < args.len() {
+            i += 1
+            name_pat = args[i].clone()
+        } else if a == "-type" && i + 1 < args.len() {
+            i += 1
+            type_filter = args[i].clone()
+        } else if a == "-maxdepth" && i + 1 < args.len() {
+            i += 1
+            max_depth = parse_u64_digits(args[i]) ?? 8
+        }
+        i += 1
+    }
+    let (host, _) = match shell_resolve_path(s, start) {
+        .Ok(p) => p
+        .Err(e) => return StageResult { code: 1, stdout: "", stderr: "find: $e\n" }
+    }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let spec = FindSpec { name_pat, type_filter, max_depth }
+    find_walk(host, start, spec, 0, mut count, mut out)
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_sort(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let reverse = false
+    let unique = false
+    let numeric = false
+    let files: Vec<str> = []
+    for i in 1..args.len() {
+        let a = args[i]
+        if a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'r' { reverse = true }
+                else if c == 'u' { unique = true }
+                else if c == 'n' { numeric = true }
+            }
+        } else {
+            files.push(a.clone())
+        }
+    }
+    let lines: Vec<str> = []
+    if files.is_empty() {
+        for l in stdin_data.lines() { lines.push(l.clone()) }
+    } else {
+        for f in files {
+            match read_file_or_err(s, f) {
+                .Ok(t) => {
+                    for l in t.lines() { lines.push(l.clone()) }
+                }
+                .Err(e) => return StageResult { code: 1, stdout: "", stderr: "sort: $e\n" }
+            }
+        }
+    }
+    // Insertion sort with numeric / reverse comparator
+    for i in 1..lines.len() {
+        let cur = lines[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = lines[j - 1]
+            let gt = if numeric {
+                let a = parse_i64_digits(prev) ?? 0i64
+                let b = parse_i64_digits(cur) ?? 0i64
+                if reverse { a < b } else { a > b }
+            } else {
+                if reverse { prev < cur } else { prev > cur }
+            }
+            if !gt { break }
+            lines[j] = lines[j - 1].clone()
+            j -= 1
+        }
+        lines[j] = cur
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if unique && i > 0 && lines[i] == lines[i - 1] { continue }
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_uniq(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let show_count = false
+    let file_arg = ""
+    for i in 1..args.len() {
+        if args[i] == "-c" { show_count = true }
+        else if !args[i].starts_with("-") && file_arg.is_empty() { file_arg = args[i].clone() }
+    }
+    let text = if file_arg.is_empty() {
+        stdin_data.clone()
+    } else {
+        match read_file_or_err(s, file_arg) {
+            .Ok(t) => t
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "uniq: $e\n" }
+        }
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        let cur = lines[i]
+        let cnt: u64 = 1
+        while i + cnt < lines.len() && lines[i + cnt] == cur {
+            cnt += 1
+        }
+        if show_count {
+            out.push_str("  $cnt $cur\n")
+        } else {
+            out.push_str("$cur\n")
+        }
+        i += cnt
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_cut(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let delim = "\t"
+    let fields: Vec<u64> = []
+    let files: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-d" && i + 1 < args.len() {
+            i += 1
+            delim = args[i].clone()
+        } else if a.starts_with("-d") && a.len() > 2 {
+            let dv: view str = a[2..]
+            delim = dv.to_owned()
+        } else if a == "-f" && i + 1 < args.len() {
+            i += 1
+            for tok in args[i].split(",") {
+                if parse_u64_digits(tok) is .Some(n) {
+                    if n > 0 { fields.push(n) }
+                }
+            }
+        } else if a.starts_with("-f") && a.len() > 2 {
+            let fv: view str = a[2..]
+            for tok in fv.to_owned().split(",") {
+                if parse_u64_digits(tok) is .Some(n) {
+                    if n > 0 { fields.push(n) }
+                }
+            }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1
+    }
+    let text = if files.is_empty() {
+        stdin_data.clone()
+    } else {
+        match read_file_or_err(s, files[0]) {
+            .Ok(t) => t
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cut: $e\n" }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let cols = line.split(delim)
+        for fi in 0..fields.len() {
+            if fi > 0 { out.push_str(delim) }
+            let idx = fields[fi] - 1
+            if idx < cols.len() {
+                out.push_str(cols[idx])
+            }
+        }
+        out.push_byte('\n')
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn expand_tr_set(spec: str) -> std.bytes.Bytes {
+    let unesc = unescape_c_escapes(spec)
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(unesc)
+    let d = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if i + 2 < d.len() && d[i + 1] == '-' && d[i] <= d[i + 2] {
+            let start = d[i].to_u64()
+            let end = d[i + 2].to_u64()
+            for ch in start..(end + 1u64) {
+                out.push_byte(ch.to_u8())
+            }
+            i += 3
+        } else {
+            out.push_byte(d[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn builtin_tr(args: Vec<str>, stdin_data: str) -> StageResult {
+    let del_mode = false
+    let pos: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-d" { del_mode = true }
+        else { pos.push(args[i].clone()) }
+    }
+    if pos.is_empty() {
+        return StageResult { code: 1, stdout: "", stderr: "tr: missing operand\n" }
+    }
+    let b1 = expand_tr_set(pos[0])
+    let b2 = if pos.len() >= 2 { expand_tr_set(pos[1]) } else { std.bytes.Bytes.new() }
+    let inp = std.bytes.Bytes.new()
+    inp.push_str(stdin_data)
+    let d1 = b1.view_of()
+    let d2 = b2.view_of()
+    let din = inp.view_of()
+    let out = std.bytes.Bytes.with_capacity(din.len())
+
+    for i in 0..din.len() {
+        let ch = din[i]
+        let found: Option<u64> = .None
+        for k in 0..d1.len() {
+            if d1[k] == ch {
+                found = .Some(k)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => {
+                if !del_mode && !d2.is_empty() {
+                    let rep_idx = if idx < d2.len() { idx } else { d2.len() - 1 }
+                    out.push_byte(d2[rep_idx])
+                }
+            }
+            .None => out.push_byte(ch)
+        }
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_cp_recursive(src: str, dst: str, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 12 { return .Err("cp: recursion limit exceeded") }
+    let st = try {
+        std.sys.Fs.stat(src)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("cp: '$path': $kind")
+    }
+    if st.kind == .Dir {
+        try {
+            std.sys.Fs.make_dir_all(dst)?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("cp: mkdir '$path': $kind")
+        }
+        let entries = std.sys.Fs.list(src) ?? []
+        let flavor = std.path.host_flavor()
+        for e in entries {
+            let s_child = std.path.join_in(flavor, src, e.name)
+            let d_child = std.path.join_in(flavor, dst, e.name)
+            builtin_cp_recursive(s_child, d_child, depth + 1)?
+        }
+        .Ok(())
+    } else {
+        let parent = std.path.parent_in(std.path.host_flavor(), dst) ?? ""
+        if !parent.is_empty() && parent != "." && parent != dst {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { path, kind } => return .Err("cp: mkdir '$path': $kind")
+            }
+        }
+        try {
+            let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("cp: '$path': $kind")
+        }
+        .Ok(())
+    }
+}
+
+priv fn builtin_test(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let end = args.len()
+    if args[0] == "[" {
+        if end < 2 || args[end - 1] != "]" {
+            return StageResult { code: 2, stdout: "", stderr: "[: missing ']'\n" }
+        }
+        end -= 1
+    }
+    let idx: u64 = 1
+    let negate = false
+    if idx < end && args[idx] == "!" {
+        negate = true
+        idx += 1
+    }
+    let argc = if end > idx { end - idx } else { 0 }
+    let ok = false
+    if argc == 0 {
+        ok = false
+    } else if argc == 1 {
+        ok = !args[idx].is_empty()
+    } else if argc == 2 {
+        let op = args[idx]
+        let v = args[idx + 1]
+        if op == "-z" { ok = v.is_empty() }
+        else if op == "-n" { ok = !v.is_empty() }
+        else if op == "-e" || op == "-f" || op == "-d" {
+            if shell_resolve_path(s, v) is .Ok((host, _)) {
+                if (try std.sys.Fs.stat(host)) is .Ok(st) {
+                    if op == "-e" { ok = true }
+                    else if op == "-f" { ok = st.kind == .File }
+                    else if op == "-d" { ok = st.kind == .Dir }
+                }
+            }
+        }
+    } else if argc >= 3 {
+        let a = args[idx]
+        let op = args[idx + 1]
+        let b = args[idx + 2]
+        if op == "=" || op == "==" { ok = a == b }
+        else if op == "!=" { ok = a != b }
+        else if op == "-eq" { ok = (parse_i64_digits(a) ?? 0i64) == (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-ne" { ok = (parse_i64_digits(a) ?? 0i64) != (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-lt" { ok = (parse_i64_digits(a) ?? 0i64) < (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-le" { ok = (parse_i64_digits(a) ?? 0i64) <= (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-gt" { ok = (parse_i64_digits(a) ?? 0i64) > (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-ge" { ok = (parse_i64_digits(a) ?? 0i64) >= (parse_i64_digits(b) ?? 0i64) }
+    }
+    let final_ok = if negate { !ok } else { ok }
+    StageResult { code: if final_ok { 0 } else { 1 }, stdout: "", stderr: "" }
+}
+
+priv fn run_host_shell_passthrough(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    script: str,
+    timeout_ns: u64,
+) -> StageResult needs { std.sys.Process } {
+    if s.read_only {
+        return StageResult { code: 1, stdout: "", stderr: "host: blocked in read-only mode\n" }
+    }
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("powershell.exe")
+        c.args = ["-NoProfile", "-Command", script.clone()]
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", script.clone()]
+        c
+    }
+    cmd.cwd = s.host_cwd()
+    cmd.env = shell_build_child_env(s, extra)
+    cmd.timeout_ns = timeout_ns
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let code = match out.status {
+                .Code { code } => code.to_u64()
+                _ => 1
+            }
+            StageResult { code, stdout: out.stdout, stderr: out.stderr }
+        }
+        .Err(std.sys.IoError { path, kind }) => StageResult {
+            code: 127,
+            stdout: "",
+            stderr: "host: failed to execute '$path': $kind\n",
+        }
+    }
+}
+
+priv fn builtin_help_text() -> str {
+    r#"Crimson Shell (crsh) 1.0 - 100% Pure-Blood PowerShell Replacement
+
+Syntax & Scripting:
+  cmd1 | cmd2               Pipelines (built-ins and external binaries)
+  cmd1 && cmd2 || cmd3      Short-circuit boolean lists & ';' sequencing
+  > file, >> file           Redirections (<, >, >>, 2>, 2>>, 2>&1, &>)
+  VAR=val, $VAR, $((1+2))   Env vars, arithmetic $((...)), $(cmd), globs *.ext
+  if / for / while / fn     Control flow blocks & user functions ($1..$9, $@, $#)
+  ~/.crshrc & ~/.crsh_history  Startup profile, persistent history, Tab, Ctrl+R
+
+Built-ins (100% Pure Blood, zero PowerShell):
+  Navigation:    pwd (gl), cd [dir|-], history, clear (cls), exit [code]
+  Env & Profile: export, unset, env, set, path [add <dir>], alias, unalias, source / .
+  Files:         ls (dir/gci), cat (gc), head, tail, wc, tree [-L N], du, stat
+  Search/Pipe:   grep (sls), find, sort, uniq, cut, tr, tee, replace, cols, xargs
+  HTTP & JSON:   fetch / irm / iwr / curl (native TLS HTTP), json [.path|--keys|--len]
+  Crypto/Time:   sha256 / hash (Get-FileHash), sha1, date, sleep, seq, time
+  System/Win:    ps (gps), kill (spps), open / start, which (gcm/where), sysinfo, uname
+  Mutating:      touch, mkdir (md), rm (del/ri), cp (copy), mv (move)
+  Setup:         install-shell (set crsh as Windows Terminal default), uninstall-shell
+"#
+}
+
+priv fn run_shell_builtin(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    stdin_data: str,
+    timeout_ns: u64,
+) -> StageResult needs { std.sys.Fs, std.sys.Process } {
+    let name = args[0]
+
+    if name == "true" {
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "false" {
+        return StageResult { code: 1, stdout: "", stderr: "" }
+    }
+    if name == "help" {
+        return StageResult { code: 0, stdout: builtin_help_text(), stderr: "" }
+    }
+    if name == "clear" {
+        return StageResult { code: 0, stdout: "\x1b[2J\x1b[H", stderr: "" }
+    }
+    if name == "pwd" {
+        return StageResult { code: 0, stdout: "${s.display_cwd()}\n", stderr: "" }
+    }
+    if name == "exit" || name == "quit" {
+        let code: u64 = if args.len() >= 2 { parse_u64_digits(args[1]) ?? s.last_status } else { s.last_status }
+        s.exit_requested = true
+        s.exit_code = (code % 256u64).to_u8()
+        return StageResult { code, stdout: "", stderr: "" }
+    }
+    if name == "history" {
+        let out = std.bytes.Bytes.new()
+        for i in 0..s.history.len() {
+            out.push_str("  ${i + 1}  ${s.history[i]}\n")
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "cd" {
+        let target_arg = if args.len() < 2 {
+            if s.sandbox { "." } else { s.home_dir.clone() }
+        } else if args[1] == "-" {
+            if s.old_cwd.is_empty() { "." } else { s.old_cwd.clone() }
+        } else {
+            args[1].clone()
+        }
+
+        let resolved: Result<(str, str), str> = if args.len() >= 2 && args[1] == "-" && s.sandbox {
+            let old = s.old_cwd.clone()
+            let host = if old.is_empty() {
+                s.workspace_root.clone()
+            } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+                old.clone()
+            } else {
+                std.path.join_in(std.path.host_flavor(), s.workspace_root, old)
+            }
+            .Ok((host, old))
+        } else {
+            shell_resolve_path(s, target_arg)
+        }
+
+        match resolved {
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cd: $e\n" }
+            .Ok((host, next_cwd)) => {
+                match try std.sys.Fs.stat(host) {
+                    .Ok(st) => {
+                        if st.kind != .Dir {
+                            return StageResult { code: 1, stdout: "", stderr: "cd: '$target_arg' is not a directory\n" }
+                        }
+                        s.old_cwd = s.cwd.clone()
+                        s.cwd = next_cwd
+                        return StageResult { code: 0, stdout: "", stderr: "" }
+                    }
+                    .Err(_) => return StageResult { code: 1, stdout: "", stderr: "cd: '$target_arg': no such directory\n" }
+                }
+            }
+        }
+    }
+    if name == "echo" {
+        let no_nl = false
+        let start: u64 = 1
+        if args.len() >= 2 && args[1] == "-n" {
+            no_nl = true
+            start = 2
+        }
+        let out = std.bytes.Bytes.new()
+        for i in start..args.len() {
+            if i > start { out.push_byte(' ') }
+            out.push_str(args[i])
+        }
+        if !no_nl { out.push_byte('\n') }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "printf" {
+        if args.len() < 2 {
+            return StageResult { code: 0, stdout: "", stderr: "" }
+        }
+        let fmt = unescape_c_escapes(args[1])
+        let out = std.bytes.Bytes.new()
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(fmt)
+        let d = raw.view_of()
+        let arg_i: u64 = 2
+        let i: u64 = 0
+        while i < d.len() {
+            if d[i] == '%' && i + 1 < d.len() {
+                let sp = d[i + 1]
+                if sp == '%' {
+                    out.push_byte('%')
+                    i += 2
+                    continue
+                } else if sp == 's' || sp == 'd' {
+                    if arg_i < args.len() {
+                        out.push_str(args[arg_i])
+                        arg_i += 1
+                    }
+                    i += 2
+                    continue
+                }
+            }
+            out.push_byte(d[i])
+            i += 1
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "export" {
+        if args.len() < 2 {
+            let out = std.bytes.Bytes.new()
+            for kv in s.env {
+                out.push_str("export ${kv.key}=${kv.value}\n")
+            }
+            return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+        }
+        for i in 1..args.len() {
+            let a = args[i]
+            if (try a.find("=")) is .Ok(eq) {
+                let kv: view str = a[0..eq]
+                let kname = kv.to_owned()
+                let vv: view str = a[(eq + 1)..]
+                let vstr = vv.to_owned()
+                shell_set_var(mut s, kname, vstr)
+            }
+        }
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "unset" {
+        for i in 1..args.len() {
+            shell_unset_var(mut s, args[i])
+        }
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "env" || name == "set" {
+        let out = std.bytes.Bytes.new()
+        let env_list = shell_build_child_env(s, extra)
+        match env_list {
+            .Some(items) => {
+                for line in items {
+                    out.push_str(line)
+                    out.push_byte('\n')
+                }
+            }
+            .None => {
+                for entry in s.base_env {
+                    if !entry.key.is_empty() && !shell_is_unset(s, entry.key) {
+                        out.push_str("${entry.key}=${entry.value}\n")
+                    }
+                }
+            }
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "which" || name == "type" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "$name: missing command name\n" }
+        }
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            let q = args[i]
+            if is_shell_builtin(q) {
+                if name == "type" {
+                    out.push_str("$q is a crsh shell builtin\n")
+                } else {
+                    out.push_str("$q: crsh builtin\n")
+                }
+            } else if shell_which(s, extra, q, true) is .Some(found) {
+                if name == "type" {
+                    out.push_str("$q is $found\n")
+                } else {
+                    out.push_str("$found\n")
+                }
+            } else {
+                err.push_str("$name: '$q' not found\n")
+                code = 1
+            }
+        }
+        return StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+    }
+    if name == "ls" { return builtin_ls(s, args) }
+    if name == "cat" { return builtin_cat(s, args, stdin_data) }
+    if name == "head" { return builtin_head_tail(s, args, stdin_data, false) }
+    if name == "tail" { return builtin_head_tail(s, args, stdin_data, true) }
+    if name == "wc" { return builtin_wc(s, args, stdin_data) }
+    if name == "grep" { return builtin_grep(s, args, stdin_data) }
+    if name == "find" { return builtin_find(s, args) }
+    if name == "sort" { return builtin_sort(s, args, stdin_data) }
+    if name == "uniq" { return builtin_uniq(s, args, stdin_data) }
+    if name == "cut" { return builtin_cut(s, args, stdin_data) }
+    if name == "tr" { return builtin_tr(args, stdin_data) }
+    if name == "test" || name == "[" { return builtin_test(s, args) }
+    if name == "tee" {
+        let append = false
+        let files: Vec<str> = []
+        for i in 1..args.len() {
+            if args[i] == "-a" { append = true }
+            else { files.push(args[i].clone()) }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for f in files {
+            if write_file_mode(s, f, stdin_data, append) is .Err(e) {
+                err.push_str("tee: $e\n")
+                code = 1
+            }
+        }
+        return StageResult { code, stdout: stdin_data.clone(), stderr: err.to_str() ?? "" }
+    }
+    if name == "touch" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "touch: blocked in read-only mode\n" }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            match shell_resolve_path(s, args[i]) {
+                .Err(e) => { err.push_str("touch: $e\n"); code = 1 }
+                .Ok((host, _)) => {
+                    let exists = std.sys.Fs.exists(host) ?? false
+                    if !exists {
+                        if write_file_mode(s, args[i], "", false) is .Err(e) {
+                            err.push_str("touch: $e\n")
+                            code = 1
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: "", stderr: err.to_str() ?? "" }
+    }
+    if name == "mkdir" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "mkdir: blocked in read-only mode\n" }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            if args[i] == "-p" { continue }
+            match shell_resolve_path(s, args[i]) {
+                .Err(e) => { err.push_str("mkdir: $e\n"); code = 1 }
+                .Ok((host, _)) => {
+                    try {
+                        std.sys.Fs.make_dir_all(host)?
+                    } catch {
+                        std.sys.IoError { path, kind } => {
+                            err.push_str("mkdir: '$path': $kind\n")
+                            code = 1
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: "", stderr: err.to_str() ?? "" }
+    }
+    if name == "rm" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "rm: blocked in read-only mode\n" }
+        }
+        let recursive = false
+        let force = false
+        let targets: Vec<str> = []
+        for i in 1..args.len() {
+            let a = args[i]
+            if a.starts_with("-") && a.len() > 1 {
+                for k in 1..a.len() {
+                    let c = a.byte(k)
+                    if c == 'r' || c == 'R' { recursive = true }
+                    else if c == 'f' { force = true }
+                }
+            } else {
+                targets.push(a.clone())
+            }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for t in targets {
+            match shell_resolve_path(s, t) {
+                .Err(e) => { err.push_str("rm: $e\n"); code = 1 }
+                .Ok((host, rel)) => {
+                    if s.sandbox && (rel.is_empty() || rel == ".") {
+                        err.push_str("rm: refusing to remove workspace root\n")
+                        code = 1
+                        continue
+                    }
+                    let st_res = try std.sys.Fs.stat(host)
+                    match st_res {
+                        .Err(_) => {
+                            if !force {
+                                err.push_str("rm: '$t': no such file or directory\n")
+                                code = 1
+                            }
+                        }
+                        .Ok(st) => {
+                            if st.kind == .Dir {
+                                if !recursive {
+                                    err.push_str("rm: '$t' is a directory (use -r)\n")
+                                    code = 1
+                                } else {
+                                    try {
+                                        std.sys.Fs.remove_tree(host)?
+                                    } catch {
+                                        std.sys.IoError { path, kind } => {
+                                            err.push_str("rm: '$path': $kind\n")
+                                            code = 1
+                                        }
+                                    }
+                                }
+                            } else {
+                                try {
+                                    std.sys.Fs.remove(host)?
+                                } catch {
+                                    std.sys.IoError { path, kind } => {
+                                        err.push_str("rm: '$path': $kind\n")
+                                        code = 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: "", stderr: err.to_str() ?? "" }
+    }
+    if name == "cp" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "cp: blocked in read-only mode\n" }
+        }
+        let recursive = false
+        let pos: Vec<str> = []
+        for i in 1..args.len() {
+            if args[i] == "-r" || args[i] == "-R" || args[i] == "-a" { recursive = true }
+            else { pos.push(args[i].clone()) }
+        }
+        if pos.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "cp: usage: cp [-r] <src> <dst>\n" }
+        }
+        let (src_host, _) = match shell_resolve_path(s, pos[0]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cp: $e\n" }
+        }
+        let (dst_host, _) = match shell_resolve_path(s, pos[1]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cp: $e\n" }
+        }
+        if !recursive {
+            if (try std.sys.Fs.stat(src_host)) is .Ok(st) {
+                if st.kind == .Dir {
+                    return StageResult { code: 1, stdout: "", stderr: "cp: '${pos[0]}' is a directory (use -r)\n" }
+                }
+            }
+        }
+        let final_dst = if (try std.sys.Fs.stat(dst_host)) is .Ok(dst_st) {
+            if dst_st.kind == .Dir {
+                let leaf = std.path.file_name_in(std.path.host_flavor(), src_host) ?? pos[0].clone()
+                std.path.join_in(std.path.host_flavor(), dst_host, leaf)
+            } else {
+                dst_host
+            }
+        } else {
+            dst_host
+        }
+        return match builtin_cp_recursive(src_host, final_dst, 0) {
+            .Ok(_) => StageResult { code: 0, stdout: "", stderr: "" }
+            .Err(e) => StageResult { code: 1, stdout: "", stderr: "$e\n" }
+        }
+    }
+    if name == "mv" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "mv: blocked in read-only mode\n" }
+        }
+        if args.len() < 3 {
+            return StageResult { code: 1, stdout: "", stderr: "mv: usage: mv <src> <dst>\n" }
+        }
+        let (src_host, _) = match shell_resolve_path(s, args[1]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "mv: $e\n" }
+        }
+        let (dst_host, _) = match shell_resolve_path(s, args[2]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "mv: $e\n" }
+        }
+        let final_dst = if (try std.sys.Fs.stat(dst_host)) is .Ok(dst_st) {
+            if dst_st.kind == .Dir {
+                let leaf = std.path.file_name_in(std.path.host_flavor(), src_host) ?? args[1].clone()
+                std.path.join_in(std.path.host_flavor(), dst_host, leaf)
+            } else {
+                dst_host
+            }
+        } else {
+            dst_host
+        }
+        try {
+            std.sys.Fs.rename(src_host, final_dst)?
+        } catch {
+            std.sys.IoError { path, kind } => return StageResult { code: 1, stdout: "", stderr: "mv: '$path': $kind\n" }
+        }
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "stat" {
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            match shell_resolve_path(s, args[i]) {
+                .Err(e) => { err.push_str("stat: $e\n"); code = 1 }
+                .Ok((host, _)) => {
+                    match try std.sys.Fs.stat(host) {
+                        .Ok(st) => {
+                            let kstr = match st.kind {
+                                .File => "file"
+                                .Dir => "directory"
+                                .Symlink => "symlink"
+                                .Other => "other"
+                            }
+                            out.push_str("${args[i]}: $kstr, ${st.len} bytes\n")
+                        }
+                        .Err(_) => {
+                            err.push_str("stat: '${args[i]}': not found\n")
+                            code = 1
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+    }
+    if name == "basename" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "basename: missing operand\n" }
+        }
+        let leaf = std.path.file_name_in(std.path.host_flavor(), args[1]) ?? args[1].clone()
+        let final_name = if args.len() >= 3 && leaf.ends_with(args[2]) && leaf.len() > args[2].len() {
+            let cut = leaf.len() - args[2].len()
+            let head: view str = leaf[0..cut]
+            head.to_owned()
+        } else {
+            leaf
+        }
+        return StageResult { code: 0, stdout: "$final_name\n", stderr: "" }
+    }
+    if name == "dirname" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "dirname: missing operand\n" }
+        }
+        let p = std.path.parent_in(std.path.host_flavor(), args[1]) ?? "."
+        let shown = if p.is_empty() { "." } else { p }
+        return StageResult { code: 0, stdout: "$shown\n", stderr: "" }
+    }
+    if name == "realpath" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "realpath: missing operand\n" }
+        }
+        match shell_resolve_path(s, args[1]) {
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "realpath: $e\n" }
+            .Ok((host, _)) => {
+                let res = std.sys.Fs.resolve(host) ?? host
+                return StageResult { code: 0, stdout: "$res\n", stderr: "" }
+            }
+        }
+    }
+    if name == "host" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "host: usage: host <command...>\n" }
+        }
+        let sb = std.bytes.Bytes.new()
+        for i in 1..args.len() {
+            if i > 1 { sb.push_byte(' ') }
+            sb.push_str(args[i])
+        }
+        return run_host_shell_passthrough(s, extra, sb.to_str() ?? "", timeout_ns)
+    }
+
+    StageResult { code: 127, stdout: "", stderr: "crsh: unknown builtin '$name'\n" }
+}
+
+// ---------------------------------------------------------------------------
+// External Command Execution (Native .exe + Windows .cmd/.bat + Piped Stdin)
+// ---------------------------------------------------------------------------
+
+priv fn win_quote_cmd_arg(a: str) -> str {
+    if !a.contains(" ") && !a.contains("\t") && !a.contains("\"") && !a.contains("&") && !a.contains("|") && !a.contains("<") && !a.contains(">") {
+        return a.clone()
+    }
+    let esc = a.replace("\"", "\"\"")
+    "\"$esc\""
+}
+
+priv fn build_external_command(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> std.sys.Command needs { std.sys.Fs } {
+    let prog = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+
+    let cmd = if std.os.target() is .Windows {
+        let low = std.text.ascii_lower_str(prog)
+        let explicit_batch = low.ends_with(".cmd") || low.ends_with(".bat")
+        if !explicit_batch && (shell_which(s, extra, prog, false) is .Some(bin_path)) {
+            let c = std.sys.command(bin_path)
+            c.args = rest
+            c
+        } else if explicit_batch || (shell_which(s, extra, prog, true) is .Some(_)) {
+            let resolved_prog = if explicit_batch {
+                prog.clone()
+            } else {
+                shell_which(s, extra, prog, true) ?? prog.clone()
+            }
+            let rlow = std.text.ascii_lower_str(resolved_prog)
+            if rlow.ends_with(".cmd") || rlow.ends_with(".bat") {
+                let comspec = shell_get_var(s, extra, "ComSpec") ?? "cmd.exe"
+                let line = std.bytes.Bytes.new()
+                line.push_str(win_quote_cmd_arg(resolved_prog))
+                for a in rest {
+                    line.push_byte(' ')
+                    line.push_str(win_quote_cmd_arg(a))
+                }
+                std.sys.Command.win_shell(comspec, line.to_str() ?? "")
+            } else {
+                let c = std.sys.command(resolved_prog)
+                c.args = rest
+                c
+            }
+        } else {
+            let c = std.sys.command(prog)
+            c.args = rest
+            c
+        }
+    } else {
+        let c = std.sys.command(prog)
+        c.args = rest
+        c
+    }
+
+    cmd.cwd = s.host_cwd()
+    cmd.env = shell_build_child_env(s, extra)
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+priv fn run_external_stage(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    stdin_data: str,
+    has_stdin: bool,
+    inherit_tty: bool,
+    timeout_ns: u64,
+) -> StageResult needs { std.sys.Fs, std.sys.Process } {
+    if s.read_only {
+        return StageResult {
+            code: 1,
+            stdout: "",
+            stderr: "crsh: external command '${args[0]}' blocked in read-only mode\n",
+        }
+    }
+    let cmd = build_external_command(s, extra, args, timeout_ns)
+
+    // Interactive TTY passthrough in standalone REPL (allows live colors + interactive tools like crimson/git/vim)
+    if inherit_tty && !has_stdin {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        match try std.sys.spawn_io(cmd, opts) {
+            .Ok(child) => {
+                match try child.wait() {
+                    .Ok(st) => {
+                        let code = match st {
+                            .Code { code } => code.to_u64()
+                            _ => 1
+                        }
+                        return StageResult { code, stdout: "", stderr: "" }
+                    }
+                    .Err(std.sys.IoError { path, kind }) => return StageResult {
+                        code: 1,
+                        stdout: "",
+                        stderr: "crsh: '$path': $kind\n",
+                    }
+                }
+            }
+            .Err(std.sys.IoError { path, kind }) => return StageResult {
+                code: 127,
+                stdout: "",
+                stderr: "crsh: command not found or failed ('$path'): $kind\n",
+            }
+        }
+    }
+
+    // Piped stdin execution via spawn_io
+    if has_stdin {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        let child = match try std.sys.spawn_io(cmd, opts) {
+            .Ok(c) => c
+            .Err(std.sys.IoError { path, kind }) => return StageResult {
+                code: 127,
+                stdout: "",
+                stderr: "crsh: command not found or failed ('$path'): $kind\n",
+            }
+        }
+        let stdin_err: str = if !stdin_data.is_empty() {
+            let in_buf = std.bytes.Bytes.new()
+            in_buf.push_str(stdin_data)
+            try {
+                child.write_all(in_buf.view_of())?
+                ""
+            } catch {
+                std.sys.IoError { kind, .. } => if kind == .BrokenPipe {
+                    ""
+                } else {
+                    "crsh: stdin write error: $kind\n"
+                }
+            }
+        } else {
+            ""
+        }
+        return match try child.close() {
+            .Ok(out) => {
+                let code = match out.status {
+                    .Code { code } => code.to_u64()
+                    _ => 1
+                }
+                StageResult { code, stdout: out.stdout, stderr: "${stdin_err}${out.stderr}" }
+            }
+            .Err(std.sys.IoError { path, kind }) => StageResult {
+                code: 1,
+                stdout: "",
+                stderr: "${stdin_err}crsh: '$path': $kind\n",
+            }
+        }
+    }
+
+    // Fast captured execution without stdin pipe
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let code = match out.status {
+                .Code { code } => code.to_u64()
+                _ => 1
+            }
+            StageResult { code, stdout: out.stdout, stderr: out.stderr }
+        }
+        .Err(std.sys.IoError { path, kind }) => StageResult {
+            code: 127,
+            stdout: "",
+            stderr: "crsh: command not found or failed ('$path'): $kind\n",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline & List Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn eval_pipeline(
+    mut s: ShellState,
+    pipe: Pipeline,
+    timeout_ns: u64,
+    depth: u64,
+) -> StageResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let stage_count = pipe.stages.len()
+    let prev_out: str = ""
+    let has_prev = false
+    let all_err = std.bytes.Bytes.new()
+    let last_code: u64 = 0
+    let final_out: str = ""
+
+    for si in 0..stage_count {
+        let cmd = pipe.stages[si]
+        let is_last = si + 1 == stage_count
+
+        // Expand inline assignments
+        let extra: Vec<ShellEnvVar> = []
+        for asgn in cmd.assigns {
+            let (val, _) = expand_word_single(mut s, extra, asgn.val, depth, timeout_ns)
+            extra.push(ShellEnvVar { key: asgn.key.clone(), value: val })
+        }
+
+        // Bare variable assignment (`FOO=bar`) updates persistent shell state
+        if cmd.words.is_empty() {
+            for kv in extra {
+                shell_set_var(mut s, kv.key, kv.value)
+            }
+            last_code = 0
+            final_out = ""
+            continue
+        }
+
+        // Expand words + unquoted globs
+        let argv: Vec<str> = []
+        for w in cmd.words {
+            let (expanded, can_glob) = expand_word_single(mut s, extra, w, depth, timeout_ns)
+            if can_glob {
+                let globs = expand_glob_arg(s, expanded)
+                for g in move globs { argv.push(move g) }
+            } else {
+                argv.push(expanded)
+            }
+        }
+
+        // Resolve redirections for this stage
+        let stage_stdin = if has_prev { prev_out.clone() } else { "" }
+        let stage_has_stdin = has_prev
+        let out_file: Option<(str, bool)> = .None
+        let err_file: Option<(str, bool)> = .None
+        let err_to_out = false
+        let redir_err = for r in cmd.redirs {
+            match r.kind {
+                .ErrToOut => { err_to_out = true }
+                .In => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    match read_file_or_err(s, target) {
+                        .Ok(content) => {
+                            stage_stdin = content
+                            stage_has_stdin = true
+                        }
+                        .Err(e) => {
+                            all_err.push_str("crsh: < $e\n")
+                            last_code = 1
+                            break true
+                        }
+                    }
+                }
+                .Out => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, false))
+                }
+                .Append => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, true))
+                }
+                .ErrOut => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    err_file = .Some((target, false))
+                }
+                .ErrAppend => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    err_file = .Some((target, true))
+                }
+                .BothOut => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, false))
+                    err_to_out = true
+                }
+                .BothAppend => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, true))
+                    err_to_out = true
+                }
+            }
+        } else {
+            false
+        }
+        if redir_err {
+            final_out = ""
+            break
+        }
+
+        let inherit_tty = s.interactive_inherit && stage_count == 1 && cmd.redirs.is_empty() && depth == 0
+        let res = if depth < 6u64 && (shell_get_alias(s, argv[0]) is .Some(alias_val)) {
+            let ab = std.bytes.Bytes.new()
+            ab.push_str(alias_val)
+            for ai in 1..argv.len() {
+                ab.push_byte(' ')
+                if argv[ai].contains(" ") {
+                    ab.push_byte('"')
+                    ab.push_str(argv[ai].replace("\"", "\\\""))
+                    ab.push_byte('"')
+                } else {
+                    ab.push_str(argv[ai])
+                }
+            }
+            let r = shell_eval_depth(mut s, ab.to_str() ?? alias_val, timeout_ns, depth + 1u64)
+            StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr }
+        } else if depth < 8u64 && (shell_get_func(s, argv[0]) is .Some(fn_body)) {
+            let saved_pos = s.pos_args.clone()
+            let call_pos: Vec<str> = []
+            for ai in 1..argv.len() { call_pos.push(argv[ai].clone()) }
+            s.pos_args = call_pos
+            let r = shell_eval_depth(mut s, fn_body, timeout_ns, depth + 1u64)
+            s.pos_args = saved_pos
+            StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr }
+        } else if is_power_shell_builtin(argv[0]) {
+            match run_power_shell_builtin(mut s, extra, argv, stage_stdin, timeout_ns, depth) {
+                .Some(pr) => pr
+                .None => run_shell_builtin(mut s, extra, argv, stage_stdin, timeout_ns)
+            }
+        } else if is_shell_builtin(argv[0]) {
+            run_shell_builtin(mut s, extra, argv, stage_stdin, timeout_ns)
+        } else {
+            run_external_stage(s, extra, argv, stage_stdin, stage_has_stdin, inherit_tty, timeout_ns)
+        }
+
+        last_code = res.code
+        let st_out = res.stdout
+        let st_err = res.stderr
+
+        if err_to_out && !st_err.is_empty() {
+            st_out = "${st_out}${st_err}"
+            st_err = ""
+        }
+
+        if err_file is .Some((epath, eapp)) {
+            if write_file_mode(s, epath, st_err, eapp) is .Err(e) {
+                all_err.push_str("crsh: 2> $e\n")
+                last_code = 1
+            }
+            st_err = ""
+        }
+        if !st_err.is_empty() {
+            all_err.push_str(st_err)
+        }
+
+        if out_file is .Some((opath, oapp)) {
+            if write_file_mode(s, opath, st_out, oapp) is .Err(e) {
+                all_err.push_str("crsh: > $e\n")
+                last_code = 1
+            }
+            st_out = ""
+        }
+
+        if is_last {
+            final_out = st_out
+        } else {
+            prev_out = st_out
+            has_prev = true
+        }
+
+        if s.exit_requested { break }
+    }
+
+    let final_code = if pipe.negate {
+        if last_code == 0 { 1 } else { 0 }
+    } else {
+        last_code
+    }
+    StageResult {
+        code: final_code,
+        stdout: final_out,
+        stderr: all_err.to_str() ?? "",
+    }
+}
+
+priv fn shell_eval_pipeline_chunk(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let trimmed = script.trim()
+    if trimmed.is_empty() {
+        return ShellResult {
+            ok: true,
+            exit_code: s.last_status,
+            stdout: "",
+            stderr: "",
+            elapsed_ms: 0,
+            exit_requested: false,
+        }
+    }
+
+    let tokens = match lex_shell(script) {
+        .Ok(t) => t
+        .Err(err) => {
+            s.last_status = 2
+            return ShellResult {
+                ok: false,
+                exit_code: 2,
+                stdout: "",
+                stderr: "crsh: $err\n",
+                elapsed_ms: 0,
+                exit_requested: false,
+            }
+        }
+    }
+    let items = match parse_shell(tokens) {
+        .Ok(it) => it
+        .Err(err) => {
+            s.last_status = 2
+            return ShellResult {
+                ok: false,
+                exit_code: 2,
+                stdout: "",
+                stderr: "crsh: $err\n",
+                elapsed_ms: 0,
+                exit_requested: false,
+            }
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let out_acc = std.bytes.Bytes.new()
+    let err_acc = std.bytes.Bytes.new()
+
+    for item in items {
+        let should_run = match item.op_before {
+            .Seq => true
+            .And => s.last_status == 0
+            .Or => s.last_status != 0
+        }
+        if !should_run { continue }
+
+        let res = eval_pipeline(mut s, item.pipeline, timeout_ns, depth)
+        s.last_status = res.code
+        if !res.stdout.is_empty() { out_acc.push_str(res.stdout) }
+        if !res.stderr.is_empty() { err_acc.push_str(res.stderr) }
+        if s.exit_requested { break }
+    }
+
+    let dt_ns = std.perf.now_ns() - t0
+    ShellResult {
+        ok: s.last_status == 0,
+        exit_code: s.last_status,
+        stdout: out_acc.to_str() ?? "",
+        stderr: err_acc.to_str() ?? "",
+        elapsed_ms: dt_ns / 1_000_000u64,
+        exit_requested: s.exit_requested,
+    }
+}
+
+priv fn shell_eval_depth(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    if script_needs_block_evaluator(script) {
+        eval_structured_shell_blocks(mut s, script, timeout_ns, depth)
+    } else {
+        shell_eval_pipeline_chunk(mut s, script, timeout_ns, depth)
+    }
+}
+
+/// Evaluates a full shell script (control flow, functions, aliases, arithmetic, pipelines,
+/// redirects, vars, globs, Pure-Blood PowerShell-replacing built-ins, external commands).
+pub fn shell_eval(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let trimmed = script.trim()
+    if !trimmed.is_empty() {
+        s.history.push(trimmed)
+    }
+    shell_eval_depth(mut s, script, timeout_ns, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Standalone & Subcommand Interactive REPL (`crimson sh` / `crsh`)
+// ---------------------------------------------------------------------------
+
+priv fn shell_write_out(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        err => std.sys.Stdio.eprintln("crsh: stdout error: $err")
+    }
+}
+
+priv fn shell_write_err(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    try {
+        std.sys.Stdio.write_err_bytes(b.view_of())?
+    } catch {
+        err => std.sys.Stdio.eprintln("crsh: stderr error: $err")
+    }
+}
+
+priv fn read_stdin_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        // Check if pending buffer already holds a newline
+        let view = pending.view_of()
+        for i in 0..view.len() {
+            if view[i] == '\n' {
+                let line_len = if i > 0 && view[i - 1] == '\r' { i - 1 } else { i }
+                let line_buf = std.bytes.Bytes.new()
+                if line_len > 0 { line_buf.push_bytes(view[0..line_len]) }
+                let rem = std.bytes.Bytes.new()
+                if i + 1 < view.len() { rem.push_bytes(view[(i + 1)..]) }
+                pending = rem
+                return .Some(line_buf.to_str() ?? "")
+            }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk) ?? 0
+        if n == 0 {
+            if pending.is_empty() {
+                return .None
+            }
+            let tail = pending.to_str() ?? ""
+            pending = std.bytes.Bytes.new()
+            return .Some(tail)
+        }
+        pending.push_bytes(chunk.view_of())
+    }
+}
+
+priv fn format_repl_prompt(s: ShellState, is_tty: bool) -> str needs { std.sys.Process } {
+    let cwd = s.display_cwd()
+    let branch = detect_git_branch(s.host_cwd())
+    if !is_tty {
+        let br = if branch.is_empty() { "" } else { " ($branch)" }
+        return "crsh $cwd$br> "
+    }
+    let br_ansi = if branch.is_empty() { "" } else { " \x1b[35m($branch)\x1b[0m" }
+    let err_ansi = if s.last_status == 0 { "" } else { " \x1b[1;31m[${s.last_status}]\x1b[0m" }
+    let leaf = std.path.file_name_in(std.path.host_flavor(), cwd) ?? cwd
+    let osc_title = "\x1b]0;crsh: $leaf\x07"
+    "$osc_title\x1b[1;31m◆ crsh\x1b[0m \x1b[36m$cwd\x1b[0m$br_ansi$err_ansi \x1b[1;31m❯\x1b[0m "
+}
+
+/// Runs the interactive Crimson Shell REPL (or `-c <script>` / script file / `install-shell`) on stdio.
+pub fn run_shell_cli(args: Vec<str>, default_sandbox: bool) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    http.Client,
+    terminal.HostSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let sandbox = default_sandbox
+    let workspace = ""
+    let inline_cmd = ""
+    let script_file = ""
+    let want_install = false
+    let want_uninstall = false
+    let i: u64 = 0
+
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            shell_write_out("Crimson Shell (crsh) 1.0 — 100% Pure-Blood PowerShell Replacement\n\nUsage:\n  crsh [options] [script.crsh]\n  crsh -c \"<command>\"\n  crsh install-shell      Register crsh as Windows Terminal default profile + ~/.crshrc\n  crsh uninstall-shell    Restore Windows PowerShell as Windows Terminal default profile\n  crimson sh [options] [-c \"<command>\"]\n\nOptions:\n  -c <script>             Execute command string and exit\n  --sandbox               Enforce workspace directory sandboxing\n  --workspace <dir>       Starting working directory (default: current dir)\n  --repl                  Interactive raw-mode REPL on current stdio\n  -v, --version           Print version\n  -h, --help              Print this help\n\n")
+            shell_write_out(builtin_help_text())
+            return 0u8
+        } else if a == "-v" || a == "--version" {
+            shell_write_out("crsh 1.0.0 (Crimson Pure-Blood PowerShell Replacement)\n")
+            return 0u8
+        } else if a == "install-shell" || a == "--install-default" {
+            want_install = true
+        } else if a == "uninstall-shell" || a == "--uninstall-default" {
+            want_uninstall = true
+        } else if a == "--sandbox" {
+            sandbox = true
+        } else if a == "--repl" {
+            sandbox = sandbox
+        } else if a == "--workspace" && i + 1 < args.len() {
+            i += 1
+            workspace = args[i].clone()
+        } else if a == "-c" && i + 1 < args.len() {
+            i += 1
+            inline_cmd = args[i].clone()
+        } else if !a.starts_with("-") && script_file.is_empty() {
+            script_file = a.clone()
+        }
+        i += 1
+    }
+
+    let start_dir = if !workspace.is_empty() {
+        workspace
+    } else {
+        std.sys.Fs.resolve(".") ?? "."
+    }
+    let state = if sandbox {
+        ShellState.new_sandboxed(start_dir)
+    } else {
+        ShellState.new_host(start_dir)
+    }
+    state.load_host_env()
+
+    if want_install {
+        return match install_crsh_as_windows_default(state) {
+            .Ok(msg) => { shell_write_out(msg); 0u8 }
+            .Err(e) => { shell_write_err("crsh install-shell: $e\n"); 1u8 }
+        }
+    }
+    if want_uninstall {
+        return match uninstall_crsh_windows_default(state) {
+            .Ok(msg) => { shell_write_out(msg); 0u8 }
+            .Err(e) => { shell_write_err("crsh uninstall-shell: $e\n"); 1u8 }
+        }
+    }
+
+    // Non-interactive `-c "<script>"`
+    if !inline_cmd.is_empty() {
+        let res = shell_eval(mut state, inline_cmd, 0)
+        shell_write_out(res.stdout)
+        shell_write_err(res.stderr)
+        return (res.exit_code % 256u64).to_u8()
+    }
+
+    // Script file execution `crsh path/to/script.crsh`
+    if !script_file.is_empty() {
+        let content = try {
+            std.sys.Fs.read_text(script_file)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                shell_write_err("crsh: cannot read '$path': $kind\n")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                shell_write_err("crsh: '$script_file' is not valid UTF-8\n")
+                return 1u8
+            }
+        }
+        let res = shell_eval(mut state, content, 0)
+        shell_write_out(res.stdout)
+        shell_write_err(res.stderr)
+        return (res.exit_code % 256u64).to_u8()
+    }
+
+    // Interactive REPL: load ~/.crshrc and ~/.crsh_history
+    if !sandbox && !state.home_dir.is_empty() && state.home_dir != "." {
+        state.history = load_shell_history_file(state.home_dir)
+        let rc_path = std.path.join_in(std.path.host_flavor(), state.home_dir, ".crshrc")
+        let rc_src = std.sys.Fs.read_text(rc_path) ?? ""
+        if !rc_src.trim().is_empty() {
+            let rc_res = shell_eval_depth(mut state, rc_src, 0, 0)
+            if !rc_res.stderr.is_empty() { shell_write_err(rc_res.stderr) }
+        }
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(1)
+    let interactive_tty = is_tty && std.sys.Stdio.is_tty(0)
+    state.interactive_inherit = interactive_tty
+    if is_tty {
+        shell_write_out("\x1b[1;31m◆ Crimson Shell (crsh)\x1b[0m \x1b[90mv1.0 • 100% Pure-Blood PowerShell Replacement • Tab complete • Ctrl+R search • 'help'\x1b[0m\n")
+    }
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let prompt = format_repl_prompt(state, is_tty)
+        let line_opt: Option<str> = if interactive_tty {
+            match shell_readline_interactive(state, prompt) {
+                .Line { text } => .Some(text)
+                .Cancelled => continue
+                .Eof => .None
+            }
+        } else {
+            shell_write_out(prompt)
+            read_stdin_line(mut pending)
+        }
+        let .Some(line) = line_opt else {
+            if is_tty && !interactive_tty { shell_write_out("\n") }
+            break
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let res = shell_eval(mut state, trimmed, 0)
+        if !sandbox { save_shell_history_file(state.home_dir, state.history) }
+        shell_write_out(res.stdout)
+        shell_write_err(res.stderr)
+        if state.exit_requested {
+            return state.exit_code
+        }
+    }
+    (state.last_status % 256u64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Headless Unit Tests (100% deterministic on MemFs, zero real host calls)
+// ---------------------------------------------------------------------------
+
+test "crimson shell lexer parser pipes redirects vars globs and builtins" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/a.blood", "fn alpha() {}\nfn beta() {}\n")?
+        std.sys.write_text("src/b.blood", "fn gamma() {}\nfn alpha_two() {}\n")?
+        std.sys.write_text("notes.txt", "cherry\napple\nbanana\napple\n")?
+
+        let sh = ShellState.new_sandboxed(".")
+
+        // Variables, quoting, && / || chaining
+        let r1 = shell_eval(mut sh, r#"NAME=Crimson; echo "hello $NAME" && echo 'raw $NAME'"#, 5_000_000_000)
+        assert r1.ok
+        assert r1.stdout == "hello Crimson\nraw $$NAME\n"
+
+        // Short-circuit && and ||
+        let r2 = shell_eval(mut sh, "false && echo nope || echo recovered", 5_000_000_000)
+        assert r2.ok
+        assert r2.stdout == "recovered\n"
+
+        // Pipelines across built-ins (sort -u | head -n 2 | wc -l)
+        let r3 = shell_eval(mut sh, "cat notes.txt | sort -u | head -n 2", 5_000_000_000)
+        assert r3.ok
+        assert r3.stdout == "apple\nbanana\n"
+
+        // Wildcard globbing + grep -n + wc -l
+        let r4 = shell_eval(mut sh, "cd src && grep -n alpha *.blood | wc -l", 5_000_000_000)
+        assert r4.ok
+        assert r4.stdout.trim() == "2"
+        assert sh.cwd == "src"
+
+        // Persistent cd and sandbox escape rejection
+        let r_esc = shell_eval(mut sh, "cd ../..", 5_000_000_000)
+        assert !r_esc.ok
+        assert r_esc.stderr.contains("escapes workspace root")
+
+        // cd - returns to workspace root
+        let r_back = shell_eval(mut sh, "cd - && pwd", 5_000_000_000)
+        assert r_back.ok
+        assert sh.cwd == ""
+
+        // Redirections > and >> and < and command substitution $(...)
+        let r_redir = shell_eval(mut sh, r#"echo line1 > out.txt && echo line2 >> out.txt && COUNT=$(wc -l < out.txt) && echo "lines=$COUNT""#, 5_000_000_000)
+        assert r_redir.ok
+        assert r_redir.stdout.trim() == "lines=2"
+
+        // File ops: mkdir, cp, mv, test, rm
+        let r_fs = shell_eval(mut sh, "mkdir -p tmp/sub && cp out.txt tmp/sub/copy.txt && test -f tmp/sub/copy.txt && mv tmp/sub/copy.txt tmp/moved.txt && rm -rf tmp && ! test -e tmp", 5_000_000_000)
+        assert r_fs.ok
+
+        // tr character range expansion
+        let r_tr = shell_eval(mut sh, "echo hello | tr a-z A-Z", 5_000_000_000)
+        assert r_tr.ok
+        assert r_tr.stdout == "HELLO\n"
+
+        // Read-only mode blocks mutations cleanly while allowing reads
+        sh.read_only = true
+        let r_ro_read = shell_eval(mut sh, "cat out.txt | head -n 1", 5_000_000_000)
+        assert r_ro_read.ok
+        assert r_ro_read.stdout == "line1\n"
+        let r_ro_write = shell_eval(mut sh, "echo nope > blocked.txt", 5_000_000_000)
+        assert !r_ro_write.ok
+        assert r_ro_write.stderr.contains("read-only")
+    }
+}

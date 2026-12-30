@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Crimson: an OpenCode-style coding agent written 100% in Blood</title>
-  <meta name="description" content="An OpenCode-style AI coding agent TUI written 100% in Blood. Zero garbage collector, automatic browser OAuth 2.0 PKCE, 10 sandboxed tools, syntax highlighting, inline diffs, and local SQLite sessions.">
+  <title>Crimson v0.3.0: GPU Terminal, AI Coding Agent, Blood Code Mode &amp; crsh Shell — 100% in Blood</title>
+  <meta name="description" content="A 100% pure-Blood standalone GPU terminal, Pi-core AI coding agent, universal Blood Code Mode framework with 2-tool stdio MCP server, and PowerShell-replacing crsh shell.">
   <meta name="theme-color" content="#0a0a0a">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -38,9 +38,11 @@
           </div>
 
           <nav class="bs-corner" aria-label="Quick links">
-            <a href="#tui" class="bs-corner-btn bs-corner-link">tui</a>
+            <a href="#tui" class="bs-corner-btn bs-corner-link">desktop</a>
             <span class="bs-corner-rule" aria-hidden="true"></span>
-            <a href="#oauth" class="bs-corner-btn bs-corner-link">oauth</a>
+            <a href="#codemode" class="bs-corner-btn bs-corner-link">code mode</a>
+            <span class="bs-corner-rule" aria-hidden="true"></span>
+            <a href="#crsh" class="bs-corner-btn bs-corner-link">crsh</a>
             <span class="bs-corner-rule" aria-hidden="true"></span>
             <a href="#tools" class="bs-corner-btn bs-corner-link">tools</a>
             <span class="bs-corner-rule" aria-hidden="true"></span>
@@ -50,7 +52,7 @@
               github<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
             </a>
             <span class="bs-corner-rule" aria-hidden="true"></span>
-            <span class="bs-corner-ver">v0.2.0</span>
+            <span class="bs-corner-ver">v0.3.0</span>
           </nav>
 
           <!-- Centered Blood-style masthead lockup -->
@@ -63,13 +65,14 @@
               </button>
               <span class="bs-lockup-word">CRIMSON</span>
             </div>
-            <h1 class="bs-sr-only">Crimson: an OpenCode-style AI coding agent written 100% in Blood</h1>
+            <h1 class="bs-sr-only">Crimson v0.3.0: GPU terminal, AI coding agent, Blood Code Mode, and crsh shell written 100% in Blood</h1>
 
             <div class="bs-hero-sub">
               <p class="bs-hero-lead">
-                An OpenCode-style AI coding agent TUI written <mark class="bs-mark">100% in Blood</mark>.
-                Single native executable with no garbage collector, automatic browser OAuth 2.0 PKCE sign-in,
-                live SSE streaming, 10 sandboxed tools, syntax highlighting, inline diffs, and local SQLite sessions.
+                A standalone GPU terminal, Pi-core AI coding agent, universal <mark class="bs-mark">Blood Code Mode</mark> framework,
+                and PowerShell-replacing <code>crsh</code> shell — written <mark class="bs-mark">100% in Blood</mark>.
+                Zero garbage collector, zero Node/Python/PowerShell runtime, multi-CLI orchestration (OpenCode, Antigravity, Muse, ChatGPT),
+                native Anthropic/OpenAI/Gemini streaming, and a 2-tool stdio MCP server.
               </p>
 
               <!-- Exact blood-lang.org inline install strip -->
@@ -77,12 +80,12 @@
                 <div class="bs-tabs" role="tablist" aria-label="Install platform">
                   <button type="button" class="bs-install-tab" data-install="win" data-current>Windows<span class="bs-install-line"></span></button>
                   <button type="button" class="bs-install-tab" data-install="unix">macOS / Linux<span class="bs-install-line"></span></button>
-                  <button type="button" class="bs-install-tab" data-install="oauth">OAuth CLI<span class="bs-install-line"></span></button>
-                  <button type="button" class="bs-install-tab" data-install="local">Local Ollama<span class="bs-install-line"></span></button>
+                  <button type="button" class="bs-install-tab" data-install="codemode">Blood Code Mode<span class="bs-install-line"></span></button>
+                  <button type="button" class="bs-install-tab" data-install="crsh">crsh Shell<span class="bs-install-line"></span></button>
                   <a href="https://blood-lang.org/" target="_blank" rel="noopener">blood-lang.org<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg></a>
                 </div>
                 <div class="bs-command" id="bs-install-cmd" tabindex="0" role="button" title="Click to copy command">
-                  <code id="bs-install-text">git clone https://github.com/velumix/crimson &amp;&amp; cd crimson &amp;&amp; blood build crimson.main -o crimson.exe &amp;&amp; .\crimson.exe</code>
+                  <code id="bs-install-text">git clone https://github.com/velumix/crimson &amp;&amp; cd crimson &amp;&amp; blood build --release -o crimson.exe &amp;&amp; .\crimson.exe</code>
                   <span class="bs-copy" id="bs-install-copy">copy</span>
                 </div>
               </div>
@@ -90,48 +93,49 @@
           </div>
         </header>
 
-        <!-- Band 1: Live TUI -->
+        <!-- Band 1: Standalone GPU Desktop & TUI -->
         <section id="tui" class="bs-band bs-band-first">
           <div class="bs-rail">
-            <h2>native terminal ui</h2>
+            <h2>native gpu terminal &amp; pi harness</h2>
             <p>
-              Built on Blood's declarative <code>tui</code> and <code>terminal</code> packages—Win32 Console directly
-              on Windows and raw TTY on macOS/Linux. Zero C shims, zero Node/Bun overhead, <code>syntax</code>-lexed
-              code blocks, colorized inline diffs, collapsible thinking traces, and a multi-line composer.
+              Crimson opens its own Win32/D3D11 native window (<code>desktop.blood</code> via <code>pkg/ui</code> +
+              <code>pkg/ui.terminal</code> + <code>pkg/pty</code>) with <code>◆ Crimson</code> agent tabs,
+              <code>❯ crsh</code> shell tabs, and side-by-side Split View — zero PowerShell or Windows Terminal host.
             </p>
             <p>
-              Switch the tabs on the right to inspect live streaming, automatic startup OAuth, interactive
-              <code>ASK</code> tool approvals, and the fuzzy <code>Ctrl+K</code> palette.
+              Inside, Crimson runs a 100% pure-Blood Pi-core harness: branching SQLite <code>/tree</code> &amp;
+              <code>/fork</code> sessions, <code>SKILL.md</code> skills, prompt templates, durable task DAGs, 5 themes,
+              and OpenCode-first multi-CLI onboarding.
             </p>
-            <a class="bs-rail-link" href="https://github.com/velumix/crimson/blob/main/ui.blood" target="_blank" rel="noopener">
-              read ui.blood<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
+            <a class="bs-rail-link" href="https://github.com/velumix/crimson/blob/main/desktop.blood" target="_blank" rel="noopener">
+              read desktop.blood<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
             </a>
           </div>
 
           <div class="bs-body">
             <div class="bs-charts-head">
               <div class="bs-chart-tabs" role="tablist" aria-label="TUI views">
-                <button type="button" class="tui-tab" data-tab="chat" data-current>chat &amp; diff<span class="bs-tab-line"></span></button>
-                <button type="button" class="tui-tab" data-tab="oauth">auto oauth<span class="bs-tab-line"></span></button>
+                <button type="button" class="tui-tab" data-tab="chat" data-current>code mode &amp; diff<span class="bs-tab-line"></span></button>
+                <button type="button" class="tui-tab" data-tab="setup">opencode setup<span class="bs-tab-line"></span></button>
                 <button type="button" class="tui-tab" data-tab="approval">ask approval<span class="bs-tab-line"></span></button>
                 <button type="button" class="tui-tab" data-tab="palette">ctrl+k palette<span class="bs-tab-line"></span></button>
               </div>
-              <span class="bs-rival-tag">pkg/tui · pkg/terminal · pkg/syntax</span>
+              <span class="bs-rival-tag">pkg/ui · pkg/pty · pkg/tui · pkg/syntax</span>
             </div>
 
             <div class="term-frame">
               <div class="term-top">
                 <div class="term-top-l">
                   <span class="t-red t-bold">◆ CRIMSON</span>
-                  <span class="t-white">Refactor auth middleware</span>
+                  <span class="t-white">Universal Blood Code Mode</span>
                   <span class="t-slate">⎇ main</span>
                 </div>
                 <div class="term-top-r">
                   <span class="t-stamp-red">BUILD</span>
-                  <span class="t-stamp-dim">AUTO</span>
-                  <span class="t-dim">openrouter/claude-sonnet-4</span>
-                  <span class="t-dim">1.4k tok</span>
-                  <span class="t-red">● streaming</span>
+                  <span class="t-stamp-dim">CODE</span>
+                  <span class="t-stamp-dim">CRSH</span>
+                  <span class="t-dim">opencode/big-pickle</span>
+                  <span class="t-red">● ready</span>
                 </div>
               </div>
 
@@ -139,49 +143,48 @@
                 <div class="term-side">
                   <div class="term-new">+ New Session</div>
                   <div class="term-side-h">SESSIONS (3)</div>
-                  <div class="term-sess is-active">▸ Refactor auth middleware</div>
-                  <div class="term-sess">  Debug SQLite migration</div>
-                  <div class="term-sess">  Write regex tests</div>
+                  <div class="term-sess is-active">▸ Universal Blood Code Mode</div>
+                  <div class="term-sess">  Fork: Durable DAG Audit</div>
+                  <div class="term-sess">  crsh v1.0 Readline</div>
                   <div class="term-side-foot">
                     <div>dir: .</div>
-                    <div>files: 16 · tools: 10</div>
-                    <div class="t-warm">auth: openrouter (oauth)</div>
+                    <div>files: 23 · shell: CRSH</div>
+                    <div class="t-warm">cli: opencode (ready)</div>
                   </div>
                 </div>
 
                 <div class="term-stage">
-                  <!-- Chat & Diff -->
+                  <!-- Blood Code Mode & Diff -->
                   <div class="tui-pane is-active" id="pane-chat">
                     <div class="t-msg t-msg-user">
                       <div class="t-role t-red">YOU</div>
-                      <div>Tighten token expiry checks in <span class="t-warm">@auth.blood</span> and run tests.</div>
-                    </div>
-                    <div class="t-msg t-msg-think">
-                      <div class="t-role t-dim">◈ THINKING</div>
-                      <div class="t-dim t-italic">Inspecting ensure_fresh_config_auth in auth.blood to verify the 60s refresh window...</div>
+                      <div>Use Blood Code Mode to inspect <span class="t-warm">*.blood</span> files and verify all 4 CLIs.</div>
                     </div>
                     <div class="t-msg t-msg-tool">
-                      <div class="t-role t-slate">⚙ edit_file</div>
-                      <div class="t-dim">✓ edit_file(auth.blood) (1 replacement)</div>
-                      <div class="t-diff-hunk">@@ -762,5 +762,5 @@</div>
-                      <div class="t-diff-del">-    if now_s &lt; prof.expires_at_s {</div>
-                      <div class="t-diff-add">+    if prof.expires_at_s == 0 || now_s + 60 &lt; prof.expires_at_s {</div>
+                      <div class="t-role t-slate">⚙ run_blood</div>
+                      <div class="t-dim">✓ run_blood ok (2 calls: cli_list, glob_files, 1279ms)</div>
+                      <div class="t-diff-add">+ cli_list: cli_list -&gt; 4/4 installed (opencode, agy, muse, codex)</div>
+                      <div class="t-diff-add">+ fs_glob: glob_files('*.blood') -&gt; 23 files</div>
                     </div>
                     <div class="t-msg t-msg-asst">
                       <div class="t-role t-dim">CRIMSON</div>
-                      <div>Updated the refresh buffer and verified with <code>blood test</code>:</div>
-                      <pre class="t-code"><span class="tk-k">pub fn</span> <span class="tk-f">ensure_fresh_config_auth</span>(<span class="tk-k">mut</span> cfg: <span class="tk-t">Config</span>) -&gt; <span class="tk-t">Result</span>&lt;<span class="tk-t">bool</span>, <span class="tk-t">str</span>&gt;</pre>
+                      <div>Executed inside <code>caps: [.Net, .Stdio, .Env]</code> sandbox — zero raw MCP schema bloat:</div>
+                      <pre class="t-code"><span class="tk-k">let</span> clis = <span class="tk-f">cli_list</span>(); <span class="tk-k">let</span> files = <span class="tk-f">fs_glob</span>(<span class="tk-s">"*.blood"</span>, <span class="tk-s">"."</span>)</pre>
                     </div>
                   </div>
 
-                  <!-- Auto OAuth -->
-                  <div class="tui-pane" id="pane-oauth">
+                  <!-- OpenCode-first Onboarding -->
+                  <div class="tui-pane" id="pane-setup">
                     <div class="t-modal">
-                      <div class="t-modal-h t-red">OAuth Sign-In: openrouter (Esc to cancel)</div>
-                      <div class="t-white">Waiting for browser OAuth callback on http://127.0.0.1:54192/callback...</div>
-                      <div class="t-dim">Browser opened automatically (RFC 7636 PKCE S256):</div>
-                      <div class="t-modal-url">https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A54192%2Fcallback&amp;code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&amp;code_challenge_method=S256</div>
-                      <div class="t-dim t-italic">Waiting for browser sign-in... Press Esc to skip (use local Ollama or /login later).</div>
+                      <div class="t-modal-h t-red">◆ Crimson Setup &amp; Onboarding — Step 1: OpenCode First</div>
+                      <div class="t-white">Detected AI CLIs on this PC (zero extra API keys needed):</div>
+                      <div class="t-modal-url">
+                        [✓] OpenCode (opencode) — Step 1 primary setup &amp; coding agent<br>
+                        [✓] Antigravity (agy) — Google Antigravity agent CLI<br>
+                        [✓] Muse (muse) — Meta Muse coding agent CLI<br>
+                        [✓] ChatGPT (codex) — OpenAI Codex CLI
+                      </div>
+                      <div class="t-dim t-italic">Switch anytime: /cli opencode | /cli antigravity | /cli muse | /cli chatgpt</div>
                     </div>
                   </div>
 
@@ -189,8 +192,8 @@
                   <div class="tui-pane" id="pane-approval">
                     <div class="t-modal">
                       <div class="t-modal-h t-warm">Approve Mutating Tool?</div>
-                      <div class="t-red">Tool: run_command</div>
-                      <div class="t-modal-url t-white">command: blood test &amp;&amp; blood lint</div>
+                      <div class="t-red">Tool: run_blood</div>
+                      <div class="t-modal-url t-white">shell("blood check &amp;&amp; blood test") // sandboxed [.Net, .Stdio, .Env]</div>
                       <div class="t-modal-actions">
                         <span class="t-stamp-red">[Y] Approve</span>
                         <span class="t-stamp-dim">[N] Deny</span>
@@ -202,101 +205,154 @@
                   <div class="tui-pane" id="pane-palette">
                     <div class="t-modal">
                       <div class="t-modal-h t-red">Command Palette (Esc to close)</div>
-                      <div class="t-modal-url t-white">oauth<span class="t-cursor">▍</span></div>
-                      <div class="t-pal-row is-sel"><span>▸ Sign in with OAuth: OpenRouter</span><span class="t-dim">/login openrouter</span></div>
-                      <div class="t-pal-row"><span>  Sign in with OAuth: Google Gemini</span><span class="t-dim">/login google</span></div>
-                      <div class="t-pal-row"><span>  Show OAuth account status</span><span class="t-dim">/auth</span></div>
-                      <div class="t-pal-row"><span>  Sign out (OAuth logout)</span><span class="t-dim">/logout</span></div>
+                      <div class="t-modal-url t-white">code<span class="t-cursor">▍</span></div>
+                      <div class="t-pal-row is-sel"><span>▸ Sync MCP servers -&gt; Blood Code Mode SDK</span><span class="t-dim">/codemode sync</span></div>
+                      <div class="t-pal-row"><span>  Show Blood Code Mode SDK docs</span><span class="t-dim">/sdk</span></div>
+                      <div class="t-pal-row"><span>  Setup &amp; Onboarding Wizard (OpenCode first)</span><span class="t-dim">/setup</span></div>
+                      <div class="t-pal-row"><span>  Session Branch Tree (switch branch)</span><span class="t-dim">/tree</span></div>
                     </div>
                   </div>
 
                   <div class="term-input">
-                    Ask Crimson... (@file to attach, Shift+Enter newline, Enter send, /help)<span class="t-cursor">▍</span>
+                    Ask Crimson... (/blood &lt;code&gt;, !cmd for crsh, @file, Shift+Enter newline, /help)<span class="t-cursor">▍</span>
                   </div>
                 </div>
               </div>
 
               <div class="term-foot">
                 <span>Tab Mode · Ctrl+P @File · Ctrl+K Cmds · Ctrl+A Approve · Ctrl+O Think · Ctrl+T Tools · Esc Stop</span>
-                <span>4 msgs | 1.4k tok</span>
+                <span>3 msgs | 0.00</span>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- Band 2: Automatic Browser OAuth 2.0 -->
-        <section id="oauth" class="bs-band">
+        <!-- Band 2: Universal Blood Code Mode & 2-Tool MCP Server -->
+        <section id="codemode" class="bs-band">
           <div class="bs-rail">
-            <h2>automatic browser oauth</h2>
+            <h2>universal blood code mode</h2>
             <p>
-              Launch <code>crimson</code> with no credentials and it binds <code>127.0.0.1:0</code>, computes an
-              RFC 7636 PKCE <code>S256</code> challenge via <code>std.crypto.sha256</code>, and opens your browser
-              automatically.
+              Stop flooding prompts with raw MCP JSON schemas. Crimson compiles agent-authored Blood scripts inside a
+              statically verified sandbox (<code>caps: [.Net, .Stdio, .Env]</code> — zero direct filesystem, process, or
+              FFI access) wired to an ephemeral loopback bridge (<code>127.0.0.1:0</code> + 128-bit CSPRNG token).
             </p>
             <p>
-              Credentials persist in <code>.crimson/auth.json</code>, and expired OAuth Bearer tokens refresh
-              transparently via <code>grant_type=refresh_token</code> before every request. Also supports
-              RFC 8628 Device Flow.
+              Works natively across all HTTP APIs, all 4 local CLI backends (<code>&lt;run_blood&gt;</code> multi-turn
+              loop), direct TUI <code>/blood</code>, stdin <code>crimson codemode run -</code>, <code>--mode rpc</code>,
+              and Crimson's own 2-tool stdio MCP server (<code>crimson mcp-serve</code>).
             </p>
-            <a class="bs-rail-link" href="./oauth.md">
-              oauth guide<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
+            <a class="bs-rail-link" href="./codemode.md">
+              code mode &amp; mcp guide<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
             </a>
           </div>
 
           <div class="bs-body">
             <div class="home-source">
-              <div class="source-row"><span class="tk-c">// auth.blood — verified against RFC 7636 Appendix B test vector</span></div>
-              <div class="source-row"><span class="tk-k">pub fn</span> <span class="tk-f">pkce_challenge_s256</span>(verifier: <span class="tk-t">str</span>) -&gt; <span class="tk-t">str</span> {</div>
-              <div class="source-row">    <span class="tk-k">let</span> digest = std.crypto.<span class="tk-f">sha256</span>(bytes.<span class="tk-f">view_of</span>()) <span class="source-note">← pure Blood SHA-256</span></div>
-              <div class="source-row">    <span class="tk-f">base64url_encode</span>(digest) <span class="source-note">← unpadded RFC 4648 §5</span></div>
-              <div class="source-row">}</div>
+              <div class="source-row"><span class="tk-c">// .crimson/codemode/package.blood — compiler-enforced sandbox</span></div>
+              <div class="source-row"><span class="tk-k">Package</span> { name: <span class="tk-s">"codemode"</span>, entry: <span class="tk-s">"codemode.main"</span>, caps: [.Net, .Stdio, .Env] } <span class="source-note">← zero .Fs / .Process / FFI</span></div>
               <div class="source-row">&nbsp;</div>
-              <div class="source-row"><span class="tk-k">let</span> listener = std.sys.Net.<span class="tk-f">listen</span>(loopback_port_0, <span class="tk-t">ListenOptions</span> {})? <span class="source-note">← OS-assigned free port</span></div>
-              <div class="source-row"><span class="tk-f">open_system_browser</span>(full_auth_url) <span class="source-note">← launches default browser automatically</span></div>
-              <div class="source-row"><span class="tk-k">let</span> code = <span class="tk-f">wait_for_loopback_callback</span>(listener, state, <span class="tk-n">180</span>, should_cancel)? <span class="source-note" data-tone="warn">← Esc cancels immediately</span></div>
+              <div class="source-row"><span class="tk-c">// Batch workspace FS, BM25 discovery, multi-CLI &amp; MCP calls in one Blood run</span></div>
+              <div class="source-row"><span class="tk-k">let</span> files = <span class="tk-f">fs_glob</span>(<span class="tk-s">"*.blood"</span>, <span class="tk-s">"."</span>) <span class="source-note">← routed via 127.0.0.1:0 Bearer bridge</span></div>
+              <div class="source-row"><span class="tk-k">let</span> hits  = <span class="tk-f">search_tools</span>(<span class="tk-s">"github issues"</span>, <span class="tk-n">5</span>) <span class="source-note">← Okapi BM25 (k1=1.2, b=0.75)</span></div>
+              <div class="source-row"><span class="tk-k">let</span> rev   = <span class="tk-f">cli_run</span>(<span class="tk-s">"muse"</span>, <span class="tk-s">"Audit session locking"</span>) <span class="source-note">← multi-CLI delegation</span></div>
+              <div class="source-row"><span class="tk-f">println</span>(<span class="tk-s">"${files.summary} | ${rev.summary}"</span>) <span class="source-note" data-tone="warn">← only concise output enters context</span></div>
             </div>
 
             <div class="bs-cap-list">
               <div class="bs-cap-row">
-                <span class="bs-cap-name"><code>openrouter</code> — OpenRouter PKCE</span>
-                <span class="bs-cap-ok">zero config · default on first run</span>
+                <span class="bs-cap-name"><code>crimson mcp-serve</code> — 2-Tool Stdio MCP Server</span>
+                <span class="bs-cap-ok">exposes only run_blood + sdk_docs (NDJSON &amp; Content-Length)</span>
               </div>
               <div class="bs-cap-row">
-                <span class="bs-cap-name"><code>google</code> — Google Gemini OAuth 2.0</span>
-                <span class="bs-cap-ok">Authorization: Bearer + auto-refresh (CRIMSON_GOOGLE_CLIENT_ID)</span>
+                <span class="bs-cap-name"><code>crimson mcp add</code> + <code>codemode sync</code></span>
+                <span class="bs-cap-ok">generates typed Blood structs &amp; mcp_&lt;server&gt;_&lt;tool&gt; wrappers</span>
               </div>
               <div class="bs-cap-row">
-                <span class="bs-cap-name"><code>custom</code> — OIDC / RFC 8628 Device Flow</span>
-                <span class="bs-cap-ok">.crimson/oauth_clients.json or CRIMSON_OAUTH_*</span>
+                <span class="bs-cap-name">All 4 CLI Backends + Direct HTTP APIs</span>
+                <span class="bs-cap-ok">opencode · antigravity · muse · chatgpt · anthropic · openai · gemini</span>
               </div>
               <div class="bs-cap-row">
-                <span class="bs-cap-name"><code>ollama</code> / <code>lmstudio</code> — Local Inference</span>
-                <span class="bs-cap-ok">--provider ollama · skips browser login</span>
+                <span class="bs-cap-name"><code>/blood</code> · <code>codemode run -</code> · <code>--mode rpc</code></span>
+                <span class="bs-cap-ok">interactive TUI, zero-quote stdin pipe, &amp; correlated JSONL RPC</span>
               </div>
             </div>
 
             <div class="bs-foot">
-              <span class="bs-foot-left">CLI: crimson auth login [provider] · crimson auth status · crimson auth refresh · crimson auth logout</span>
-              <a class="bs-foot-link" href="https://github.com/velumix/crimson/blob/main/auth.blood" target="_blank" rel="noopener">auth.blood ↗</a>
+              <span class="bs-foot-left">Spillover: oversized script output saves to .crimson/codemode/last_output.txt</span>
+              <a class="bs-foot-link" href="https://github.com/velumix/crimson/blob/main/codemode.blood" target="_blank" rel="noopener">codemode.blood ↗</a>
             </div>
           </div>
         </section>
 
-        <!-- Band 3: 10 Tools + Interactive Capability Gate -->
+        <!-- Band 3: Pure-Blood crsh Shell (PowerShell Replacement) -->
+        <section id="crsh" class="bs-band">
+          <div class="bs-rail">
+            <h2>pure-blood crsh shell</h2>
+            <p>
+              <code>crsh</code> v1.0 is bundled inside Crimson (<code>!cmd</code>, <code>❯ crsh</code> tabs,
+              <code>run_command</code>) and builds as a standalone <code>crsh.exe</code> that replaces PowerShell.
+            </p>
+            <p>
+              Includes a raw-mode PSReadLine replacement (<code>~/.crsh_history</code>, <code>Ctrl+R</code>,
+              <code>Tab</code> completion, ghost autosuggestions), control flow, user functions, native TLS
+              <code>irm</code>/<code>fetch</code>, <code>json</code>, <code>sha256</code>, and a pure-Blood Windows
+              Terminal installer.
+            </p>
+            <a class="bs-rail-link" href="./crsh.md">
+              crsh shell guide<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
+            </a>
+          </div>
+
+          <div class="bs-body">
+            <div class="home-source">
+              <div class="source-row"><span class="tk-c"># Native TLS HTTPS + Pure-Blood JSON path extractor (zero PowerShell / curl / jq)</span></div>
+              <div class="source-row"><span class="tk-f">irm</span> https://api.github.com/repos/velumix/crimson | <span class="tk-f">json</span> .stargazers_count</div>
+              <div class="source-row"><span class="tk-c"># PowerShell muscle-memory aliases + POSIX pipelines + arithmetic</span></div>
+              <div class="source-row"><span class="tk-f">gc</span> package.blood | <span class="tk-f">sls</span> <span class="tk-s">'name:'</span> <span class="source-note">← Get-Content | Select-String in Pure Blood</span></div>
+              <div class="source-row"><span class="tk-k">for</span> i <span class="tk-k">in</span> $(<span class="tk-f">seq</span> <span class="tk-n">1</span> <span class="tk-n">5</span>); <span class="tk-k">do</span> sum=$((sum + i)); <span class="tk-k">done</span>; <span class="tk-f">echo</span> $sum</div>
+              <div class="source-row"><span class="tk-f">crsh</span> install-shell <span class="source-note" data-tone="warn">← registers Windows Terminal defaultProfile + ~/.crshrc</span></div>
+            </div>
+
+            <div class="bs-cap-list">
+              <div class="bs-cap-row">
+                <span class="bs-cap-name">Interactive Readline (<code>shell_readline.blood</code>)</span>
+                <span class="bs-cap-ok">Ctrl+R history search · Tab completion · dim ghost autosuggestions</span>
+              </div>
+              <div class="bs-cap-row">
+                <span class="bs-cap-name">Control Flow &amp; Functions (<code>shell_power.blood</code>)</span>
+                <span class="bs-cap-ok">if/for/while · fn name() · $((...)) · alias · source ~/.crshrc</span>
+              </div>
+              <div class="bs-cap-row">
+                <span class="bs-cap-name">Native Utilities</span>
+                <span class="bs-cap-ok">fetch/irm/iwr · json · sha256/sha1 · tree · du · ps/kill · sysinfo</span>
+              </div>
+              <div class="bs-cap-row">
+                <span class="bs-cap-name">PowerShell Aliases</span>
+                <span class="bs-cap-ok">dir · gci · gc · gl · del · ri · sls · gcm · Get-FileHash · gps · spps</span>
+              </div>
+            </div>
+
+            <div class="bs-foot">
+              <span class="bs-foot-left">Standalone build: blood build sh_main.blood --release -o crsh.exe</span>
+              <a class="bs-foot-link" href="https://github.com/velumix/crimson/blob/main/shell_power.blood" target="_blank" rel="noopener">shell_power.blood ↗</a>
+            </div>
+          </div>
+        </section>
+
+        <!-- Band 4: Tools & Interactive Capability Gate -->
         <section id="tools" class="bs-band">
           <div class="bs-rail">
-            <h2>ten tools, typed gates</h2>
+            <h2>typed safety gates</h2>
             <p>
-              Native multi-turn tool calling for OpenAI-compatible (<code>tool_calls</code> / <code>role: "tool"</code>)
-              and Gemini (<code>functionCall</code> / <code>functionResponse</code>). Every path is sandboxed to
-              <code>--workspace</code>.
+              Whether running in Blood Code Mode (<code>CODE</code>) or Classic 10-Tool Mode (<code>TOOLS</code>),
+              every filesystem path is sandboxed to <code>--workspace</code> and guarded by <code>.crimson/hooks.json</code>.
             </p>
             <p>
               Press <code>Tab</code> to flip between <code>BUILD</code> and read-only <code>PLAN</code> mode, or
-              <code>Ctrl+A</code> to require interactive approval before any mutating tool runs.
+              <code>Ctrl+A</code> to require interactive approval before any mutating operation runs.
             </p>
             <a class="bs-rail-link" href="./tools.md">
-              tools reference<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
+              tools &amp; safety reference<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
             </a>
           </div>
 
@@ -306,48 +362,56 @@
                 <button type="button" class="mode-tab" data-mode="build" data-current>BUILD mode<span class="bs-tab-line"></span></button>
                 <button type="button" class="mode-tab" data-mode="plan">PLAN mode (read-only)<span class="bs-tab-line"></span></button>
               </div>
-              <span class="bs-rival-tag" id="mode-summary">10 / 10 tools permitted</span>
+              <span class="bs-rival-tag" id="mode-summary">12 / 12 capabilities permitted</span>
             </div>
 
             <div class="bs-cap-list" id="tools-gate-list">
               <div class="bs-cap-row" data-mutating="false">
-                <span class="bs-cap-name"><code>list_files</code> — directory &amp; recursive tree listing</span>
+                <span class="bs-cap-name"><code>fs_list</code> / <code>fs_glob</code> — workspace directory tree &amp; wildcard finder</span>
                 <span class="bs-cap-ok">allowed</span>
               </div>
               <div class="bs-cap-row" data-mutating="false">
-                <span class="bs-cap-name"><code>glob_files</code> — recursive wildcard file finder (<code>*.blood</code>)</span>
+                <span class="bs-cap-name"><code>fs_read</code> / <code>fs_search</code> — line-numbered UTF-8 read &amp; <code>pkg/regex</code> search</span>
                 <span class="bs-cap-ok">allowed</span>
               </div>
               <div class="bs-cap-row" data-mutating="false">
-                <span class="bs-cap-name"><code>read_file</code> — line-numbered UTF-8 reader with ranges</span>
+                <span class="bs-cap-name"><code>git_status</code> / <code>web_fetch</code> — Git status/diff &amp; HTML-to-text web fetch</span>
                 <span class="bs-cap-ok">allowed</span>
               </div>
               <div class="bs-cap-row" data-mutating="false">
-                <span class="bs-cap-name"><code>search_files</code> — literal &amp; regex search (<code>pkg/regex</code>) + glob filter</span>
+                <span class="bs-cap-name"><code>search_tools</code> / <code>sdk_docs</code> — Okapi BM25 ranked SDK &amp; MCP discovery</span>
                 <span class="bs-cap-ok">allowed</span>
               </div>
               <div class="bs-cap-row" data-mutating="false">
-                <span class="bs-cap-name"><code>git_status</code> — branch, status, and optional <code>git diff</code></span>
+                <span class="bs-cap-name"><code>cli_list</code> / <code>cli_run</code> — multi-CLI inspection &amp; subtask delegation</span>
                 <span class="bs-cap-ok">allowed</span>
               </div>
               <div class="bs-cap-row" data-mutating="false">
-                <span class="bs-cap-name"><code>web_fetch</code> — HTTP/HTTPS docs fetcher with HTML-to-text</span>
+                <span class="bs-cap-name"><code>task_list</code> — read crash-resumable SQLite durable task DAG</span>
+                <span class="bs-cap-ok">allowed</span>
+              </div>
+              <div class="bs-cap-row" data-mutating="false">
+                <span class="bs-cap-name"><code>mcp_call</code> (read-only) — <code>get_*</code>, <code>list_*</code>, <code>search_*</code>, <code>read_*</code> MCP calls</span>
                 <span class="bs-cap-ok">allowed</span>
               </div>
               <div class="bs-cap-row" data-mutating="true">
-                <span class="bs-cap-name"><code>write_file</code> — atomic file creation/overwrite with unified diff</span>
+                <span class="bs-cap-name"><code>fs_write</code> — atomic file creation/overwrite with unified diff</span>
                 <span class="bs-cap-ok">allowed (ASK gated)</span>
               </div>
               <div class="bs-cap-row" data-mutating="true">
-                <span class="bs-cap-name"><code>edit_file</code> — uniqueness-checked surgical edit + inline diff</span>
+                <span class="bs-cap-name"><code>fs_edit</code> — uniqueness-checked surgical edit + inline diff</span>
                 <span class="bs-cap-ok">allowed (ASK gated)</span>
               </div>
               <div class="bs-cap-row" data-mutating="true">
-                <span class="bs-cap-name"><code>delete_file</code> — sandboxed workspace file removal</span>
+                <span class="bs-cap-name"><code>fs_delete</code> — sandboxed workspace file removal</span>
                 <span class="bs-cap-ok">allowed (ASK gated)</span>
               </div>
               <div class="bs-cap-row" data-mutating="true">
-                <span class="bs-cap-name"><code>run_command</code> — PowerShell / sh runner with timeout &amp; exit code</span>
+                <span class="bs-cap-name"><code>shell</code> / <code>run_command</code> — bundled pure-Blood <code>crsh</code> runner with timeout</span>
+                <span class="bs-cap-ok">allowed (ASK gated)</span>
+              </div>
+              <div class="bs-cap-row" data-mutating="true">
+                <span class="bs-cap-name"><code>task_create</code> / <code>task_update</code> / mutating MCP — state-changing ops</span>
                 <span class="bs-cap-ok">allowed (ASK gated)</span>
               </div>
             </div>
@@ -359,72 +423,71 @@
           </div>
         </section>
 
-        <!-- Band 4: Keybindings & Slash Commands -->
+        <!-- Band 5: Keybindings & Slash Commands -->
         <section id="commands" class="bs-band">
           <div class="bs-rail">
             <h2>keys &amp; slash commands</h2>
             <p>
-              Everything is reachable from the keyboard without lifting your hands. Use <code>Shift+Enter</code>
-              or <code>Alt+Enter</code> for multi-line prompts, <code>Esc</code> to abort a live stream, and
-              <code>/save</code> to persist preferences to <code>.crimson/config.json</code>.
+              Drive desktop tabs, Split View, Blood Code Mode, Pi branching trees, skills, durable tasks, and themes
+              purely from the keyboard. Use <code>Shift+Enter</code> for multiline prompts &amp; <code>/blood</code>
+              scripts.
             </p>
             <a class="bs-rail-link" href="./tui-reference.md">
-              full tui reference<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
+              full tui &amp; cli reference<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
             </a>
           </div>
 
           <div class="bs-body">
             <div class="bs-filter-wrap">
-              <input id="cmd-filter" type="search" placeholder="filter keys &amp; slash commands (oauth, diff, mode, export, file)..." aria-label="Filter keybindings and slash commands">
+              <input id="cmd-filter" type="search" placeholder="filter keys &amp; slash commands (blood, mcp, cli, tree, task, split, theme)..." aria-label="Filter keybindings and slash commands">
             </div>
 
             <div class="bp-two-col">
               <div>
-                <h3>keybindings</h3>
+                <h3>desktop &amp; tui keys</h3>
                 <div class="bs-cap-list filter-list">
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Enter</code></span><span class="bs-cap-ok">send prompt / confirm</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Shift+Enter</code> / <code>Alt+Enter</code></span><span class="bs-cap-ok">insert newline</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Tab</code></span><span class="bs-cap-ok">toggle BUILD / PLAN</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+A</code></span><span class="bs-cap-ok">toggle AUTO / ASK</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+P</code></span><span class="bs-cap-ok">fuzzy @file picker</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+K</code> / <code>F1</code></span><span class="bs-cap-ok">command palette</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+B</code></span><span class="bs-cap-ok">toggle sidebar</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+O</code> / <code>Ctrl+T</code></span><span class="bs-cap-ok">toggle thinking / diffs</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Esc</code></span><span class="bs-cap-ok">cancel stream / modal</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+C</code></span><span class="bs-cap-ok">quit cleanly</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+Shift+T</code> / <code>N</code></span><span class="bs-cap-ok">new crsh / agent tab</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+Shift+\</code></span><span class="bs-cap-ok">toggle Split View</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+Tab</code> · <code>Ctrl+=/-</code></span><span class="bs-cap-ok">cycle tabs / zoom font</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Shift+Enter</code> / <code>Alt+Enter</code></span><span class="bs-cap-ok">multiline prompt / /blood</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Tab</code> · <code>Ctrl+A</code></span><span class="bs-cap-ok">BUILD/PLAN · AUTO/ASK</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+P</code> · <code>Ctrl+K</code></span><span class="bs-cap-ok">@file picker · palette</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Ctrl+O</code> · <code>Ctrl+T</code></span><span class="bs-cap-ok">toggle thinking / diffs</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>Esc</code> · <code>Ctrl+C</code></span><span class="bs-cap-ok">cancel stream / quit</span></div>
                 </div>
               </div>
 
               <div>
                 <h3>slash commands</h3>
                 <div class="bs-cap-list filter-list">
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/login [provider]</code></span><span class="bs-cap-ok">browser OAuth PKCE</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/auth</code> · <code>/logout</code></span><span class="bs-cap-ok">account status / sign out</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/provider &lt;preset&gt;</code></span><span class="bs-cap-ok">ollama · gemini · openrouter · openai</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/model &lt;id&gt;</code></span><span class="bs-cap-ok">switch model</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/url</code> · <code>/key</code></span><span class="bs-cap-ok">endpoint / session key</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/mode build|plan</code></span><span class="bs-cap-ok">read-only or build mode</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/approve auto|ask</code></span><span class="bs-cap-ok">tool approval policy</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/new</code> · <code>/rename</code> · <code>/delete</code></span><span class="bs-cap-ok">SQLite session control</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/compact</code> · <code>/export</code></span><span class="bs-cap-ok">trim context / export .md</span></div>
-                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/save</code> · <code>/clear</code> · <code>/help</code></span><span class="bs-cap-ok">config &amp; transcript</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/setup</code> · <code>/cli &lt;name&gt;</code></span><span class="bs-cap-ok">OpenCode setup · switch CLI</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/blood &lt;code&gt;</code> · <code>/sdk</code></span><span class="bs-cap-ok">run Blood · BM25 SDK docs</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/codemode sync|on|off</code></span><span class="bs-cap-ok">sync MCPs · toggle mode</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/mcp add|list|sync</code></span><span class="bs-cap-ok">manage .crimson/mcp.json</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>!&lt;cmd&gt;</code> · <code>/sh &lt;cmd&gt;</code></span><span class="bs-cap-ok">run directly in crsh</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/tree</code> · <code>/fork</code> · <code>/compact</code></span><span class="bs-cap-ok">SQLite session branching</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/skills</code> · <code>/templates</code> · <code>/tasks</code></span><span class="bs-cap-ok">Pi harness &amp; durable DAG</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/models</code> · <code>/theme</code> · <code>/thinking</code></span><span class="bs-cap-ok">@aliases · 5 themes · budget</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/steer &lt;msg&gt;</code> · <code>/reload</code></span><span class="bs-cap-ok">mid-run steer · hot reload</span></div>
+                  <div class="bs-cap-row"><span class="bs-cap-name"><code>/login</code> · <code>/save</code> · <code>/export-jsonl</code></span><span class="bs-cap-ok">OAuth · config · Pi v3 export</span></div>
                 </div>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- Band 5: Architecture & Verification Receipt -->
+        <!-- Band 6: Architecture & Verification Receipt -->
         <section id="architecture" class="bs-band">
           <div class="bs-rail">
-            <h2>zero gc, zero unsafe</h2>
+            <h2>23 modules, zero gc</h2>
             <p>
-              Every host side effect—network sockets, filesystem, child processes, CSPRNG, clocks, and SQLite—is
-              declared explicitly in <code>package.blood</code> and wired via Blood's service layers.
+              Every host side effect—GPU windowing, PTYs, network sockets, TLS, filesystem, child processes, CSPRNG,
+              clocks, and SQLite—is declared explicitly in <code>package.blood</code> and wired via Blood's service
+              layers.
             </p>
             <p>
-              Structured concurrency (<code>scope</code> + <code>fork</code>) keeps SSE streaming and OAuth
-              callbacks off the UI thread, waking the terminal instantly via <code>terminal.Waker</code>.
+              Structured concurrency (<code>scope</code> + <code>fork</code>) keeps SSE streaming, CLI orchestration,
+              Blood Code Mode loopback bridges, and OAuth callbacks off the UI thread.
             </p>
             <a class="bs-rail-link" href="./architecture.md">
               architecture doc<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
@@ -437,7 +500,7 @@
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">01</span>
                 <span class="bs-stage-name">blood check</span>
-                <span class="bs-stage-val">ok · 0 errors</span>
+                <span class="bs-stage-val">ok · 23 files</span>
               </div>
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">02</span>
@@ -447,26 +510,26 @@
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">03</span>
                 <span class="bs-stage-name">blood test</span>
-                <span class="bs-stage-val">10 / 10 passed</span>
+                <span class="bs-stage-val">22 / 22 passed</span>
               </div>
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">04</span>
                 <span class="bs-stage-name">blood build</span>
-                <span class="bs-stage-val">10.1 MB native</span>
+                <span class="bs-stage-val">crimson + crsh</span>
               </div>
             </div>
 
             <div class="home-source arch-code">
               <div class="source-row"><span class="tk-k">scope</span> {</div>
-              <div class="source-row">    <span class="tk-k">let</span> worker = <span class="tk-k">fork</span> { <span class="tk-f">agent_worker_loop</span>(job_ch, tx_ch, approval_ch, cancel, waker) } <span class="source-note">← SSE + 10 tools + OAuth</span></div>
-              <div class="source-row">    status = tui.<span class="tk-f">run</span>(<span class="tk-k">mut</span> rt, <span class="tk-k">mut</span> state, config, wake, tx_ch, draw_app, handle_msg, handle_ev) <span class="source-note">← 60fps retained TUI</span></div>
+              <div class="source-row">    <span class="tk-k">let</span> worker = <span class="tk-k">fork</span> { <span class="tk-f">agent_worker_loop</span>(job_ch, tx_ch, approval_ch, steer_ch, cancel, waker) } <span class="source-note">← CLI + HTTP + Code Mode</span></div>
+              <div class="source-row">    status = tui.<span class="tk-f">run</span>(<span class="tk-k">mut</span> rt, <span class="tk-k">mut</span> state, config, wake, tx_ch, draw_app, handle_msg, handle_ev) <span class="source-note">← hosted in desktop.blood GPU window</span></div>
               <div class="source-row">    std.sync.Channel.<span class="tk-f">close</span>(job_ch)</div>
               <div class="source-row">    std.tasks.Task.<span class="tk-f">join_ok</span>(<span class="tk-k">move</span> worker) <span class="source-note">← structured shutdown</span></div>
               <div class="source-row">}</div>
             </div>
 
             <div class="bp-caveats">
-              <p><strong>Documentation guides:</strong> <a href="./getting-started.md">getting-started.md</a> · <a href="./oauth.md">oauth.md</a> · <a href="./tools.md">tools.md</a> · <a href="./tui-reference.md">tui-reference.md</a> · <a href="./architecture.md">architecture.md</a></p>
+              <p><strong>Documentation guides:</strong> <a href="./getting-started.md">getting-started.md</a> · <a href="./codemode.md">codemode.md</a> · <a href="./crsh.md">crsh.md</a> · <a href="./oauth.md">oauth.md</a> · <a href="./tools.md">tools.md</a> · <a href="./tui-reference.md">tui-reference.md</a> · <a href="./architecture.md">architecture.md</a></p>
               <p><strong>Pre-alpha notice:</strong> Blood is early pre-alpha (<code>0.x</code>) and its built-in TLS/crypto libraries are currently unaudited. Crimson is meant for local/experimental use rather than production-audited environments.</p>
             </div>
           </div>
@@ -476,7 +539,7 @@
         <footer class="bs-footer">
           <div class="bs-copyright">
             <p>
-              CRIMSON · MIT Licensed · written 100% in <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a> ·
+              CRIMSON v0.3.0 · CRSH v1.0.0 · MIT Licensed · written 100% in <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a> ·
               <a href="https://github.com/velumix/crimson" target="_blank" rel="noopener">velumix/crimson</a>
             </p>
           </div>

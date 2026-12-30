@@ -1,6 +1,6 @@
-# Getting Started with Crimson
+# Getting Started with Crimson `v0.3.0`
 
-Crimson is a **100% pure-Blood** AI coding agent TUI—compiled to a single native binary with no garbage collector, no Node/Python/Rust runtime, and built-in OAuth 2.0 PKCE browser sign-in.
+Crimson is a **100% pure-Blood** standalone GPU desktop terminal, AI coding agent, Pi-core harness, universal Blood Code Mode runtime, and PowerShell-replacing shell (`crsh`) — compiled to native executables with zero garbage collector and zero Node/Python/PowerShell dependencies.
 
 ## Prerequisites
 
@@ -17,7 +17,6 @@ Install the [Blood toolchain](https://blood-lang.org/) (`v0.0.26` or newer):
    winget install LLVM.LLVM
    winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
    ```
-3. *(Recommended)* Use **Windows Terminal** (`winget install Microsoft.WindowsTerminal`) for 24-bit truecolor rendering, Unicode borders, and mouse scrolling.
 
 ### macOS (Apple Silicon) & Linux
 ```sh
@@ -25,56 +24,86 @@ curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-## Build & Verify Crimson
+## Build, Verify & Install
 
-```sh
+```powershell
 git clone https://github.com/velumix/crimson.git
 cd crimson
 
 blood check
-blood test
 blood lint
-blood build crimson.main -o crimson
+blood test
+
+# Build Crimson desktop app + standalone crsh shell
+blood build --release -o crimson.exe
+blood build sh_main.blood --release -o crsh.exe
 ```
 
-On Windows, output `crimson.exe`:
+Optional user-local install on Windows (`%USERPROFILE%\.local\bin` on `PATH`):
 ```powershell
-blood build crimson.main -o crimson.exe
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.local\bin" | Out-Null
+Copy-Item .\crimson.exe, .\crsh.exe "$env:USERPROFILE\.local\bin\" -Force
 ```
 
-## First Launch (Automatic Browser OAuth)
+*(On macOS/Linux, build with `blood build --release -o crimson && blood build sh_main.blood --release -o crsh`.)*
 
-Run Crimson with no arguments:
+## First Launch & OpenCode-First Onboarding
+
+Launch the standalone native GPU desktop window:
 
 ```powershell
-.\crimson.exe
+crimson
 ```
 
-When no saved credentials (`.crimson/auth.json`) or API key env vars are detected:
-1. Crimson starts its pure-Blood loopback callback server (`127.0.0.1:<free_port>/callback`).
-2. Your default web browser opens automatically to authorize via **OpenRouter OAuth 2.0 PKCE** (zero client ID or secret required).
-3. Once approved, Crimson saves your credentials to `.crimson/auth.json`, closes the sign-in modal, and drops you straight into chat.
+Crimson opens directly in its own native GPU window with two tabs ready out of the box:
+- **Tab 1 (`◆ Crimson`)**: The AI coding agent TUI
+- **Tab 2 (`❯ crsh`)**: Crimson's bundled 100% pure-Blood shell
 
-Press **`Esc`** during startup sign-in if you want to skip OAuth and use a local model instead.
+On first launch with no saved config, Crimson displays the **Guided Setup & Onboarding Wizard** (`/setup`):
+1. **Step 1 (OpenCode First):** Detects installed **OpenCode (`opencode`)**, **Antigravity (`agy`)**, **Muse (`muse`)**, and **ChatGPT (`codex`)** CLIs on your `PATH`, initializes `.crimson/mcp.json` and `.crimson/codemode/sdk.blood`, and uses OpenCode to generate a workspace setup brief.
+2. **Step 2 (Switch Anytime):** Switch between any installed CLI with `/cli opencode`, `/cli antigravity`, `/cli muse`, or `/cli chatgpt` — using each CLI's existing login with zero extra API keys, while retaining full Crimson Blood Code Mode!
 
-## Local / Offline Models (Ollama & LM Studio)
+You can also run setup headlessly from the CLI:
+```powershell
+crimson setup                # Full OpenCode-assisted setup
+crimson setup --quick        # Instant local CLI detection + Blood Code Mode SDK init
+crimson setup --status       # Inspect detected CLIs and active config
+crimson cli use antigravity  # Switch default backend to Antigravity (agy)
+```
 
-To skip automatic OAuth and connect directly to a local inference server:
+## Direct Cloud APIs, Browser OAuth & Local Models
+
+Crimson also supports direct HTTP streaming with native tool calling & Blood Code Mode:
 
 ```powershell
-# Ollama (http://localhost:11434/v1)
-.\crimson.exe --provider ollama --model qwen2.5-coder:7b
+# Native Anthropic Messages API (extended thinking + Claude Opus/Sonnet/Haiku)
+crimson --provider anthropic --model @code
 
-# LM Studio (http://localhost:1234/v1)
-.\crimson.exe --provider lmstudio --model local-model
+# Browser OAuth 2.0 PKCE (OpenRouter zero-config or Google Gemini)
+crimson auth login openrouter
+crimson auth login google
 
-# Custom OpenAI-compatible server
-.\crimson.exe --no-auto-login --base-url http://127.0.0.1:8080/v1 --model my-model
+# Local / offline inference servers (Ollama, LM Studio, llama.cpp)
+crimson --provider ollama --model qwen2.5-coder:7b
+crimson --provider lmstudio --model local-model
+crimson --provider llamacpp --model default
+```
+
+## Replace PowerShell with `crsh`
+
+To make Crimson's pure-Blood `crsh` your standalone shell and default Windows Terminal profile:
+
+```powershell
+crsh install-shell     # Backs up WT settings.json, adds Crimson Shell (crsh), creates ~/.crshrc
+crsh                   # Opens standalone GPU crsh terminal window
+crsh --repl            # Starts interactive raw-mode REPL in the current console
 ```
 
 ## Next Steps
 
-- [OAuth 2.0 & Provider Setup](./oauth.md)
-- [10 Coding Agent Tools & Safety](./tools.md)
-- [TUI Keybindings & Slash Commands](./tui-reference.md)
+- [Blood Code Mode & MCP Bridge](./codemode.md)
+- [Crimson Shell (`crsh`) PowerShell Replacement](./crsh.md)
+- [OAuth 2.0 & Multi-CLI Backends](./oauth.md)
+- [Agent Tools & Safety Model](./tools.md)
+- [TUI Keybindings, Slash Commands & CLI Modes](./tui-reference.md)
 - [Pure-Blood Architecture](./architecture.md)

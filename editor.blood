@@ -198,11 +198,35 @@ pub enum SlashCommand {
     Export { path: str }
     OpenFiles
     SaveConfig
+    OpenSetup
+    CliCommand { arg: str }
+    Tree { target_id: i64 }
+    Fork { target_id: i64 }
+    ExportJsonl { path: str }
+    SkillsList
+    SkillInvoke { name: str, args: str }
+    TemplatesList
+    ModelsList { filter: str }
+    SetTheme { name: str }
+    SetThinking { level: str }
+    TasksCmd { arg: str }
+    Steer { message: str }
+    ReloadHarness
+    CustomSlash { name: str, arg: str }
     Login { provider: str }
     Logout { provider: str }
     AuthStatus
     SetMode { mode: AgentMode }
     SetApproval { auto_approve: bool }
+    SetShellEngine { use_host: bool }
+    SetCodeMode { enabled: bool }
+    SyncCodeMode
+    ShowSdkDocs { filter: str }
+    RunBlood { code: str }
+    McpList
+    McpAdd { raw: str }
+    McpRemove { name: str }
+    RunShell { command: str }
     SetProvider { preset: str }
     SetModel { model: str }
     SetUrl { url: str }
@@ -211,14 +235,37 @@ pub enum SlashCommand {
     Unknown { raw: str }
 }
 
-/// Parses a `/command ...` prompt string. Returns `.None` for normal chat prompts.
+/// Parses a `/command ...`, `/blood ...` (single or multiline), or `!shell-command` prompt string.
+/// Returns `.None` for normal chat prompts.
 pub fn parse_slash_command(input: str) -> Option<SlashCommand> {
     let trimmed = input.trim()
-    if !trimmed.starts_with("/") {
+    // Multiline `/blood` or `/codemode run` executes directly in Blood Code Mode
+    if trimmed.contains("\n") {
+        let low = std.text.ascii_lower_str(trimmed)
+        if low.starts_with("/blood\n") || low.starts_with("/blood ") {
+            let rv: view str = trimmed[6..]
+            let code = rv.to_owned().trim()
+            if !code.is_empty() { return .Some(.RunBlood { code }) }
+        } else if low.starts_with("/codemode run\n") || low.starts_with("/codemode run ") {
+            let rv: view str = trimmed[13..]
+            let code = rv.to_owned().trim()
+            if !code.is_empty() { return .Some(.RunBlood { code }) }
+        } else if low.starts_with("/cm run\n") || low.starts_with("/cm run ") {
+            let rv: view str = trimmed[7..]
+            let code = rv.to_owned().trim()
+            if !code.is_empty() { return .Some(.RunBlood { code }) }
+        }
         return .None
     }
-    // Multiline input starting with '/' is treated as normal text unless single-line
-    if trimmed.contains("\n") {
+    if trimmed.starts_with("!") && trimmed.len() > 1 {
+        let sh_view: view str = trimmed[1..]
+        let sh_cmd = sh_view.to_owned().trim()
+        if !sh_cmd.is_empty() {
+            return .Some(.RunShell { command: sh_cmd })
+        }
+        return .None
+    }
+    if !trimmed.starts_with("/") {
         return .None
     }
     let body: view str = trimmed[1..]
@@ -248,6 +295,41 @@ pub fn parse_slash_command(input: str) -> Option<SlashCommand> {
         .Some(.OpenFiles)
     } else if cmd == "save" {
         .Some(.SaveConfig)
+    } else if cmd == "setup" || cmd == "onboard" {
+        .Some(.OpenSetup)
+    } else if cmd == "cli" {
+        .Some(.CliCommand { arg })
+    } else if cmd == "tree" {
+        let tid = if arg.is_empty() { 0i64 } else { (parse_u64_digits(arg.replace("#", "")) ?? 0u64).to_i64() }
+        .Some(.Tree { target_id: tid })
+    } else if cmd == "fork" {
+        let tid = if arg.is_empty() { 0i64 } else { (parse_u64_digits(arg.replace("#", "")) ?? 0u64).to_i64() }
+        .Some(.Fork { target_id: tid })
+    } else if cmd == "export-jsonl" {
+        .Some(.ExportJsonl { path: if arg.is_empty() { "crimson-session.jsonl" } else { arg } })
+    } else if cmd == "skills" {
+        .Some(.SkillsList)
+    } else if cmd.starts_with("skill:") && cmd.len() > 6 {
+        let sv: view str = cmd[6..]
+        .Some(.SkillInvoke { name: sv.to_owned(), args: arg })
+    } else if cmd == "templates" || cmd == "prompts" {
+        .Some(.TemplatesList)
+    } else if cmd == "models" {
+        .Some(.ModelsList { filter: arg })
+    } else if cmd == "theme" {
+        .Some(.SetTheme { name: arg })
+    } else if cmd == "thinking" {
+        .Some(.SetThinking { level: arg })
+    } else if cmd == "tasks" || cmd == "task" {
+        .Some(.TasksCmd { arg })
+    } else if cmd == "steer" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /steer <mid-run instruction>" })
+        } else {
+            .Some(.Steer { message: arg })
+        }
+    } else if cmd == "reload" {
+        .Some(.ReloadHarness)
     } else if cmd == "login" || cmd == "connect" {
         .Some(.Login { provider: if arg.is_empty() { "openrouter" } else { arg } })
     } else if cmd == "logout" {
@@ -284,9 +366,73 @@ pub fn parse_slash_command(input: str) -> Option<SlashCommand> {
         } else {
             .Some(.Unknown { raw: "Usage: /approve auto | /approve ask" })
         }
+    } else if cmd == "sh" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /sh <command> (or prefix directly with !<command>)" })
+        } else {
+            .Some(.RunShell { command: arg })
+        }
+    } else if cmd == "blood" {
+        if arg.is_empty() {
+            .Some(.Unknown { raw: "Usage: /blood <Blood statements> (multiline supported with Shift+Enter)" })
+        } else {
+            .Some(.RunBlood { code: arg })
+        }
+    } else if cmd == "codemode" || cmd == "cm" {
+        let low = std.text.ascii_lower_str(arg)
+        if low == "on" || low == "true" || low == "enable" {
+            .Some(.SetCodeMode { enabled: true })
+        } else if low == "off" || low == "false" || low == "disable" {
+            .Some(.SetCodeMode { enabled: false })
+        } else if low == "sync" {
+            .Some(.SyncCodeMode)
+        } else if low.starts_with("run ") {
+            let rv: view str = arg[4..]
+            let code = rv.to_owned().trim()
+            if code.is_empty() {
+                .Some(.Unknown { raw: "Usage: /codemode run <Blood statements>" })
+            } else {
+                .Some(.RunBlood { code })
+            }
+        } else if low == "sdk" || low.starts_with("sdk ") {
+            let flt = if arg.len() > 3 {
+                let fv: view str = arg[3..]
+                fv.to_owned().trim()
+            } else {
+                ""
+            }
+            .Some(.ShowSdkDocs { filter: flt })
+        } else {
+            .Some(.Unknown { raw: "Usage: /codemode on | off | sync | sdk [filter] | run <code>" })
+        }
+    } else if cmd == "sdk" {
+        .Some(.ShowSdkDocs { filter: arg })
+    } else if cmd == "mcp" {
+        let low = std.text.ascii_lower_str(arg)
+        if low.is_empty() || low == "list" {
+            .Some(.McpList)
+        } else if low == "sync" {
+            .Some(.SyncCodeMode)
+        } else if low.starts_with("add ") || low.starts_with("add-url ") {
+            .Some(.McpAdd { raw: arg })
+        } else if low.starts_with("remove ") {
+            let nv: view str = arg[7..]
+            .Some(.McpRemove { name: nv.to_owned().trim() })
+        } else {
+            .Some(.Unknown { raw: "Usage: /mcp list | sync | add <name> <cmd> [args...] | add-url <name> <url> | remove <name>" })
+        }
+    } else if cmd == "shell" {
+        let low = std.text.ascii_lower_str(arg)
+        if low == "crsh" || low == "crimson" || low == "blood" {
+            .Some(.SetShellEngine { use_host: false })
+        } else if low == "host" || low == "powershell" || low == "pwsh" || low == "sh" {
+            .Some(.SetShellEngine { use_host: true })
+        } else {
+            .Some(.Unknown { raw: "Usage: /shell crimson | /shell host" })
+        }
     } else if cmd == "provider" {
         if arg.is_empty() {
-            .Some(.Unknown { raw: "Usage: /provider ollama | lmstudio | openai | openrouter | gemini" })
+            .Some(.Unknown { raw: "Usage: /provider opencode | antigravity | muse | chatgpt | anthropic | openai | gemini | openrouter | xai | groq | ollama | lmstudio | llamacpp" })
         } else {
             .Some(.SetProvider { preset: arg })
         }
@@ -309,7 +455,7 @@ pub fn parse_slash_command(input: str) -> Option<SlashCommand> {
             .Some(.SetKey { key: arg })
         }
     } else {
-        .Some(.Unknown { raw: "Unknown command '/$cmd'. Type /help for available commands." })
+        .Some(.CustomSlash { name: cmd, arg })
     }
 }
 
@@ -339,4 +485,21 @@ test "slash command parser recognizes extended commands" {
     assert parse_slash_command("/approve ask") == .Some(.SetApproval { auto_approve: false })
     assert parse_slash_command("/rename Auth Refactor") == .Some(.Rename { title: "Auth Refactor" })
     assert parse_slash_command("/export notes.md") == .Some(.Export { path: "notes.md" })
+    assert parse_slash_command("!ls -la | grep blood") == .Some(.RunShell { command: "ls -la | grep blood" })
+    assert parse_slash_command("/sh pwd") == .Some(.RunShell { command: "pwd" })
+    assert parse_slash_command("/shell host") == .Some(.SetShellEngine { use_host: true })
+    assert parse_slash_command("/codemode on") == .Some(.SetCodeMode { enabled: true })
+    assert parse_slash_command("/blood println(\"hi\")") == .Some(.RunBlood { code: "println(\"hi\")" })
+    assert parse_slash_command("/blood\nlet x = fs_glob(\"*.blood\", \".\")\nprintln(x.summary)") == .Some(.RunBlood { code: "let x = fs_glob(\"*.blood\", \".\")\nprintln(x.summary)" })
+    assert parse_slash_command("/codemode run println(\"ok\")") == .Some(.RunBlood { code: "println(\"ok\")" })
+    assert parse_slash_command("/sdk github") == .Some(.ShowSdkDocs { filter: "github" })
+    assert parse_slash_command("/mcp sync") == .Some(.SyncCodeMode)
+    assert parse_slash_command("/setup") == .Some(.OpenSetup)
+    assert parse_slash_command("/cli antigravity") == .Some(.CliCommand { arg: "antigravity" })
+    assert parse_slash_command("/tree 4") == .Some(.Tree { target_id: 4 })
+    assert parse_slash_command("/fork") == .Some(.Fork { target_id: 0 })
+    assert parse_slash_command("/skill:blood-audit main.blood") == .Some(.SkillInvoke { name: "blood-audit", args: "main.blood" })
+    assert parse_slash_command("/theme light") == .Some(.SetTheme { name: "light" })
+    assert parse_slash_command("/thinking high") == .Some(.SetThinking { level: "high" })
+    assert parse_slash_command("/review concurrency") == .Some(.CustomSlash { name: "review", arg: "concurrency" })
 }
