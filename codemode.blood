@@ -1157,7 +1157,7 @@ priv fn serve_codemode_bridge(
     cached_tools: Vec<McpToolDef>,
     done_flag: Shared<Atomic<u64>>,
     out_ch: std.sync.Channel<BridgeOutcome>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } {
     let bind_addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
         port: 0u16,

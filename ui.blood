@@ -2410,7 +2410,7 @@ pub fn handle_app_event(
 }
 
 test "crimson tui renders syntax code diffs thinking approval modal oauth and file picker" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
         std.sys.write_text("main.blood", "pub fn main() -> u8 { 0u8 }\n")?
         let s = AppState.new(Config {})
         s.git_branch = "main"
@@ -2512,7 +2512,7 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
 }
 
 test "crimson onboarding wizard guides opencode setup first then cli switching" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
         let s = AppState.new(Config {})
         init_app_sessions(mut s)
         s.detected_clis = [

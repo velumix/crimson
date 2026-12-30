@@ -24,7 +24,7 @@
 
 ## Quickstart
 
-Requires the [Blood toolchain](https://blood-lang.org/) (`v0.0.26` or newer).
+Requires the [Blood toolchain](https://blood-lang.org/) (`v0.0.28` or newer).
 
 ```powershell
 git clone https://github.com/velumix/crimson.git
@@ -36,7 +36,7 @@ blood test
 
 # Build Crimson (GPU desktop terminal + AI agent) and standalone crsh shell
 blood build --release -o crimson.exe
-blood build sh_main.blood --release -o crsh.exe
+blood build crimson.sh.main --release -o crsh.exe
 
 .\crimson.exe
 ```
