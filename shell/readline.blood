@@ -1,7 +1,7 @@
 namespace crimson
 
+// Interactive line editor for `crsh`: history, Ctrl+R reverse search, F1 command finder,
 // smart Tab completion (built-ins, aliases, functions, PATH commands, files/dirs), and dim ghost suggestions.
-namespace crimson
 
 /// Result of reading one interactive command line from `crsh`.
 @derive(Eq)
@@ -121,19 +121,6 @@ priv fn longest_common_prefix(items: Vec<str>) -> str {
     pref
 }
 
-priv fn all_builtin_command_names() -> Vec<str> {
-    [
-        "alias", "basename", "cat", "cd", "clear", "cls", "cols", "copy", "cp", "curl",
-        "date", "del", "dir", "dirname", "du", "echo", "env", "exit", "export", "false",
-        "fetch", "find", "for", "gc", "gci", "gcm", "gl", "grep", "hash", "head", "help",
-        "history", "host", "if", "irm", "iwr", "json", "kill", "linux", "linuxpath", "ls", "md", "mkdir", "move",
-        "mv", "open", "path", "printf", "ps", "pwd", "quit", "realpath", "replace", "ri",
-        "rm", "seq", "set", "sha1", "sha256", "sleep", "sls", "sort", "source", "start",
-        "stat", "sysinfo", "tail", "tee", "test", "time", "touch", "tr", "tree", "true",
-        "type", "unalias", "uname", "uniq", "unset", "wc", "where", "which", "while", "win", "winpath", "xargs",
-    ]
-}
-
 priv fn complete_filesystem_entries(s: ShellState, token: str) -> Vec<str> needs { std.sys.Fs } {
     let norm_tok = token.replace("\\", "/")
     let dir_part = ""
@@ -190,7 +177,7 @@ pub fn complete_shell_token(s: ShellState, line: str, cursor: u64) -> (u64, Vec<
     let tok = tok_v.to_owned()
     let before_v: view str = line[0..tok_start]
     let before = before_v.to_owned().trim()
-    let is_cmd_pos = before.is_empty() || before.ends_with("|") || before.ends_with("&&") || before.ends_with("||") || before.ends_with(";")
+    let is_cmd_pos = before.is_empty() || before.ends_with("|>") || before.ends_with("|") || before.ends_with("&&") || before.ends_with("||") || before.ends_with(";")
 
     if !is_cmd_pos || tok.contains("/") || tok.contains("\\") || tok.starts_with(".") || tok.starts_with("~") {
         return (tok_start, complete_filesystem_entries(s, tok))
@@ -198,7 +185,7 @@ pub fn complete_shell_token(s: ShellState, line: str, cursor: u64) -> (u64, Vec<
 
     let low = std.text.ascii_lower_str(tok)
     let out: Vec<str> = []
-    for bname in all_builtin_command_names() {
+    for bname in shell_builtin_command_names() {
         if low.is_empty() || bname.starts_with(low) {
             out.push(bname.clone())
         }
@@ -256,12 +243,6 @@ priv fn write_raw_ansi(mut host: terminal.Host, text: str) needs { terminal.Host
     let _ = host.write(b.view_of())
 }
 
-priv fn char_count_utf8(s: str) -> u64 {
-    let n: u64 = 0
-    for _ in s.chars() { n += 1 }
-    n
-}
-
 priv fn redraw_readline(
     mut host: terminal.Host,
     prompt_str: str,
@@ -286,26 +267,27 @@ priv fn redraw_readline(
             frame.push_str("\x1b[90m")
             frame.push_str(ghost)
             frame.push_str("\x1b[0m")
-            let g_chars = char_count_utf8(ghost)
-            if g_chars > 0u64 {
-                frame.push_str("\x1b[${g_chars}D")
+            let g_cols = ui.tokens.str_width_with(ghost, ui.tokens.WidthMethod.Unicode)
+            if g_cols > 0u64 {
+                frame.push_str("\x1b[${g_cols}D")
             }
         } else if cur_pos < ed.text.len() {
             let tail_v: view str = ed.text[cur_pos..]
-            let tail_chars = char_count_utf8(tail_v.to_owned())
-            if tail_chars > 0u64 {
-                frame.push_str("\x1b[${tail_chars}D")
+            let tail_cols = ui.tokens.str_width_with(tail_v.to_owned(), ui.tokens.WidthMethod.Unicode)
+            if tail_cols > 0u64 {
+                frame.push_str("\x1b[${tail_cols}D")
             }
         }
     }
     let _ = host.write(frame.view_of())
 }
 
-/// Interactive raw-mode Pure-Blood line editor (`crsh` REPL).
+/// Interactive raw-mode Pure-Blood line editor (`crsh` REPL) with a persistent F1 catalog cache.
 /// Automatically restores cooked console mode via `defer terminal.Host.close` before returning.
-pub fn shell_readline_interactive(
+pub fn shell_readline_interactive_with_cache(
     s: ShellState,
     prompt_str: str,
+    mut cache: CommandCatalogCache,
 ) -> ReadlineResult needs {
     std.sys.Fs,
     std.sys.Env,
@@ -325,6 +307,8 @@ pub fn shell_readline_interactive(
     let search_mode = false
     let search_query = ""
     let last_tab_prefix = ""
+    let finder = CommandFinderState.closed()
+    let finder_drawn = false
 
     let stream = terminal.input_stream()
     let rx = std.bytes.Bytes.new()
@@ -337,6 +321,9 @@ pub fn shell_readline_interactive(
         let deadline = terminal.InputStream.wait_deadline(stream, now + 100_000_000u64)
         let n = host.read(deadline, mut raw_buf)
         if n < 0i64 {
+            if finder_drawn {
+                write_raw_ansi(mut host, clear_finder_overlay_ansi(finder_drawn))
+            }
             return .Eof
         }
         if n > 0i64 {
@@ -350,6 +337,20 @@ pub fn shell_readline_interactive(
             let ev = terminal.decode(mut stream, rx.view_of(), ev_now)
             match ev {
                 .None => break
+                .Resize { rows: r_rows, .. } => {
+                    if finder.active {
+                        if finder_drawn {
+                            write_raw_ansi(mut host, clear_finder_overlay_ansi(finder_drawn))
+                            finder_drawn = false
+                        }
+                        let eff_rows = if r_rows > 0u32 {
+                            if r_rows > 65535u32 { 65535u16 } else { r_rows.to_u16() }
+                        } else { host.size().ws_row }
+                        finder.max_visible = compute_finder_max_visible(eff_rows)
+                        sync_finder_scroll(mut finder)
+                        dirty = true
+                    }
+                }
                 .Paste { span } => {
                     let st = span.off.to_u64()
                     let en = st + span.len.to_u64()
@@ -358,7 +359,9 @@ pub fn shell_readline_interactive(
                         let pb = std.bytes.Bytes.new()
                         pb.push_bytes(view[st..en])
                         let pasted = (pb.to_str() ?? "").replace("\r\n", " ").replace("\n", " ")
-                        if search_mode {
+                        if finder.active {
+                            let _ = finder.handle_paste(cache.entries, pasted)
+                        } else if search_mode {
                             search_query.push(pasted)
                         } else {
                             ed.insert_text(pasted)
@@ -368,6 +371,23 @@ pub fn shell_readline_interactive(
                 }
                 .Key { code, mods, kind, .. } => {
                     if kind == terminal.KEY_RELEASE { continue }
+                    if finder.active {
+                        match finder.handle_key(cache.entries, code, mods) {
+                            .Stay => { dirty = true }
+                            .Cancelled { draft_text, draft_cursor } => {
+                                write_raw_ansi(mut host, clear_finder_overlay_ansi(finder_drawn))
+                                finder_drawn = false
+                                ed.text = draft_text; ed.cursor = draft_cursor; dirty = true
+                            }
+                            .Accepted { new_text, new_cursor } => {
+                                write_raw_ansi(mut host, clear_finder_overlay_ansi(finder_drawn))
+                                finder_drawn = false
+                                ed.text = new_text; ed.cursor = new_cursor; ed.history_idx = .None; last_tab_prefix = ""; dirty = true
+                            }
+                        }
+                        continue
+                    }
+
                     let ctrl = (mods & terminal.MOD_CTRL) != 0
 
                     // Ctrl+C cancels current line cleanly
@@ -413,7 +433,7 @@ pub fn shell_readline_interactive(
                                 search_query = tmp.text
                                 dirty = true
                             }
-                        } else if code >= 32u32 && code < 0xE000u32 && !ctrl {
+                        } else if is_printable_key_scalar(code) && !ctrl {
                             let tmp = PromptEditor { text: search_query.clone(), cursor: search_query.len() }
                             tmp.insert_scalar(code)
                             search_query = tmp.text
@@ -422,7 +442,16 @@ pub fn shell_readline_interactive(
                         continue
                     }
 
-                    if code == terminal.KEY_ENTER {
+                    if code == terminal.KEY_F1 && !ctrl && (mods & terminal.MOD_ALT) == 0 {
+                        cache.ensure_fresh(s)
+                        let ws = host.size()
+                        finder = CommandFinderState.open(ed.text, ed.cursor, cache.entries)
+                        finder.max_visible = compute_finder_max_visible(ws.ws_row)
+                        sync_finder_scroll(mut finder)
+                        finder_drawn = false
+                        last_tab_prefix = ""
+                        dirty = true
+                    } else if code == terminal.KEY_ENTER {
                         // Clear any ghost text before advancing line
                         redraw_readline(mut host, prompt_str, ed, "", false, "", "")
                         write_raw_ansi(mut host, "\r\n")
@@ -550,7 +579,7 @@ pub fn shell_readline_interactive(
                                 last_tab_prefix = cur_tok
                             }
                         }
-                    } else if code >= 32u32 && code < 0xE000u32 && !ctrl && (mods & terminal.MOD_ALT) == 0 {
+                    } else if is_printable_key_scalar(code) && !ctrl && (mods & terminal.MOD_ALT) == 0 {
                         ed.insert_scalar(code)
                         last_tab_prefix = ""
                         dirty = true
@@ -561,9 +590,27 @@ pub fn shell_readline_interactive(
         }
         terminal.compact_input(mut stream, mut rx)
         if dirty {
-            let ghost = if search_mode { "" } else { find_ghost_suggestion(ed.history, ed.text) }
-            let smatch = if search_mode { find_reverse_history_match(ed.history, search_query) } else { "" }
-            redraw_readline(mut host, prompt_str, ed, ghost, search_mode, search_query, smatch)
+            if finder.active {
+                let ws = host.size()
+                let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 80u16 }
+                finder.max_visible = compute_finder_max_visible(ws.ws_row)
+                sync_finder_scroll(mut finder)
+                let frame = render_finder_overlay_ansi(prompt_str, finder.draft_text, finder, cache.entries, cols, finder_drawn)
+                write_raw_ansi(mut host, frame)
+                finder_drawn = true
+            } else {
+                let ghost = if search_mode { "" } else { find_ghost_suggestion(ed.history, ed.text) }
+                let smatch = if search_mode { find_reverse_history_match(ed.history, search_query) } else { "" }
+                redraw_readline(mut host, prompt_str, ed, ghost, search_mode, search_query, smatch)
+            }
         }
     }
+}
+
+/// Interactive raw-mode Pure-Blood line editor (`crsh` REPL) with a one-shot catalog cache.
+pub fn shell_readline_interactive(s: ShellState, prompt_str: str) -> ReadlineResult needs {
+    std.sys.Fs, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let cache = CommandCatalogCache.new()
+    shell_readline_interactive_with_cache(s, prompt_str, mut cache)
 }

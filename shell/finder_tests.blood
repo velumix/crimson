@@ -1,0 +1,585 @@
+namespace crimson
+
+priv fn test_type_text(
+    mut f: CommandFinderState,
+    catalog: Vec<CommandCandidate>,
+    text: str,
+) {
+    for ch in text.chars() {
+        let out = f.handle_key(catalog, ch, 0u8)
+        assert out == .Stay
+    }
+}
+
+test "finder cancel via Esc, Ctrl+C, Ctrl+G, and F1 preserves Unicode draft and cursor" {
+    let catalog: Vec<CommandCandidate> = [
+        CommandCandidate {
+            name: "git",
+            origin_kind: .PathExec,
+            origin: "PATH (/usr/bin)",
+            display_label: "git",
+            insert_text: "git",
+            detail: "/usr/bin/git",
+        },
+        CommandCandidate {
+            name: "grep",
+            origin_kind: .Builtin,
+            origin: "builtin",
+            display_label: "grep",
+            insert_text: "grep",
+            detail: "crsh built-in",
+        },
+    ]
+
+    let draft = "echo café 日本語 🚀 | wc"
+    let mid_cursor = "echo café 日本語 ".len()
+
+    // Esc cancels cleanly after typing, pasting, and moving selection
+    let f1 = CommandFinderState.open(draft, mid_cursor, catalog)
+    assert f1.active
+    assert f1.draft_text == draft
+    assert f1.draft_cursor == mid_cursor
+    test_type_text(mut f1, catalog, "g")
+    assert f1.handle_key(catalog, terminal.KEY_DOWN, 0u8) == .Stay
+    assert f1.handle_paste(catalog, "r") == .Stay
+    let esc_res = f1.handle_key(catalog, terminal.KEY_ESCAPE, 0u8)
+    assert !f1.active
+    assert esc_res == .Cancelled { draft_text: draft.clone(), draft_cursor: mid_cursor }
+
+    // Ctrl+C cancels finder (not prompt) and restores exact Unicode draft + cursor
+    let f2 = CommandFinderState.open(draft, mid_cursor, catalog)
+    test_type_text(mut f2, catalog, "git")
+    let ctrl_c_res = f2.handle_key(catalog, 'c', terminal.MOD_CTRL)
+    assert !f2.active
+    assert ctrl_c_res == .Cancelled { draft_text: draft.clone(), draft_cursor: mid_cursor }
+
+    // F1 and Ctrl+G also cancel cleanly, and unaligned byte cursor snaps safely to UTF-8 boundary
+    let unaligned = "echo caf".len() + 1u64
+    let expected_snapped = draft.floor_char_boundary(unaligned)
+    let f3 = CommandFinderState.open(draft, unaligned, catalog)
+    assert f3.draft_cursor == expected_snapped
+    let f1_res = f3.handle_key(catalog, terminal.KEY_F1, 0u8)
+    assert !f3.active
+    assert f1_res == .Cancelled { draft_text: draft.clone(), draft_cursor: expected_snapped }
+
+    let f4 = CommandFinderState.open(draft, mid_cursor, catalog)
+    let ctrl_g_res = f4.handle_key(catalog, 'g', terminal.MOD_CTRL)
+    assert !f4.active
+    assert ctrl_g_res == .Cancelled { draft_text: draft.clone(), draft_cursor: mid_cursor }
+}
+
+test "finder preserves duplicate PATH executables with distinct origins and unambiguous insert_text" {
+    provide { std.sys.MemFs } {
+        let is_win = std.os.target() is .Windows
+        let flavor = std.path.host_flavor()
+        let path_sep = if is_win { ";" } else { ":" }
+        let exe_ext = if is_win { ".exe" } else { "" }
+
+        std.sys.Fs.make_dir_all("bin_a")?
+        std.sys.Fs.make_dir_all("bin_b")?
+        std.sys.Fs.make_dir_all("my tools")?
+        std.sys.write_text(std.path.join_in(flavor, "bin_a", "git${exe_ext}"), "")?
+        std.sys.write_text(std.path.join_in(flavor, "bin_b", "git${exe_ext}"), "")?
+        std.sys.write_text(std.path.join_in(flavor, "my tools", "git${exe_ext}"), "")?
+
+        let sh = ShellState.new_sandboxed(".")
+        // Repeat bin_a to verify identical normalized full paths ARE deduplicated while distinct dirs stay
+        let path_val = "bin_a${path_sep}bin_b${path_sep}bin_a${path_sep}my tools"
+        shell_set_var(mut sh, "PATH", path_val)
+
+        let cache = CommandCatalogCache.new()
+        cache.ensure_fresh(sh)
+
+        let ranked = rank_command_candidates(cache.entries, "git")
+        let git_path_hits: Vec<CommandCandidate> = []
+        for idx in ranked {
+            let c = cache.entries[idx]
+            if c.origin_kind == .PathExec && c.name == "git" {
+                git_path_hits.push(c.clone())
+            }
+        }
+        assert git_path_hits.len() == 3u64
+
+        let expected_b = std.path.normalize_in(flavor, std.path.join_in(flavor, "bin_b", "git${exe_ext}"))
+        let expected_sp = std.path.normalize_in(flavor, std.path.join_in(flavor, "my tools", "git${exe_ext}"))
+
+        assert git_path_hits[0].origin == "PATH (bin_a)"
+        assert git_path_hits[0].display_label == "git${exe_ext}"
+        assert git_path_hits[0].insert_text == "git"
+
+        assert git_path_hits[1].origin == "PATH (bin_b)"
+        assert git_path_hits[1].display_label == "git${exe_ext}"
+        assert git_path_hits[1].insert_text == expected_b
+
+        assert git_path_hits[2].origin == "PATH (my tools)"
+        assert git_path_hits[2].insert_text == "\"${expected_sp}\""
+    }
+}
+
+test "finder ranking orders Exact > Prefix > Fuzzy Name > Fuzzy Detail with deterministic tie-breaking" {
+    let catalog: Vec<CommandCandidate> = [
+        CommandCandidate {
+            name: "zzz_helper",
+            origin_kind: .PathExec,
+            origin: "PATH (/opt/bin)",
+            display_label: "zzz_helper",
+            insert_text: "zzz_helper",
+            detail: "runs grep search",
+        },
+        CommandCandidate {
+            name: "get_repo",
+            origin_kind: .PathExec,
+            origin: "PATH (/usr/bin)",
+            display_label: "get_repo",
+            insert_text: "get_repo",
+            detail: "/usr/bin/get_repo",
+        },
+        CommandCandidate {
+            name: "grepper",
+            origin_kind: .PathExec,
+            origin: "PATH (/usr/bin)",
+            display_label: "grepper",
+            insert_text: "grepper",
+            detail: "/usr/bin/grepper",
+        },
+        CommandCandidate {
+            name: "grep_extra",
+            origin_kind: .PathExec,
+            origin: "PATH (/usr/bin)",
+            display_label: "grep_extra",
+            insert_text: "grep_extra",
+            detail: "/usr/bin/grep_extra",
+        },
+        CommandCandidate {
+            name: "grep",
+            origin_kind: .History,
+            origin: "history",
+            display_label: "grep",
+            insert_text: "grep",
+            detail: "",
+        },
+        CommandCandidate {
+            name: "grep",
+            origin_kind: .PathExec,
+            origin: "PATH (/usr/bin)",
+            display_label: "grep",
+            insert_text: "/usr/bin/grep",
+            detail: "/usr/bin/grep",
+        },
+        CommandCandidate {
+            name: "grep",
+            origin_kind: .Function,
+            origin: "function",
+            display_label: "grep",
+            insert_text: "grep",
+            detail: "echo custom",
+        },
+        CommandCandidate {
+            name: "grep",
+            origin_kind: .Alias,
+            origin: "alias",
+            display_label: "grep",
+            insert_text: "grep",
+            detail: "grep -n",
+        },
+        CommandCandidate {
+            name: "grep",
+            origin_kind: .Builtin,
+            origin: "builtin",
+            display_label: "grep",
+            insert_text: "grep",
+            detail: "crsh built-in",
+        },
+        CommandCandidate {
+            name: "xyz123",
+            origin_kind: .Builtin,
+            origin: "builtin",
+            display_label: "xyz123",
+            insert_text: "xyz123",
+            detail: "unrelated",
+        },
+    ]
+
+    let ranked = rank_command_candidates(catalog, "grep")
+    assert ranked.len() == 9u64
+
+    // Tier 0 (exact) tie-broken by Builtin < Alias < Function < PathExec < History
+    assert catalog[ranked[0]].origin_kind == .Builtin
+    assert catalog[ranked[1]].origin_kind == .Alias
+    assert catalog[ranked[2]].origin_kind == .Function
+    assert catalog[ranked[3]].origin_kind == .PathExec
+    assert catalog[ranked[4]].origin_kind == .History
+
+    // Tier 1 (prefix) tie-broken alphabetically
+    assert catalog[ranked[5]].name == "grep_extra"
+    assert catalog[ranked[6]].name == "grepper"
+
+    // Tier 2 (fuzzy name) ahead of Tier 3 (fuzzy detail)
+    assert catalog[ranked[7]].name == "get_repo"
+    assert catalog[ranked[8]].name == "zzz_helper"
+}
+
+test "finder Enter inserts command or mid-line text without executing and handles 0 matches safely" {
+    let catalog: Vec<CommandCandidate> = [
+        CommandCandidate {
+            name: "sort-by",
+            origin_kind: .Builtin,
+            origin: "builtin",
+            display_label: "sort-by",
+            insert_text: "sort-by",
+            detail: "crsh built-in",
+        },
+        CommandCandidate {
+            name: "git",
+            origin_kind: .PathExec,
+            origin: "PATH (/usr/bin)",
+            display_label: "git",
+            insert_text: "git",
+            detail: "/usr/bin/git",
+        },
+        CommandCandidate {
+            name: "grep",
+            origin_kind: .Builtin,
+            origin: "builtin",
+            display_label: "grep",
+            insert_text: "grep",
+            detail: "crsh built-in",
+        },
+    ]
+
+    // Command-token replacement at start of line
+    let (t1, c1) = apply_finder_insertion("gi", 2u64, "git")
+    assert t1 == "git"
+    assert c1 == 3u64
+
+    // Command-token replacement after row pipe |>
+    let (t2, c2) = apply_finder_insertion("ps --all |> sor", 15u64, "sort-by")
+    assert t2 == "ps --all |> sort-by"
+    assert c2 == 19u64
+
+    // Command-token replacement after pipe with Unicode earlier on line
+    let pipe_draft = "echo café | gr"
+    let (t3, c3) = apply_finder_insertion(pipe_draft, pipe_draft.len(), "grep")
+    assert t3 == "echo café | grep"
+    assert c3 == t3.len()
+
+    // Mid-line insertion in argument position preserves surrounding Unicode bytes
+    let uni_draft = "echo café 日本語 🚀 | wc"
+    let after_cafe_sp = "echo café ".len()
+    let (t4, c4) = apply_finder_insertion(uni_draft, after_cafe_sp, "git")
+    assert t4 == "echo café git日本語 🚀 | wc"
+    assert c4 == after_cafe_sp + 3u64
+
+    // State machine Enter on match returns Accepted (never executes)
+    let f_acc = CommandFinderState.open("ps --all |> so", 14u64, catalog)
+    test_type_text(mut f_acc, catalog, "sort-by")
+    let acc_res = f_acc.handle_key(catalog, terminal.KEY_ENTER, 0u8)
+    assert !f_acc.active
+    assert acc_res == .Accepted { new_text: "ps --all |> sort-by", new_cursor: 19u64 }
+
+    // State machine query editing (Backspace, Ctrl+W, Ctrl+U) + Enter with 0 matches safely cancels
+    let f_zero = CommandFinderState.open("echo café 🚀", 5u64, catalog)
+    test_type_text(mut f_zero, catalog, "foo bar")
+    assert f_zero.handle_key(catalog, terminal.KEY_BACKSPACE, 0u8) == .Stay
+    assert f_zero.query == "foo ba"
+    assert f_zero.handle_key(catalog, 'w', terminal.MOD_CTRL) == .Stay
+    assert f_zero.query == "foo "
+    assert f_zero.handle_key(catalog, 'u', terminal.MOD_CTRL) == .Stay
+    assert f_zero.query == ""
+    test_type_text(mut f_zero, catalog, "zzzz_nonexistent_cmd")
+    assert f_zero.matches.is_empty()
+    let zero_res = f_zero.handle_key(catalog, terminal.KEY_ENTER, 0u8)
+    assert !f_zero.active
+    assert zero_res == .Cancelled { draft_text: "echo café 🚀", draft_cursor: 5u64 }
+}
+
+test "finder two-tier catalog cache invalidates selectively and skips UNC WSL PATH entries" {
+    provide { std.sys.MemFs } {
+        let is_win = std.os.target() is .Windows
+        let flavor = std.path.host_flavor()
+        let path_sep = if is_win { ";" } else { ":" }
+        let exe_ext = if is_win { ".exe" } else { "" }
+
+        std.sys.Fs.make_dir_all("bin1")?
+        std.sys.Fs.make_dir_all("bin2")?
+        std.sys.write_text(std.path.join_in(flavor, "bin1", "alpha${exe_ext}"), "")?
+        std.sys.write_text(std.path.join_in(flavor, "bin2", "beta${exe_ext}"), "")?
+
+        let wsl_dir = r#"\\wsl$\Ubuntu\usr\bin"#
+        let wsl_local = r#"\\wsl.localhost\Arch\usr\bin"#
+        if (try std.sys.Fs.make_dir_all(wsl_dir)) is .Ok(()) {
+            let _ = try std.sys.write_text(std.path.join_in(flavor, wsl_dir, "wslghost${exe_ext}"), "")
+        }
+
+        let sh = ShellState.new_sandboxed(".")
+        shell_set_var(mut sh, "PATH", "bin1${path_sep}${wsl_dir}${path_sep}${wsl_local}")
+
+        let cache = CommandCatalogCache.new()
+        cache.ensure_fresh(sh)
+        assert cache.loaded
+        assert cache.path_loaded
+        assert cache.path_scan_count == 1u64
+        assert cache.rebuild_count == 1u64
+
+        // Confirm UNC \\wsl directories were skipped and never yielded candidates
+        let saw_wsl = for c in cache.entries {
+            if std.text.ascii_lower_str(c.origin).contains("wsl") || c.name == "wslghost" {
+                break true
+            }
+        } else {
+            false
+        }
+        assert !saw_wsl
+
+        // Repeat call with unchanged ShellState is a zero-work no-op
+        cache.ensure_fresh(sh)
+        assert cache.path_scan_count == 1u64
+        assert cache.rebuild_count == 1u64
+
+        // Alias change triggers Tier 2 rebuild only (no PATH rescan)
+        shell_set_alias(mut sh, "gs", "git status")
+        cache.ensure_fresh(sh)
+        assert cache.path_scan_count == 1u64
+        assert cache.rebuild_count == 2u64
+
+        // Function change triggers Tier 2 rebuild only (no PATH rescan)
+        shell_set_func(mut sh, "deploy", "echo deploying\necho done")
+        cache.ensure_fresh(sh)
+        assert cache.path_scan_count == 1u64
+        assert cache.rebuild_count == 3u64
+
+        // History change triggers Tier 2 rebuild only (no PATH rescan)
+        sh.history.push("git log --oneline")
+        cache.ensure_fresh(sh)
+        assert cache.path_scan_count == 1u64
+        assert cache.rebuild_count == 4u64
+
+        // PATH change triggers Tier 1 PATH rescan AND Tier 2 rebuild
+        shell_set_var(mut sh, "PATH", "bin1${path_sep}bin2")
+        cache.ensure_fresh(sh)
+        assert cache.path_scan_count == 2u64
+        assert cache.rebuild_count == 5u64
+
+        let has_beta = for c in cache.entries {
+            if c.origin_kind == .PathExec && c.name == "beta" { break true }
+        } else {
+            false
+        }
+        assert has_beta
+    }
+}
+
+test "finder ANSI overlay sanitizes control hazards and clears cleanly" {
+    let catalog: Vec<CommandCandidate> = [
+        CommandCandidate {
+            name: "evil\x1b]0;pwn\x07cmd",
+            origin_kind: .PathExec,
+            origin: "PATH (/very/long/directory/path/that/should/middle/truncate/cleanly/bin)",
+            display_label: "evil\x1b]0;pwn\x07cmd",
+            insert_text: "evil\x1b[31mcmd",
+            detail: "\x1b[2Jwipe",
+        },
+        CommandCandidate {
+            name: "git",
+            origin_kind: .PathExec,
+            origin: "PATH (/usr/bin)",
+            display_label: "git",
+            insert_text: "git",
+            detail: "/usr/bin/git",
+        },
+    ]
+
+    let f = CommandFinderState.open("echo hi", 7u64, catalog)
+    let first = render_finder_overlay_ansi(
+        "\x1b]0;crsh: repo\x07\x1b[1;31m◆ crsh\x1b[0m > ",
+        "echo \x1b[2Jhi",
+        f,
+        catalog,
+        72u16,
+        false,
+    )
+    assert !first.starts_with("\x1b[1A")
+    assert first.contains("F1 Find: ")
+    assert first.contains("→ ")
+    assert first.contains("[")
+    assert first.contains("\x1b[J")
+    assert !first.contains("\x1b]0;pwn")
+    assert !first.contains("\x1b[2J")
+    assert !first.contains("\x1b[31m")
+    assert !first.contains("\x07")
+
+    let redraw = render_finder_overlay_ansi("crsh> ", "echo hi", f, catalog, 40u16, true)
+    assert redraw.starts_with("\x1b[1A")
+    assert redraw.contains("\x1b[J")
+    assert !redraw.contains("\x1b]0;pwn")
+    assert !redraw.contains("\x1b[2J")
+
+    assert clear_finder_overlay_ansi(false) == ""
+    let clr = clear_finder_overlay_ansi(true)
+    assert clr.contains("\x1b[J")
+    assert clr.contains("\x1b[1A")
+}
+
+test "finder builtins list and row-pipe Tab completion stay consistent" {
+    provide { std.sys.MemFs } {
+        let builtins = shell_builtin_command_names()
+        let sha_hits: Vec<str> = []
+        for b in builtins {
+            if b.starts_with("sha") { sha_hits.push(b.clone()) }
+        }
+        assert sha_hits == ["sha1", "sha256"]
+
+        let sh = ShellState.new_sandboxed(".")
+        let (tok_start, cands) = complete_shell_token(sh, "ps --all |> sor", 15u64)
+        assert tok_start == 12u64
+        assert cands == ["sort", "sort-by"]
+    }
+}
+
+test "finder preserves PATH precedence over alphabetical origin and preserves history recency" {
+    provide { std.sys.MemFs } {
+        let is_win = std.os.target() is .Windows
+        let flavor = std.path.host_flavor()
+        let path_sep = if is_win { ";" } else { ":" }
+        let exe_ext = if is_win { ".exe" } else { "" }
+
+        std.sys.Fs.make_dir_all("z_first")?
+        std.sys.Fs.make_dir_all("a_second")?
+        std.sys.write_text(std.path.join_in(flavor, "z_first", "git${exe_ext}"), "")?
+        std.sys.write_text(std.path.join_in(flavor, "a_second", "git${exe_ext}"), "")?
+
+        let sh = ShellState.new_sandboxed(".")
+        shell_set_var(mut sh, "PATH", "z_first${path_sep}a_second")
+        // History chronological oldest -> newest; finder should preserve most-recent-first
+        sh.history.push("git zebra")
+        sh.history.push("git alpha")
+        sh.history.push("git middle")
+
+        let cache = CommandCatalogCache.new()
+        cache.ensure_fresh(sh)
+        let ranked = rank_command_candidates(cache.entries, "git")
+
+        let git_paths: Vec<CommandCandidate> = []
+        let git_hist: Vec<str> = []
+        for idx in ranked {
+            let c = cache.entries[idx]
+            if c.origin_kind == .PathExec && c.name == "git" { git_paths.push(c.clone()) }
+            else if c.origin_kind == .History { git_hist.push(c.name.clone()) }
+        }
+        assert git_paths.len() == 2u64
+        assert git_paths[0].origin == "PATH (z_first)"
+        assert git_paths[0].insert_text == "git"
+        assert git_paths[1].origin == "PATH (a_second)"
+        assert git_paths[1].insert_text == std.path.normalize_in(flavor, std.path.join_in(flavor, "a_second", "git${exe_ext}"))
+        assert git_hist == ["git middle", "git alpha", "git zebra"]
+    }
+}
+
+test "finder does not promote shadowed PATH entries into Tier 1 via drive or dir prefix" {
+    let catalog: Vec<CommandCandidate> = [
+        CommandCandidate {
+            name: "awk", origin_kind: .PathExec, origin: "PATH (C:\\tools)",
+            display_label: "awk.exe", insert_text: "C:\\tools\\awk.exe", detail: "C:\\tools\\awk.exe",
+        },
+        CommandCandidate {
+            name: "cargo", origin_kind: .PathExec, origin: "PATH (C:\\cargo\\bin)",
+            display_label: "cargo.exe", insert_text: "cargo", detail: "C:\\cargo\\bin\\cargo.exe",
+        },
+        CommandCandidate {
+            name: "cat", origin_kind: .Builtin, origin: "builtin",
+            display_label: "cat", insert_text: "cat", detail: "crsh built-in",
+        },
+    ]
+    let ranked = rank_command_candidates(catalog, "c")
+    assert ranked.len() >= 2u64
+    assert catalog[ranked[0]].name == "cat"
+    assert catalog[ranked[1]].name == "cargo"
+    if ranked.len() > 2u64 {
+        assert catalog[ranked[2]].name == "awk"
+    }
+
+    // Explicit path separator query still matches full insert_text in Tier 1
+    let path_ranked = rank_command_candidates(catalog, "c:\\tools")
+    assert path_ranked.len() == 1u64
+    assert catalog[path_ranked[0]].name == "awk"
+}
+
+test "finder Windows exe/com takes bare-name precedence over earlier cmd/bat scripts" {
+    let entries: Vec<PathExecEntry> = [
+        PathExecEntry { name: "tool", file_name: "tool.cmd", dir: "C:\\early", full_path: "C:\\early\\tool.cmd" },
+        PathExecEntry { name: "tool", file_name: "tool.exe", dir: "C:\\late", full_path: "C:\\late\\tool.exe" },
+        PathExecEntry { name: "onlycmd", file_name: "onlycmd.cmd", dir: "C:\\early", full_path: "C:\\early\\onlycmd.cmd" },
+        PathExecEntry { name: "onlycmd", file_name: "onlycmd.bat", dir: "C:\\late", full_path: "C:\\late\\onlycmd.bat" },
+    ]
+    let empty_claimed: Set<str> = Set.new()
+    let cands = build_path_exec_candidates(entries, empty_claimed, true)
+    assert cands.len() == 4u64
+    assert cands[0].display_label == "tool.exe"
+    assert cands[0].insert_text == "tool"
+    assert cands[1].display_label == "tool.cmd"
+    assert cands[1].insert_text == "C:\\early\\tool.cmd"
+    assert cands[2].display_label == "onlycmd.cmd"
+    assert cands[2].insert_text == "onlycmd"
+    assert cands[3].display_label == "onlycmd.bat"
+    assert cands[3].insert_text == "C:\\late\\onlycmd.bat"
+
+    let ranked = rank_command_candidates(cands, "tool")
+    assert ranked.len() == 2u64
+    assert cands[ranked[0]].display_label == "tool.exe"
+    assert cands[ranked[0]].insert_text == "tool"
+    assert cands[ranked[1]].display_label == "tool.cmd"
+}
+
+test "finder respects terminal height ws_row, keeps overflowing query tail visible, and accepts emoji keystrokes" {
+    assert compute_finder_max_visible(0u16) == 8u64
+    assert compute_finder_max_visible(1u16) == 0u64
+    assert compute_finder_max_visible(2u16) == 0u64
+    assert compute_finder_max_visible(5u16) == 3u64
+    assert compute_finder_max_visible(24u16) == 8u64
+
+    assert is_printable_key_scalar('a')
+    assert is_printable_key_scalar(0x1F680u32)
+    assert is_printable_key_scalar(0xFF21u32)
+    assert !is_printable_key_scalar(terminal.KEY_F1)
+    assert !is_printable_key_scalar(127u32)
+    assert !is_printable_key_scalar(10u32)
+
+    let catalog: Vec<CommandCandidate> = [
+        CommandCandidate { name: "cmd1", origin_kind: .Builtin, origin: "builtin", display_label: "cmd1", insert_text: "cmd1", detail: "" },
+        CommandCandidate { name: "cmd2", origin_kind: .Builtin, origin: "builtin", display_label: "cmd2", insert_text: "cmd2", detail: "" },
+        CommandCandidate { name: "cmd3", origin_kind: .Builtin, origin: "builtin", display_label: "cmd3", insert_text: "cmd3", detail: "" },
+        CommandCandidate { name: "cmd4", origin_kind: .Builtin, origin: "builtin", display_label: "cmd4", insert_text: "cmd4", detail: "" },
+        CommandCandidate { name: "cmd5", origin_kind: .Builtin, origin: "builtin", display_label: "cmd5", insert_text: "cmd5", detail: "" },
+        CommandCandidate { name: "🚀deploy", origin_kind: .History, origin: "history", display_label: "🚀deploy", insert_text: "🚀deploy", detail: "" },
+    ]
+
+    // ws_row = 5 -> max_visible = 3 -> 1 header break + 3 candidate breaks = 4 CRLFs total
+    let f = CommandFinderState.open("echo", 4u64, catalog)
+    f.max_visible = compute_finder_max_visible(5u16)
+    let r5 = render_finder_overlay_ansi("crsh> ", "echo", f, catalog, 60u16, false)
+    assert r5.count("\r\n") == 4u64
+    assert r5.contains("\x1b[3A")
+
+    // ws_row = 2 -> max_visible = 0 -> only Row 0 + Row 1 (1 CRLF), no \x1b[0A, no body rows
+    f.max_visible = compute_finder_max_visible(2u16)
+    let r2 = render_finder_overlay_ansi("crsh> ", "echo", f, catalog, 60u16, false)
+    assert r2.count("\r\n") == 1u64
+    assert r2.contains("\x1b[J")
+    assert !r2.contains("\x1b[0A")
+    assert !r2.contains("→ ")
+
+    // Narrow cols = 20 clips query on the left so active tail stays visible
+    let f_narrow = CommandFinderState.open("echo", 4u64, catalog)
+    test_type_text(mut f_narrow, catalog, "very_long_command_query_tail")
+    let r_narrow = render_finder_overlay_ansi("crsh> ", "echo", f_narrow, catalog, 20u16, false)
+    assert r_narrow.contains("F1: ")
+    assert r_narrow.contains("tail")
+    assert !r_narrow.contains("very_long")
+
+    // Direct non-PUA emoji scalar keystroke (🚀 = 0x1F680) enters query and matches
+    let f_emoji = CommandFinderState.open("", 0u64, catalog)
+    assert f_emoji.handle_key(catalog, 0x1F680u32, 0u8) == .Stay
+    assert f_emoji.query == "🚀"
+    assert f_emoji.matches.len() == 1u64
+    assert catalog[f_emoji.matches[0]].name == "🚀deploy"
+}

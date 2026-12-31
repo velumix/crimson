@@ -1,0 +1,326 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Structured Process Row Collectors (`ps --all` / `--windows` / `--linux`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+priv enum PsHostScope { Default, Windows, Linux, All }
+
+/// Host/distro metadata and optional name filter for parsing Linux `ps` output.
+pub struct LinuxPsParseSpec {
+    pub host_label: str = "Linux"
+    pub distro: str = ""
+    pub name_filter: str = ""
+}
+
+/// Returns the standard column names and types for structured `ps` row tables.
+pub fn ps_row_columns() -> (Vec<str>, Vec<RowType>) {
+    (["host", "name", "pid", "cpu", "rss_mb"], [.Text, .Text, .Int, .Float, .Float])
+}
+
+priv fn round_mb_2dp(mb: f64) -> f64 { std.f64.round(mb * 100.0) / 100.0 }
+priv fn kib_to_decimal_mb(kib: f64) -> f64 { round_mb_2dp((kib * 1024.0) / 1_000_000.0) }
+
+priv fn parse_csv_line(line: str) -> Vec<str> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(line)
+    let d = raw.view_of()
+    let n = d.len()
+    let fields: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        let cur = std.bytes.Bytes.new()
+        if d[i] == '"' {
+            i += 1u64
+            while i < n {
+                if d[i] == '"' {
+                    if i + 1u64 < n && d[i + 1u64] == '"' { cur.push_byte('"'); i += 2u64 }
+                    else { i += 1u64; break }
+                } else { cur.push_byte(d[i]); i += 1u64 }
+            }
+            fields.push(cur.to_str() ?? "")
+            while i < n && (d[i] == ' ' || d[i] == '\t') { i += 1u64 }
+        } else {
+            while i < n && d[i] != ',' { cur.push_byte(d[i]); i += 1u64 }
+            fields.push((cur.to_str() ?? "").trim())
+        }
+        if i < n && d[i] == ',' {
+            i += 1u64
+            if i == n { fields.push("") }
+        }
+    }
+    fields
+}
+
+priv fn parse_win_mem_mb(raw: str) -> RowVal {
+    let t = raw.trim()
+    if t.is_empty() || std.text.eq_ignore_ascii_case(t, "N/A") { return .Null }
+    let b = std.bytes.Bytes.new()
+    b.push_str(t)
+    let d = b.view_of()
+    let unit_start = d.len()
+    while unit_start > 0u64 && std.text.is_ascii_alpha(d[unit_start - 1u64]) { unit_start -= 1u64 }
+    let num_b = std.bytes.Bytes.new()
+    for i in 0..unit_start {
+        let ch = d[i]
+        if ch == ',' || ch == ' ' || ch == '\t' { continue }
+        if ch == 0xC2u8 && i + 1u64 < unit_start && d[i + 1u64] == 0xA0u8 { continue }
+        if ch == 0xA0u8 && i > 0u64 && d[i - 1u64] == 0xC2u8 { continue }
+        num_b.push_byte(ch)
+    }
+    let unit_b = std.bytes.Bytes.new()
+    for i in unit_start..d.len() { unit_b.push_byte(std.text.ascii_lower(d[i])) }
+    let .Some(val) = parse_row_f64(num_b.to_str() ?? "") else { return .Null }
+    if val < 0.0 { return .Null }
+    let unit = unit_b.to_str() ?? ""
+    if unit == "k" || unit == "kb" || unit.is_empty() { .Float { value: kib_to_decimal_mb(val) } }
+    else if unit == "m" || unit == "mb" { .Float { value: round_mb_2dp((val * 1_048_576.0) / 1_000_000.0) } }
+    else if unit == "g" || unit == "gb" { .Float { value: round_mb_2dp((val * 1_073_741_824.0) / 1_000_000.0) } }
+    else if unit == "b" { .Float { value: round_mb_2dp(val / 1_000_000.0) } }
+    else { .Null }
+}
+
+/// Parses `tasklist.exe /FO CSV /NH` output into a typed `RowTable` with private Windows `RowIdentity`.
+pub fn parse_windows_tasklist_csv(raw: str, name_filter: str) -> RowTable {
+    let (columns, col_types) = ps_row_columns()
+    let rows: Vec<RowRecord> = []
+    let filt_low = std.text.ascii_lower_str(name_filter.trim())
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() || !t.starts_with("\"") { continue }
+        let f = parse_csv_line(t)
+        if f.len() < 5u64 { continue }
+        let .Some(pid) = parse_row_i64(f[1].trim()) else { continue }
+        if pid < 0i64 { continue }
+        let name = f[0]
+        if !filt_low.is_empty() && !std.text.ascii_lower_str(name).contains(filt_low) { continue }
+        let identity = RowIdentity { host: "Windows", distro: "", session: "${f[2]}#${f[3]}", pid: .Some(pid), created_at: "" }
+        rows.push(RowRecord {
+            fields: [.Text { value: "Windows" }, .Text { value: name.clone() }, .Int { value: pid }, .Null, parse_win_mem_mb(f[4])],
+            identity,
+        })
+    }
+    RowTable { columns, col_types, rows }
+}
+
+priv fn next_ws_token(raw: [u8], start: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    let i = start
+    while i < n && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+    if i >= n { return .None }
+    let tok = std.bytes.Bytes.new()
+    while i < n && raw[i] != ' ' && raw[i] != '\t' { tok.push_byte(raw[i]); i += 1u64 }
+    .Some((tok.to_str() ?? "", i))
+}
+
+/// Parses `ps -eo pid=,rss=,comm=` output into a typed `RowTable` with private Linux `RowIdentity`.
+pub fn parse_linux_ps_output(raw: str, spec: LinuxPsParseSpec) -> RowTable {
+    let (columns, col_types) = ps_row_columns()
+    let rows: Vec<RowRecord> = []
+    let filt_low = std.text.ascii_lower_str(spec.name_filter.trim())
+    let shown_host = if spec.host_label.is_empty() { "Linux" } else { spec.host_label.clone() }
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let lb = std.bytes.Bytes.new()
+        lb.push_str(t)
+        let d = lb.view_of()
+        let .Some((pid_tok, after_pid)) = next_ws_token(d, 0u64) else { continue }
+        let .Some(pid) = parse_row_i64(pid_tok) else { continue }
+        if pid < 0i64 { continue }
+        let .Some((rss_tok, after_rss)) = next_ws_token(d, after_pid) else { continue }
+        let rest_start = after_rss
+        while rest_start < d.len() && (d[rest_start] == ' ' || d[rest_start] == '\t') { rest_start += 1u64 }
+        if rest_start >= d.len() { continue }
+        let comm_b = std.bytes.Bytes.new()
+        comm_b.push_bytes(d[rest_start..d.len()])
+        let comm = (comm_b.to_str() ?? "").trim()
+        if comm.is_empty() { continue }
+        if !filt_low.is_empty() && !std.text.ascii_lower_str(comm).contains(filt_low) { continue }
+        let rss_val: RowVal = match parse_row_f64(rss_tok) {
+            .Some(kib) if kib >= 0.0 => .Float { value: kib_to_decimal_mb(kib) }
+            _ => .Null
+        }
+        let identity = RowIdentity { host: shown_host.clone(), distro: spec.distro.clone(), session: "", pid: .Some(pid), created_at: "" }
+        rows.push(RowRecord {
+            fields: [.Text { value: shown_host.clone() }, .Text { value: comm }, .Int { value: pid }, .Null, rss_val],
+            identity,
+        })
+    }
+    RowTable { columns, col_types, rows }
+}
+
+/// Extracts the leading WSL distro name line (fallback `"WSL"`) and parses remaining `ps` lines.
+pub fn parse_wsl_distro_and_ps_output(raw: str, name_filter: str) -> RowTable {
+    let distro = ""
+    let seen_header = false
+    let rest = std.bytes.Bytes.new()
+    for line in raw.lines() {
+        if !seen_header {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            distro = t
+            seen_header = true
+        } else {
+            rest.push_str(line)
+            rest.push_byte('\n')
+        }
+    }
+    let resolved = if distro.is_empty() { "WSL" } else { distro }
+    parse_linux_ps_output(
+        rest.to_str() ?? "",
+        LinuxPsParseSpec { host_label: resolved.clone(), distro: resolved, name_filter: name_filter.clone() },
+    )
+}
+
+priv fn run_ps_collector_cmd(
+    cmd: std.sys.Command,
+    label: str,
+    allow_nonzero_stdout: bool,
+) -> Result<str, str> needs { std.sys.Process } {
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let rc = match out.status { .Code { code } => code.to_u64(), _ => 1u64 }
+            if rc != 0u64 && (!allow_nonzero_stdout || out.stdout.trim().is_empty()) {
+                let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "exited with status $rc" }
+                return .Err("ps: $label collector failed: $detail\n")
+            }
+            .Ok(out.stdout)
+        }
+        .Err(std.sys.IoError { path, kind }) => .Err("ps: $label collector '$path': $kind\n")
+    }
+}
+
+priv fn collect_windows_ps_rows(name_filter: str, timeout_ns: u64) -> Result<RowTable, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("tasklist.exe")
+    cmd.args = ["/FO", "CSV", "/NH"]
+    cmd.timeout_ns = if timeout_ns > 0u64 { timeout_ns } else { 8_000_000_000u64 }
+    match run_ps_collector_cmd(cmd, "windows", false) {
+        .Ok(raw) => .Ok(parse_windows_tasklist_csv(raw, name_filter))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn collect_linux_ps_rows(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    name_filter: str,
+    timeout_ns: u64,
+) -> Result<RowTable, str> needs { std.sys.Process } {
+    let eff_timeout = if timeout_ns > 0u64 { timeout_ns } else { 8_000_000_000u64 }
+    if std.os.target() is .Windows {
+        let root = shell_get_var(s, [], "SystemRoot") ?? "C:\\Windows"
+        let distro = shell_get_var(s, extra, "CRSH_WSL_DISTRO") ?? ""
+        let user = shell_get_var(s, extra, "CRSH_WSL_USER") ?? ""
+        let cmd = std.sys.command(wsl_program(root))
+        let wsl_args = wsl_options(distro, user)
+        if distro.is_empty() {
+            wsl_args.push("--exec")
+            wsl_args.push("sh")
+            wsl_args.push("-c")
+            wsl_args.push(r#"printf "%s\n" "${WSL_DISTRO_NAME:-WSL}"; ps -eo pid=,rss=,comm="#)
+            cmd.args = wsl_args
+            cmd.timeout_ns = eff_timeout
+            match run_ps_collector_cmd(cmd, "linux", false) {
+                .Ok(raw) => .Ok(parse_wsl_distro_and_ps_output(raw, name_filter))
+                .Err(e) => .Err(e)
+            }
+        } else {
+            wsl_args.push("--exec"); wsl_args.push("ps"); wsl_args.push("-eo"); wsl_args.push("pid=,rss=,comm=")
+            cmd.args = wsl_args
+            cmd.timeout_ns = eff_timeout
+            match run_ps_collector_cmd(cmd, "linux", false) {
+                .Ok(raw) => .Ok(parse_linux_ps_output(raw, LinuxPsParseSpec { host_label: distro.clone(), distro, name_filter: name_filter.clone() }))
+                .Err(e) => .Err(e)
+            }
+        }
+    } else {
+        let host_label = match std.os.target() { .MacOs => "macOS", _ => "Linux" }
+        let cmd = std.sys.command("ps")
+        cmd.args = ["-eo", "pid=,rss=,comm="]
+        cmd.timeout_ns = eff_timeout
+        match run_ps_collector_cmd(cmd, "linux", false) {
+            .Ok(raw) => .Ok(parse_linux_ps_output(raw, LinuxPsParseSpec { host_label, distro: "", name_filter: name_filter.clone() }))
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+priv fn ps_source_err(code: u64, move stderr: str) -> RowSourceResult {
+    RowSourceResult { code, rows: .None, stderr }
+}
+
+priv fn ps_source_from_result(move res: Result<RowTable, str>) -> RowSourceResult {
+    match move res {
+        .Ok(tbl) => RowSourceResult { code: 0u64, rows: .Some(tbl), stderr: "" }
+        .Err(e) => ps_source_err(1u64, move e)
+    }
+}
+
+priv fn run_ps_row_source(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> RowSourceResult needs { std.sys.Process } {
+    let scope: PsHostScope = .Default
+    let name_filter = ""
+    for i in 1..args.len() {
+        let a = args[i]
+        let next_scope: Option<PsHostScope> = if a == "--all" { .Some(.All) }
+            else if a == "--windows" { .Some(.Windows) }
+            else if a == "--linux" { .Some(.Linux) }
+            else { .None }
+        if next_scope is .Some(ns) {
+            if scope != .Default && scope != ns {
+                return ps_source_err(2u64, "ps: conflicting host flags (use at most one of --all, --windows, --linux)\n")
+            }
+            scope = ns
+        } else if a.starts_with("-") {
+            return ps_source_err(2u64, "ps: unknown flag '$a' (supported: --all, --windows, --linux)\n")
+        } else if name_filter.is_empty() {
+            name_filter = a.clone()
+        } else {
+            return ps_source_err(2u64, "ps: unexpected argument '$a'\n")
+        }
+    }
+    if s.sandbox || s.read_only {
+        return ps_source_err(2u64, "ps: host process collection requires an unrestricted crsh session\n")
+    }
+    let is_win = std.os.target() is .Windows
+    let eff_scope: PsHostScope = match scope {
+        .Default => if is_win { .Windows } else { .Linux }
+        other => other
+    }
+    if !is_win && eff_scope == .Windows {
+        return ps_source_err(2u64, "ps: --windows requires Windows\n")
+    }
+    match eff_scope {
+        .Windows => ps_source_from_result(collect_windows_ps_rows(name_filter, timeout_ns))
+        .Linux => ps_source_from_result(collect_linux_ps_rows(s, extra, name_filter, timeout_ns))
+        .All => {
+            if !is_win {
+                return ps_source_from_result(collect_linux_ps_rows(s, extra, name_filter, timeout_ns))
+            }
+            let win_res = collect_windows_ps_rows(name_filter, timeout_ns)
+            let lin_res = collect_linux_ps_rows(s, extra, name_filter, timeout_ns)
+            match move win_res {
+                .Ok(win_tbl) => match move lin_res {
+                    .Ok(lin_tbl) => {
+                        let RowTable { columns, col_types, rows: win_rows } = move win_tbl
+                        let RowTable { rows: lin_rows, .. } = move lin_tbl
+                        for row in move lin_rows { win_rows.push(move row) }
+                        RowSourceResult { code: 0u64, rows: .Some(RowTable { columns, col_types, rows: win_rows }), stderr: "" }
+                    }
+                    .Err(lin_err) => RowSourceResult { code: 1u64, rows: .Some(win_tbl), stderr: lin_err }
+                }
+                .Err(win_err) => match move lin_res {
+                    .Ok(lin_tbl) => RowSourceResult { code: 1u64, rows: .Some(lin_tbl), stderr: win_err }
+                    .Err(lin_err) => ps_source_err(1u64, "${win_err}${lin_err}")
+                }
+            }
+        }
+        .Default => ps_source_err(1u64, "ps: internal host scope error\n")
+    }
+}

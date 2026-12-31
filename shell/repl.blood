@@ -186,13 +186,14 @@ pub fn run_shell_cli(args: Vec<str>, default_sandbox: bool) -> u8 needs {
     let interactive_tty = is_tty && std.sys.Stdio.is_tty(0)
     state.interactive_inherit = interactive_tty
     if is_tty {
-        shell_write_out("\x1b[1;31m◆ Crimson Shell (crsh)\x1b[0m   \x1b[90mTab complete • Ctrl+R search • 'help'\x1b[0m\n\n")
+        shell_write_out("\x1b[1;31m◆ Crimson Shell (crsh)\x1b[0m   \x1b[90mF1 find • Tab complete • Ctrl+R search • 'help'\x1b[0m\n\n")
     }
     let pending = std.bytes.Bytes.new()
+    let finder_cache = CommandCatalogCache.new()
     loop {
         let prompt = format_repl_prompt(state, is_tty)
         let line_opt: Option<str> = if interactive_tty {
-            match shell_readline_interactive(state, prompt) {
+            match shell_readline_interactive_with_cache(state, prompt, mut finder_cache) {
                 .Line { text } => .Some(text)
                 .Cancelled => continue
                 .Eof => .None

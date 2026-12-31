@@ -191,108 +191,270 @@ priv fn run_external_stage(
 // Pipeline & List Evaluator
 // ---------------------------------------------------------------------------
 
+priv enum PipePayload {
+    None
+    Text { text: str }
+    Rows { table: RowTable }
+}
+
+priv fn is_ps_row_source_cmd(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == "ps" || low == "gps" || low == "get-process"
+}
+
+priv fn route_stage_stderr(
+    s: ShellState,
+    err_file: Option<(str, bool)>,
+    err_text: str,
+    mut all_err: std.bytes.Bytes,
+    mut last_code: u64,
+) needs { std.sys.Fs } {
+    if err_file is .Some((epath, eapp)) {
+        if write_file_mode(s, epath, err_text, eapp) is .Err(e) {
+            all_err.push_str("crsh: 2> $e\n")
+            last_code = 1u64
+        }
+    } else if !err_text.is_empty() {
+        all_err.push_str(err_text)
+    }
+}
+
+priv fn emit_row_stage_table(
+    s: ShellState,
+    move table: RowTable,
+    out_file: Option<(str, bool)>,
+    is_last: bool,
+    stage_num: u64,
+    mut all_err: std.bytes.Bytes,
+    mut last_code: u64,
+    mut final_out: str,
+    mut prev_payload: PipePayload,
+) -> bool needs { std.sys.Fs } {
+    if out_file is .Some((opath, oapp)) {
+        if !is_last {
+            all_err.push_str("crsh: stage ${stage_num}: cannot redirect output with '>' on an intermediate '|>' row stage\n")
+            last_code = 2u64; final_out = ""; prev_payload = .None
+            return false
+        }
+        if write_file_mode(s, opath, format_row_table(table), oapp) is .Err(e) {
+            all_err.push_str("crsh: > $e\n")
+            last_code = 1u64
+        }
+        final_out = ""
+    } else if is_last {
+        final_out = format_row_table(table)
+    } else {
+        prev_payload = .Rows { table }
+    }
+    true
+}
+
+priv fn emit_stage_text(
+    s: ShellState,
+    text: str,
+    out_file: Option<(str, bool)>,
+    is_last: bool,
+    mut all_err: std.bytes.Bytes,
+    mut last_code: u64,
+    mut final_out: str,
+    mut prev_payload: PipePayload,
+) needs { std.sys.Fs } {
+    let st_out = text.clone()
+    if out_file is .Some((opath, oapp)) {
+        if write_file_mode(s, opath, st_out, oapp) is .Err(e) {
+            all_err.push_str("crsh: > $e\n")
+            last_code = 1u64
+        }
+        st_out = ""
+    }
+    if is_last { final_out = st_out } else { prev_payload = .Text { text: st_out } }
+}
+
 priv fn eval_pipeline(
     mut s: ShellState,
     pipe: Pipeline,
     timeout_ns: u64,
     depth: u64,
 ) -> StageResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let no_seed: Option<RowTable> = .None
+    eval_pipeline_inner(mut s, pipe, mut no_seed, timeout_ns, depth)
+}
+
+priv fn eval_pipeline_inner(
+    mut s: ShellState,
+    pipe: Pipeline,
+    mut seed_rows: Option<RowTable>,
+    timeout_ns: u64,
+    depth: u64,
+) -> StageResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    if precheck_row_pipeline(pipe) is .Some(pre_err) {
+        return StageResult { code: 2u64, stdout: "", stderr: pre_err }
+    }
     let stage_count = pipe.stages.len()
-    let prev_out: str = ""
-    let has_prev = false
+    let prev_payload: PipePayload = .None
     let all_err = std.bytes.Bytes.new()
-    let last_code: u64 = 0
+    let last_code: u64 = 0u64
     let final_out: str = ""
 
     for si in 0..stage_count {
         let cmd = pipe.stages[si]
-        let is_last = si + 1 == stage_count
+        let stage_num = si + 1u64
+        let is_last = si + 1u64 == stage_count
+        let conn_in: Option<PipeConnector> = if si == 0u64 { .None } else { .Some(pipe.connectors[si - 1u64]) }
+        let conn_out: Option<PipeConnector> = if is_last { .None } else { .Some(pipe.connectors[si]) }
+        let is_row_in = conn_in is .Some(.Row)
+        let is_row_out = conn_out is .Some(.Row)
 
-        // Expand inline assignments
         let extra: Vec<ShellEnvVar> = []
         for asgn in cmd.assigns {
             let (val, _) = expand_word_single(mut s, extra, asgn.val, depth, timeout_ns)
             extra.push(ShellEnvVar { key: asgn.key.clone(), value: val })
         }
-
-        // Bare variable assignment (`FOO=bar`) updates persistent shell state
         if cmd.words.is_empty() {
-            for kv in extra {
-                shell_set_var(mut s, kv.key, kv.value)
+            if is_row_in || is_row_out {
+                all_err.push_str("crsh: stage ${stage_num}: variable assignment cannot participate in a '|>' row pipeline\n")
+                last_code = 2u64; final_out = ""; break
             }
-            last_code = 0
-            final_out = ""
+            for kv in extra { shell_set_var(mut s, kv.key, kv.value) }
+            last_code = 0u64; final_out = ""; prev_payload = .None
             continue
         }
 
-        // Expand words + unquoted globs
         let argv: Vec<str> = []
         for w in cmd.words {
             let (expanded, can_glob) = expand_word_single(mut s, extra, w, depth, timeout_ns)
             if can_glob {
                 let globs = expand_glob_arg(s, expanded)
                 for g in move globs { argv.push(move g) }
-            } else {
-                argv.push(expanded)
+            } else { argv.push(expanded) }
+        }
+        if argv.is_empty() { continue }
+
+        // Enforce connector transition matrix before redirections or execution
+        if conn_in is .Some(.Text) {
+            if prev_payload is .Rows { .. } {
+                all_err.push_str("crsh: stage ${stage_num}: cannot pipe typed rows directly into '|'; insert '|> to-jsonl' before '|'\n")
+                last_code = 2u64; final_out = ""; break
             }
+            if is_row_operator_builtin(argv[0]) {
+                all_err.push_str("crsh: stage ${stage_num} ('${argv[0]}'): row operator requires '|>' input, not '|'\n")
+                last_code = 2u64; final_out = ""; break
+            }
+            if is_row_out {
+                all_err.push_str("crsh: stage ${stage_num} ('${argv[0]}'): cannot feed '|>' after text pipe '|'\n")
+                last_code = 2u64; final_out = ""; break
+            }
+        } else if is_row_in && !(prev_payload is .Rows { .. }) {
+            all_err.push_str("crsh: stage ${stage_num}: '|>' expects typed rows from the previous stage\n")
+            last_code = 2u64; final_out = ""; break
         }
 
-        // Resolve redirections for this stage
-        let stage_stdin = if has_prev { prev_out.clone() } else { "" }
-        let stage_has_stdin = has_prev
+        let stage_stdin = ""
+        let stage_has_stdin = false
+        if prev_payload is .Text { text } { stage_stdin = text.clone(); stage_has_stdin = true }
         let out_file: Option<(str, bool)> = .None
         let err_file: Option<(str, bool)> = .None
         let err_to_out = false
         let redir_err = for r in cmd.redirs {
             match r.kind {
-                .ErrToOut => { err_to_out = true }
+                .ErrToOut => {
+                    if is_row_in || is_row_out {
+                        all_err.push_str("crsh: stage ${stage_num}: '2>&1' redirection is not supported on '|>' row stages\n")
+                        last_code = 2u64; break true
+                    }
+                    err_to_out = true
+                }
                 .In => {
+                    if is_row_in {
+                        all_err.push_str("crsh: stage ${stage_num}: '<' redirection is not supported on '|>' row stages\n")
+                        last_code = 2u64; break true
+                    }
                     let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
                     match read_file_or_err(s, target) {
-                        .Ok(content) => {
-                            stage_stdin = content
-                            stage_has_stdin = true
-                        }
-                        .Err(e) => {
-                            all_err.push_str("crsh: < $e\n")
-                            last_code = 1
-                            break true
-                        }
+                        .Ok(content) => { stage_stdin = content; stage_has_stdin = true }
+                        .Err(e) => { all_err.push_str("crsh: < $e\n"); last_code = 1u64; break true }
                     }
                 }
-                .Out => {
-                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
-                    out_file = .Some((target, false))
-                }
-                .Append => {
-                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
-                    out_file = .Some((target, true))
-                }
-                .ErrOut => {
-                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
-                    err_file = .Some((target, false))
-                }
-                .ErrAppend => {
-                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
-                    err_file = .Some((target, true))
-                }
+                .Out => { let (t, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns); out_file = .Some((t, false)) }
+                .Append => { let (t, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns); out_file = .Some((t, true)) }
+                .ErrOut => { let (t, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns); err_file = .Some((t, false)) }
+                .ErrAppend => { let (t, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns); err_file = .Some((t, true)) }
                 .BothOut => {
-                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
-                    out_file = .Some((target, false))
-                    err_to_out = true
+                    if is_row_in || is_row_out {
+                        all_err.push_str("crsh: stage ${stage_num}: '&>' redirection is not supported on '|>' row stages\n")
+                        last_code = 2u64; break true
+                    }
+                    let (t, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((t, false)); err_to_out = true
                 }
                 .BothAppend => {
-                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
-                    out_file = .Some((target, true))
-                    err_to_out = true
+                    if is_row_in || is_row_out {
+                        all_err.push_str("crsh: stage ${stage_num}: '&>>' redirection is not supported on '|>' row stages\n")
+                        last_code = 2u64; break true
+                    }
+                    let (t, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((t, true)); err_to_out = true
                 }
             }
-        } else {
-            false
+        } else { false }
+        if redir_err { final_out = ""; break }
+
+        if is_row_in {
+            let taken = std.mem.replace(mut prev_payload, .None)
+            let in_table = match move taken { .Rows { table } => table, _ => RowTable {} }
+            let outcome = eval_row_operator(in_table, argv, stage_num)
+            match move outcome {
+                .Err { code, msg } => {
+                    last_code = code
+                    route_stage_stderr(s, err_file, msg, mut all_err, mut last_code)
+                    final_out = ""; break
+                }
+                .Rows { table: out_tbl } => {
+                    last_code = 0u64
+                    route_stage_stderr(s, err_file, "", mut all_err, mut last_code)
+                    if !emit_row_stage_table(s, move out_tbl, out_file, is_last, stage_num, mut all_err, mut last_code, mut final_out, mut prev_payload) { break }
+                }
+                .Text { text } => {
+                    last_code = 0u64
+                    route_stage_stderr(s, err_file, "", mut all_err, mut last_code)
+                    emit_stage_text(s, text, out_file, is_last, mut all_err, mut last_code, mut final_out, mut prev_payload)
+                }
+            }
+            continue
         }
-        if redir_err {
-            final_out = ""
-            break
+
+        if si == 0u64 && argv[0] == "__seed_rows" && (seed_rows is .Some(_)) {
+            let taken_seed = std.mem.replace(mut seed_rows, .None)
+            let seeded = match move taken_seed { .Some(tbl) => tbl, .None => RowTable {} }
+            last_code = 0u64
+            if !emit_row_stage_table(s, move seeded, out_file, is_last, stage_num, mut all_err, mut last_code, mut final_out, mut prev_payload) { break }
+            continue
+        }
+
+        if is_row_out {
+            if !is_ps_row_source_cmd(argv[0]) {
+                all_err.push_str("crsh: stage ${stage_num} ('${argv[0]}'): does not produce typed rows for '|>'; supported row sources: ps\n")
+                last_code = 2u64; final_out = ""; break
+            }
+            let src = run_ps_row_source(s, extra, argv, timeout_ns)
+            let RowSourceResult { code: src_code, rows: src_rows, stderr: src_err } = move src
+            last_code = src_code
+            route_stage_stderr(s, err_file, src_err, mut all_err, mut last_code)
+            match move src_rows {
+                .Some(tbl) => if !emit_row_stage_table(s, move tbl, out_file, false, stage_num, mut all_err, mut last_code, mut final_out, mut prev_payload) { break }
+                .None => {
+                    if last_code == 0u64 { last_code = 1u64 }
+                    final_out = ""; break
+                }
+            }
+            continue
+        }
+
+        if si == 0u64 && is_row_operator_builtin(argv[0]) {
+            let msg = "crsh: '${argv[0]}' is a row operator and requires '|>' input (for example: ps --all |> ${argv[0]} ...)\n"
+            last_code = 2u64
+            route_stage_stderr(s, err_file, msg, mut all_err, mut last_code)
+            final_out = ""; break
         }
 
         let inherit_tty = s.interactive_inherit && stage_count == 1 && cmd.redirs.is_empty() && depth == 0
@@ -302,12 +464,8 @@ priv fn eval_pipeline(
             for ai in 1..argv.len() {
                 ab.push_byte(' ')
                 if argv[ai].contains(" ") {
-                    ab.push_byte('"')
-                    ab.push_str(argv[ai].replace("\"", "\\\""))
-                    ab.push_byte('"')
-                } else {
-                    ab.push_str(argv[ai])
-                }
+                    ab.push_byte('"'); ab.push_str(argv[ai].replace("\"", "\\\"")); ab.push_byte('"')
+                } else { ab.push_str(argv[ai]) }
             }
             let r = shell_eval_depth(mut s, ab.to_str() ?? alias_val, timeout_ns, depth + 1u64)
             StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr }
@@ -338,51 +496,14 @@ priv fn eval_pipeline(
         last_code = res.code
         let st_out = res.stdout
         let st_err = res.stderr
-
-        if err_to_out && !st_err.is_empty() {
-            st_out = "${st_out}${st_err}"
-            st_err = ""
-        }
-
-        if err_file is .Some((epath, eapp)) {
-            if write_file_mode(s, epath, st_err, eapp) is .Err(e) {
-                all_err.push_str("crsh: 2> $e\n")
-                last_code = 1
-            }
-            st_err = ""
-        }
-        if !st_err.is_empty() {
-            all_err.push_str(st_err)
-        }
-
-        if out_file is .Some((opath, oapp)) {
-            if write_file_mode(s, opath, st_out, oapp) is .Err(e) {
-                all_err.push_str("crsh: > $e\n")
-                last_code = 1
-            }
-            st_out = ""
-        }
-
-        if is_last {
-            final_out = st_out
-        } else {
-            prev_out = st_out
-            has_prev = true
-        }
-
+        if err_to_out && !st_err.is_empty() { st_out = "${st_out}${st_err}"; st_err = "" }
+        route_stage_stderr(s, err_file, st_err, mut all_err, mut last_code)
+        emit_stage_text(s, st_out, out_file, is_last, mut all_err, mut last_code, mut final_out, mut prev_payload)
         if s.exit_requested { break }
     }
 
-    let final_code = if pipe.negate {
-        if last_code == 0 { 1 } else { 0 }
-    } else {
-        last_code
-    }
-    StageResult {
-        code: final_code,
-        stdout: final_out,
-        stderr: all_err.to_str() ?? "",
-    }
+    let final_code = if pipe.negate { if last_code == 0u64 { 1u64 } else { 0u64 } } else { last_code }
+    StageResult { code: final_code, stdout: final_out, stderr: all_err.to_str() ?? "" }
 }
 
 priv fn shell_eval_pipeline_chunk(
@@ -391,66 +512,47 @@ priv fn shell_eval_pipeline_chunk(
     timeout_ns: u64,
     depth: u64,
 ) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let no_seed: Option<RowTable> = .None
+    shell_eval_pipeline_chunk_seeded(mut s, script, mut no_seed, timeout_ns, depth)
+}
+
+priv fn shell_eval_pipeline_chunk_seeded(
+    mut s: ShellState,
+    script: str,
+    mut seed_rows: Option<RowTable>,
+    timeout_ns: u64,
+    depth: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let trimmed = script.trim()
     if trimmed.is_empty() {
-        return ShellResult {
-            ok: true,
-            exit_code: s.last_status,
-            stdout: "",
-            stderr: "",
-            elapsed_ms: 0,
-            exit_requested: false,
-        }
+        return ShellResult { ok: true, exit_code: s.last_status, stdout: "", stderr: "", elapsed_ms: 0, exit_requested: false }
     }
-
     let tokens = match lex_shell(script) {
         .Ok(t) => t
         .Err(err) => {
             s.last_status = 2
-            return ShellResult {
-                ok: false,
-                exit_code: 2,
-                stdout: "",
-                stderr: "crsh: $err\n",
-                elapsed_ms: 0,
-                exit_requested: false,
-            }
+            return ShellResult { ok: false, exit_code: 2, stdout: "", stderr: "crsh: $err\n", elapsed_ms: 0, exit_requested: false }
         }
     }
     let items = match parse_shell(tokens) {
         .Ok(it) => it
         .Err(err) => {
             s.last_status = 2
-            return ShellResult {
-                ok: false,
-                exit_code: 2,
-                stdout: "",
-                stderr: "crsh: $err\n",
-                elapsed_ms: 0,
-                exit_requested: false,
-            }
+            return ShellResult { ok: false, exit_code: 2, stdout: "", stderr: "crsh: $err\n", elapsed_ms: 0, exit_requested: false }
         }
     }
-
     let t0 = std.perf.now_ns()
     let out_acc = std.bytes.Bytes.new()
     let err_acc = std.bytes.Bytes.new()
-
     for item in items {
-        let should_run = match item.op_before {
-            .Seq => true
-            .And => s.last_status == 0
-            .Or => s.last_status != 0
-        }
+        let should_run = match item.op_before { .Seq => true, .And => s.last_status == 0, .Or => s.last_status != 0 }
         if !should_run { continue }
-
-        let res = eval_pipeline(mut s, item.pipeline, timeout_ns, depth)
+        let res = eval_pipeline_inner(mut s, item.pipeline, mut seed_rows, timeout_ns, depth)
         s.last_status = res.code
         if !res.stdout.is_empty() { out_acc.push_str(res.stdout) }
         if !res.stderr.is_empty() { err_acc.push_str(res.stderr) }
         if s.exit_requested { break }
     }
-
     let dt_ns = std.perf.now_ns() - t0
     ShellResult {
         ok: s.last_status == 0,
@@ -460,6 +562,25 @@ priv fn shell_eval_pipeline_chunk(
         elapsed_ms: dt_ns / 1_000_000u64,
         exit_requested: s.exit_requested,
     }
+}
+
+/// Evaluates a typed row pipeline seeded with `seed` (without invoking host process collectors).
+priv fn eval_row_pipeline_seeded(
+    mut s: ShellState,
+    seed: RowTable,
+    cmdline: str,
+    timeout_ns: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let trimmed = cmdline.trim()
+    let script = if trimmed.is_empty() {
+        "__seed_rows"
+    } else if trimmed.starts_with("__seed_rows") {
+        trimmed
+    } else {
+        "__seed_rows |> ${trimmed}"
+    }
+    let seeded: Option<RowTable> = .Some(seed.clone())
+    shell_eval_pipeline_chunk_seeded(mut s, script, mut seeded, timeout_ns, 0u64)
 }
 
 priv fn shell_eval_depth(

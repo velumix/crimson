@@ -1,0 +1,635 @@
+namespace crimson
+
+/// Canonical list of all `crsh` built-in command names (shared by Tab completion and F1 finder).
+pub fn shell_builtin_command_names() -> Vec<str> {
+    [
+        ".", "[", "alias", "basename", "cat", "cd", "clear", "cls", "cols", "copy", "cp", "curl", "cut",
+        "date", "del", "dir", "dirname", "du", "echo", "env", "exit", "export", "false", "fetch", "filter",
+        "find", "fn", "for", "gc", "gci", "gcm", "gl", "gps", "grep", "hash", "head", "help", "history",
+        "host", "if", "install-shell", "irm", "iwr", "json", "kill", "linux", "linuxpath", "ls", "md",
+        "mkdir", "move", "mv", "open", "path", "printf", "ps", "pwd", "quit", "realpath", "replace", "ri",
+        "rm", "select", "seq", "set", "sha1", "sha256", "sleep", "sls", "sort", "sort-by", "source",
+        "spps", "start", "stat", "sysinfo", "tail", "take", "tee", "test", "time", "to-jsonl", "touch",
+        "tr", "tree", "true", "type", "unalias", "uname", "uninstall-shell", "uniq", "unset", "wc",
+        "where", "which", "while", "win", "winpath", "xargs",
+    ]
+}
+
+/// Origin category for a command discovery candidate.
+@derive(Copy, Eq)
+pub enum CommandOriginKind { Builtin, Alias, Function, PathExec, History }
+
+/// Single searchable entry shown in the `F1` command finder.
+@derive(Eq)
+pub struct CommandCandidate {
+    pub name: str
+    pub origin_kind: CommandOriginKind
+    pub origin: str
+    pub display_label: str
+    pub insert_text: str
+    pub detail: str
+}
+
+@derive(Eq)
+priv struct PathExecEntry { name: str, file_name: str, dir: str, full_path: str }
+
+/// Deterministic fingerprint used to invalidate the two-tier command catalog cache.
+@derive(Copy, Eq)
+pub struct CatalogFingerprint {
+    pub path_hash: u64 = 0u64
+    pub alias_count: u64 = 0u64
+    pub alias_hash: u64 = 0u64
+    pub func_count: u64 = 0u64
+    pub func_hash: u64 = 0u64
+    pub history_len: u64 = 0u64
+    pub history_hash: u64 = 0u64
+}
+
+/// Two-tier command catalog cache (Tier 1: `PATH` scan; Tier 2: fast in-memory merge).
+pub struct CommandCatalogCache {
+    pub entries: Vec<CommandCandidate> = []
+    pub fingerprint: CatalogFingerprint = CatalogFingerprint {}
+    pub loaded: bool = false
+    pub path_loaded: bool = false
+    pub cached_path_val: str = ""
+    priv path_entries: Vec<PathExecEntry> = []
+    pub path_scan_count: u64 = 0u64
+    pub rebuild_count: u64 = 0u64
+}
+
+pub fn CommandCatalogCache.new() -> CommandCatalogCache { CommandCatalogCache {} }
+
+priv fn fnv_feed_str(mut h: std.hash.Fnv64, mut scratch: std.bytes.Bytes, s: str) {
+    scratch.clear(); scratch.push_u64_le(s.len()); scratch.push_str(s); h.update(scratch.view_of())
+}
+
+priv fn fnv_hash_env_vars(items: Vec<ShellEnvVar>, mut scratch: std.bytes.Bytes) -> u64 {
+    let h = std.hash.Fnv64.new()
+    for kv in items { fnv_feed_str(mut h, mut scratch, kv.key); fnv_feed_str(mut h, mut scratch, kv.value) }
+    h.finish()
+}
+
+priv fn compute_catalog_fingerprint(path_val: str, s: ShellState) -> CatalogFingerprint {
+    let scratch = std.bytes.Bytes.with_capacity(128u64)
+    let h_path = std.hash.Fnv64.new()
+    fnv_feed_str(mut h_path, mut scratch, path_val)
+    let alias_hash = fnv_hash_env_vars(s.aliases, mut scratch)
+    let func_hash = fnv_hash_env_vars(s.funcs, mut scratch)
+    let h_hist = std.hash.Fnv64.new()
+    for item in s.history { fnv_feed_str(mut h_hist, mut scratch, item) }
+    CatalogFingerprint {
+        path_hash: h_path.finish(), alias_count: s.aliases.len(), alias_hash: alias_hash,
+        func_count: s.funcs.len(), func_hash: func_hash,
+        history_len: s.history.len(), history_hash: h_hist.finish(),
+    }
+}
+
+priv fn claim_key(name: str, is_win: bool) -> str {
+    if is_win { std.text.ascii_lower_str(name) } else { name.clone() }
+}
+
+priv fn claim_name(mut claimed: Set<str>, name: str, is_win: bool) {
+    let k = claim_key(name, is_win)
+    if !claimed.contains_str(k) { let _ = claimed.insert(k) }
+}
+
+priv fn push_simple_cand(mut out: Vec<CommandCandidate>, name: str, kind: CommandOriginKind, origin: str, detail: str) {
+    out.push(CommandCandidate {
+        name: name.clone(), origin_kind: kind, origin: origin.clone(),
+        display_label: name.clone(), insert_text: name.clone(), detail: detail.clone(),
+    })
+}
+
+priv fn token_needs_shell_quoting(tok: str) -> bool {
+    if tok.is_empty() { return true }
+    let n = tok.len()
+    for i in 0..n {
+        let b = tok.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\'' || b == '"'
+            || b == '|' || b == '&' || b == ';' || b == '<' || b == '>' || b == '$'
+            || b == '`' || b == '*' || b == '?' || b == '#'
+        { return true }
+        if b == '\\' && i + 1u64 < n && tok.byte(i + 1u64) == '\\' { return true }
+    }
+    false
+}
+
+priv fn quote_shell_token_if_needed(tok: str) -> str {
+    if !token_needs_shell_quoting(tok) { return tok.clone() }
+    if !tok.contains("\"") && !tok.contains("$") && !tok.contains("`") && !tok.contains("\\\\") { return "\"$tok\"" }
+    if !tok.contains("'") { return "'$tok'" }
+    let out = std.bytes.Bytes.with_capacity(tok.len() + 8u64)
+    out.push_byte('"')
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b == '"' || b == '\\' || b == '$' || b == '`' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"$tok\""
+}
+
+priv fn first_line_of(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn scan_path_executables(path_val: str) -> Vec<PathExecEntry> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let is_win = std.os.target() is .Windows
+    let dirs = std.path.split_paths_in(flavor, path_val)
+    let scanned_dirs: u64 = 0u64
+    let seen_full: Set<str> = Set.new()
+    let out: Vec<PathExecEntry> = []
+
+    for raw_dir in dirs {
+        let dir_trim = raw_dir.trim()
+        if dir_trim.is_empty() { continue }
+        let dir_low = std.text.ascii_lower_str(dir_trim)
+        // Skip UNC WSL shares (\\wsl$ / \\wsl.localhost) so WSL stays idle.
+        if dir_low.starts_with("\\\\wsl") || dir_low.starts_with("//wsl") { continue }
+        if scanned_dirs >= 64u64 || out.len() >= 4000u64 { break }
+        scanned_dirs += 1u64
+
+        let dir_norm = std.path.normalize_in(flavor, dir_trim)
+        let entries = std.sys.Fs.list(dir_trim) ?? []
+        for e in entries {
+            if out.len() >= 4000u64 { break }
+            if e.kind != .File { continue }
+            let cmd_name = if is_win {
+                let elow = std.text.ascii_lower_str(e.name)
+                let is_exec = elow.ends_with(".exe") || elow.ends_with(".cmd")
+                    || elow.ends_with(".bat") || elow.ends_with(".com")
+                if !is_exec || e.name.len() <= 4u64 { continue }
+                let sv: view str = e.name[0..(e.name.len() - 4u64)]
+                sv.to_owned()
+            } else {
+                if e.name.is_empty() || e.name.starts_with(".") { continue }
+                e.name.clone()
+            }
+            let full_norm = std.path.normalize_in(flavor, std.path.join_in(flavor, dir_norm, e.name))
+            let dedup_key = if is_win { std.text.ascii_lower_str(full_norm) } else { full_norm.clone() }
+            if seen_full.contains_str(dedup_key) { continue }
+            let _ = seen_full.insert(dedup_key)
+            out.push(PathExecEntry { name: cmd_name, file_name: e.name.clone(), dir: dir_norm.clone(), full_path: full_norm })
+        }
+    }
+    out
+}
+
+priv fn is_win_native_binary(file_name: str) -> bool {
+    let low = std.text.ascii_lower_str(file_name)
+    low.ends_with(".exe") || low.ends_with(".com")
+}
+
+priv fn make_path_candidate(p: PathExecEntry, is_primary: bool) -> CommandCandidate {
+    let ins = if is_primary { quote_shell_token_if_needed(p.name) } else { quote_shell_token_if_needed(p.full_path) }
+    CommandCandidate {
+        name: p.name.clone(), origin_kind: .PathExec, origin: "PATH (${p.dir})",
+        display_label: p.file_name.clone(), insert_text: ins, detail: p.full_path.clone(),
+    }
+}
+
+priv fn build_path_exec_candidates(
+    path_entries: Vec<PathExecEntry>,
+    claimed_prior: Set<str>,
+    is_win: bool,
+) -> Vec<CommandCandidate> {
+    let win_idx_by_key: Map<str, u64> = Map.new()
+    if is_win {
+        for i in 0..path_entries.len() {
+            if !is_win_native_binary(path_entries[i].file_name) { continue }
+            let k = claim_key(path_entries[i].name, true)
+            if claimed_prior.contains_str(k) || win_idx_by_key.contains_str(k) { continue }
+            win_idx_by_key.insert(k, i)
+        }
+    }
+    for i in 0..path_entries.len() {
+        let k = claim_key(path_entries[i].name, is_win)
+        if claimed_prior.contains_str(k) || win_idx_by_key.contains_str(k) { continue }
+        win_idx_by_key.insert(k, i)
+    }
+    let emitted: Vec<bool> = []
+    for _ in 0..path_entries.len() { emitted.push(false) }
+    let out: Vec<CommandCandidate> = []
+    for i in 0..path_entries.len() {
+        if emitted[i] { continue }
+        let k = claim_key(path_entries[i].name, is_win)
+        if win_idx_by_key.index_of_str_opt(k) is .Some(slot) {
+            let w_idx = win_idx_by_key.values_view()[slot]
+            if !emitted[w_idx] {
+                out.push(make_path_candidate(path_entries[w_idx], true))
+                emitted[w_idx] = true
+                if w_idx == i { continue }
+            }
+        }
+        out.push(make_path_candidate(path_entries[i], false))
+        emitted[i] = true
+    }
+    out
+}
+
+/// Refreshes the two-tier command catalog cache when `PATH`, aliases, functions, or history change.
+/// Requires only `std.sys.Fs` (no `std.sys.Env`, no `std.sys.Process`) so WSL is never probed.
+pub fn CommandCatalogCache.ensure_fresh(mut cache: CommandCatalogCache, s: ShellState) needs { std.sys.Fs } {
+    let path_val = shell_get_var(s, [], "PATH") ?? ""
+    let fp = compute_catalog_fingerprint(path_val, s)
+    if cache.loaded && cache.cached_path_val == path_val && cache.fingerprint == fp { return }
+
+    if !cache.path_loaded || cache.cached_path_val != path_val {
+        cache.path_entries = scan_path_executables(path_val)
+        cache.path_loaded = true
+        cache.cached_path_val = path_val
+        cache.path_scan_count += 1u64
+    }
+
+    let is_win = std.os.target() is .Windows
+    let claimed: Set<str> = Set.new()
+    let merged: Vec<CommandCandidate> = []
+
+    for bname in shell_builtin_command_names() {
+        claim_name(mut claimed, bname, is_win)
+        push_simple_cand(mut merged, bname, .Builtin, "builtin", "crsh built-in")
+    }
+    for al in s.aliases {
+        if al.key.is_empty() { continue }
+        claim_name(mut claimed, al.key, is_win)
+        push_simple_cand(mut merged, al.key, .Alias, "alias", al.value)
+    }
+    for fn_item in s.funcs {
+        if fn_item.key.is_empty() { continue }
+        claim_name(mut claimed, fn_item.key, is_win)
+        push_simple_cand(mut merged, fn_item.key, .Function, "function", first_line_of(fn_item.value))
+    }
+    let path_cands = build_path_exec_candidates(cache.path_entries, claimed, is_win)
+    for c in move path_cands { merged.push(move c) }
+
+    let seen_hist: Set<str> = Set.new()
+    let added_hist: u64 = 0u64
+    let hi = s.history.len()
+    while hi > 0u64 && added_hist < 250u64 {
+        hi -= 1u64
+        let h_line = s.history[hi].trim()
+        if h_line.is_empty() || h_line.contains("\n") || h_line.contains("\r") || seen_hist.contains_str(h_line) { continue }
+        let _ = seen_hist.insert(h_line.clone())
+        added_hist += 1u64
+        push_simple_cand(mut merged, h_line, .History, "history", "")
+    }
+
+    cache.entries = merged
+    cache.fingerprint = fp
+    cache.loaded = true
+    cache.rebuild_count += 1u64
+}
+
+// Deterministic ranking: Exact (0) > Prefix (1) > Fuzzy name/insert (2) > Fuzzy label/origin/detail (3).
+
+@derive(Copy, Eq)
+priv struct RankedHit { cand_idx: u64, tier: u8, origin_prio: u8, score: i64 }
+
+priv fn origin_priority(kind: CommandOriginKind) -> u8 {
+    match kind { .Builtin => 0u8, .Alias => 1u8, .Function => 2u8, .PathExec => 3u8, .History => 4u8 }
+}
+
+priv fn best_opt_i64(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x >= y { x } else { y })
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+priv fn ranked_hit_before(a: RankedHit, b: RankedHit, catalog: Vec<CommandCandidate>, lower_names: Vec<str>) -> bool {
+    if a.tier != b.tier { return a.tier < b.tier }
+    if a.tier >= 2u8 && a.score != b.score { return a.score > b.score }
+    if a.origin_prio != b.origin_prio { return a.origin_prio < b.origin_prio }
+    let ca = catalog[a.cand_idx]
+    if ca.origin_kind == .History { return a.cand_idx < b.cand_idx }
+    if lower_names[a.cand_idx] != lower_names[b.cand_idx] { return lower_names[a.cand_idx] < lower_names[b.cand_idx] }
+    let cb = catalog[b.cand_idx]
+    if ca.name != cb.name { return ca.name < cb.name }
+    a.cand_idx < b.cand_idx
+}
+
+priv fn sort_ranked_hits(mut hits: Vec<RankedHit>, catalog: Vec<CommandCandidate>, lower_names: Vec<str>) {
+    let n = hits.len()
+    if n <= 1u64 { return }
+    let scratch: Vec<RankedHit> = []
+    for i in 0..n { scratch.push(hits[i]) }
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if mid + width < n { mid + width } else { n }
+            let i = left; let j = mid; let k = left
+            while i < mid && j < right {
+                if ranked_hit_before(hits[i], hits[j], catalog, lower_names) {
+                    scratch[k] = hits[i]; i += 1u64
+                } else {
+                    scratch[k] = hits[j]; j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { scratch[k] = hits[i]; i += 1u64; k += 1u64 }
+            while j < right { scratch[k] = hits[j]; j += 1u64; k += 1u64 }
+            left = right
+        }
+        for idx in 0..n { hits[idx] = scratch[idx] }
+        width = width * 2u64
+    }
+}
+
+/// Ranks `catalog` candidates for `query`, returning matched indices into `catalog`.
+pub fn rank_command_candidates(catalog: Vec<CommandCandidate>, query: str) -> Vec<u64> {
+    let q_raw = query.trim()
+    let q_low = std.text.ascii_lower_str(q_raw)
+    let query_has_path = q_low.contains("/") || q_low.contains("\\") || q_low.contains(":")
+    let lower_names: Vec<str> = []
+    let hits: Vec<RankedHit> = []
+
+    for i in 0..catalog.len() {
+        let c = catalog[i]
+        let name_low = std.text.ascii_lower_str(c.name)
+        let prio = origin_priority(c.origin_kind)
+        if q_raw.is_empty() {
+            hits.push(RankedHit { cand_idx: i, tier: 0u8, origin_prio: prio, score: 0i64 })
+        } else {
+            let label_low = std.text.ascii_lower_str(c.display_label)
+            let match_ins = c.origin_kind == .History || query_has_path
+            let ins_low = if match_ins { std.text.ascii_lower_str(c.insert_text) } else { "" }
+            if name_low == q_low || label_low == q_low || (match_ins && ins_low == q_low) {
+                hits.push(RankedHit { cand_idx: i, tier: 0u8, origin_prio: prio, score: 0i64 })
+            } else if name_low.starts_with(q_low) || label_low.starts_with(q_low) || (match_ins && ins_low.starts_with(q_low)) {
+                hits.push(RankedHit { cand_idx: i, tier: 1u8, origin_prio: prio, score: 0i64 })
+            } else if best_opt_i64(tui.fuzzy_score(q_raw, c.name), tui.fuzzy_score(q_raw, c.insert_text)) is .Some(sc2) {
+                hits.push(RankedHit { cand_idx: i, tier: 2u8, origin_prio: prio, score: sc2 })
+            } else {
+                let s3 = best_opt_i64(
+                    best_opt_i64(tui.fuzzy_score(q_raw, c.display_label), tui.fuzzy_score(q_raw, c.origin)),
+                    tui.fuzzy_score(q_raw, c.detail),
+                )
+                if s3 is .Some(sc3) { hits.push(RankedHit { cand_idx: i, tier: 3u8, origin_prio: prio, score: sc3 }) }
+            }
+        }
+        lower_names.push(name_low)
+    }
+
+    sort_ranked_hits(mut hits, catalog, lower_names)
+    let out: Vec<u64> = []
+    for h in hits { out.push(h.cand_idx) }
+    out
+}
+
+// Headless F1 command finder state machine and Unicode-safe insertion semantics.
+
+/// Outcome of one input event inside the `F1` command finder (never executes a command).
+@derive(Eq)
+pub enum FinderOutcome {
+    Stay
+    Cancelled { draft_text: str, draft_cursor: u64 }
+    Accepted { new_text: str, new_cursor: u64 }
+}
+
+/// Pure, effect-free state of the interactive `F1` command finder overlay.
+pub struct CommandFinderState {
+    pub active: bool = false
+    pub query: str = ""
+    pub matches: Vec<u64> = []
+    pub selected: u64 = 0u64
+    pub scroll_offset: u64 = 0u64
+    pub max_visible: u64 = 8u64
+    pub draft_text: str = ""
+    pub draft_cursor: u64 = 0u64
+}
+
+pub fn CommandFinderState.closed() -> CommandFinderState { CommandFinderState {} }
+
+pub fn CommandFinderState.open(draft_text: str, draft_cursor: u64, catalog: Vec<CommandCandidate>) -> CommandFinderState {
+    let clamped = if draft_cursor > draft_text.len() { draft_text.len() } else { draft_cursor }
+    CommandFinderState {
+        active: true, query: "", matches: rank_command_candidates(catalog, ""),
+        selected: 0u64, scroll_offset: 0u64, max_visible: 8u64,
+        draft_text: draft_text.clone(), draft_cursor: draft_text.floor_char_boundary(clamped),
+    }
+}
+
+/// Computes how many candidate rows fit cleanly below the 2-row header (prompt + query).
+pub fn compute_finder_max_visible(rows: u16) -> u64 {
+    if rows == 0u16 { return 8u64 }
+    if rows <= 2u16 { return 0u64 }
+    let avail = (rows - 2u16).to_u64()
+    if avail < 8u64 { avail } else { 8u64 }
+}
+
+/// Returns `true` when `code` is a printable Unicode scalar (excluding C0/DEL and BMP PUA key codes).
+pub fn is_printable_key_scalar(code: u32) -> bool {
+    code >= 32u32 && code != 127u32 && (code < 0xE000u32 || (code >= 0xF900u32 && code <= 0x10FFFFu32))
+}
+
+priv fn sync_finder_scroll(mut f: CommandFinderState) {
+    if f.matches.is_empty() { f.selected = 0u64; f.scroll_offset = 0u64; return }
+    if f.selected >= f.matches.len() { f.selected = f.matches.len() - 1u64 }
+    if f.max_visible == 0u64 { f.scroll_offset = f.selected; return }
+    if f.selected < f.scroll_offset { f.scroll_offset = f.selected }
+    else if f.selected >= f.scroll_offset + f.max_visible { f.scroll_offset = f.selected + 1u64 - f.max_visible }
+}
+
+priv fn update_finder_query(mut f: CommandFinderState, catalog: Vec<CommandCandidate>, next_q: str) {
+    f.query = next_q.clone()
+    f.matches = rank_command_candidates(catalog, f.query)
+    f.selected = 0u64; f.scroll_offset = 0u64
+}
+
+priv fn cancel_finder(mut f: CommandFinderState) -> FinderOutcome {
+    let dt = f.draft_text.clone(); let dc = f.draft_cursor; f.active = false
+    .Cancelled { draft_text: dt, draft_cursor: dc }
+}
+
+priv fn is_finder_token_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '|' || b == ';' || b == '&' || b == '>'
+}
+
+/// Inserts `insert_text` into `draft_text` at `draft_cursor`, replacing an active partial command
+/// token when in command position or inserting cleanly at `draft_cursor` without corrupting Unicode.
+pub fn apply_finder_insertion(draft_text: str, draft_cursor: u64, insert_text: str) -> (str, u64) {
+    let clamped = if draft_cursor > draft_text.len() { draft_text.len() } else { draft_cursor }
+    let pos = draft_text.floor_char_boundary(clamped)
+    let tok_start = pos
+    while tok_start > 0u64 && !is_finder_token_delim(draft_text.byte(tok_start - 1u64)) { tok_start -= 1u64 }
+    let safe_tok = draft_text.floor_char_boundary(tok_start)
+    let before_v: view str = draft_text[0..safe_tok]
+    let before = before_v.to_owned().trim()
+    let is_cmd_pos = before.is_empty() || before.ends_with("|>") || before.ends_with("|")
+        || before.ends_with("&&") || before.ends_with("||") || before.ends_with(";")
+    let rep_start = if safe_tok < pos && is_cmd_pos { safe_tok } else { pos }
+    let lv: view str = draft_text[0..rep_start]
+    let rv: view str = draft_text[pos..]
+    let out = std.bytes.Bytes.with_capacity(rep_start + insert_text.len() + (draft_text.len() - pos))
+    out.push_str(lv.to_owned()); out.push_str(insert_text); out.push_str(rv.to_owned())
+    (out.to_str() ?? draft_text.clone(), rep_start + insert_text.len())
+}
+
+pub fn CommandFinderState.handle_key(mut f: CommandFinderState, catalog: Vec<CommandCandidate>, code: u32, mods: u8) -> FinderOutcome {
+    if !f.active { return .Stay }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let alt = (mods & terminal.MOD_ALT) != 0u8
+    let step = if f.max_visible > 0u64 { f.max_visible } else { 8u64 }
+
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_F1
+        || (ctrl && (code == 'c' || code == 'C' || code == 'g' || code == 'G'))
+    { return cancel_finder(mut f) }
+    if code == terminal.KEY_ENTER {
+        if f.matches.is_empty() || f.selected >= f.matches.len() { return cancel_finder(mut f) }
+        let cand_idx = f.matches[f.selected]
+        if cand_idx >= catalog.len() { return cancel_finder(mut f) }
+        let (nt, nc) = apply_finder_insertion(f.draft_text, f.draft_cursor, catalog[cand_idx].insert_text)
+        f.active = false
+        return .Accepted { new_text: nt, new_cursor: nc }
+    }
+    if code == terminal.KEY_UP || (ctrl && (code == 'p' || code == 'P')) {
+        if f.selected > 0u64 { f.selected -= 1u64; sync_finder_scroll(mut f) }
+    } else if code == terminal.KEY_DOWN || (ctrl && (code == 'n' || code == 'N')) {
+        if !f.matches.is_empty() && f.selected + 1u64 < f.matches.len() { f.selected += 1u64; sync_finder_scroll(mut f) }
+    } else if code == terminal.KEY_PAGE_UP {
+        f.selected = if f.selected > step { f.selected - step } else { 0u64 }
+        sync_finder_scroll(mut f)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        if !f.matches.is_empty() {
+            let last = f.matches.len() - 1u64
+            f.selected = if f.selected + step < last { f.selected + step } else { last }
+            sync_finder_scroll(mut f)
+        }
+    } else if code == terminal.KEY_BACKSPACE {
+        if !f.query.is_empty() {
+            let ed = PromptEditor { text: f.query.clone(), cursor: f.query.len() }
+            ed.backspace(); update_finder_query(mut f, catalog, ed.text)
+        }
+    } else if ctrl && (code == 'u' || code == 'U') {
+        if !f.query.is_empty() { update_finder_query(mut f, catalog, "") }
+    } else if ctrl && (code == 'w' || code == 'W') {
+        if !f.query.is_empty() {
+            let (nq, _) = delete_prev_word(f.query, f.query.len())
+            update_finder_query(mut f, catalog, nq)
+        }
+    } else if is_printable_key_scalar(code) && !ctrl && !alt {
+        let ed = PromptEditor { text: f.query.clone(), cursor: f.query.len() }
+        ed.insert_scalar(code); update_finder_query(mut f, catalog, ed.text)
+    }
+    .Stay
+}
+
+pub fn CommandFinderState.handle_paste(mut f: CommandFinderState, catalog: Vec<CommandCandidate>, pasted: str) -> FinderOutcome {
+    if !f.active { return .Stay }
+    let clean = pasted.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    if !clean.is_empty() {
+        let next_q = f.query.clone(); next_q.push(clean)
+        update_finder_query(mut f, catalog, next_q)
+    }
+    .Stay
+}
+
+// Pure ANSI inline overlay renderer.
+
+/// Renders the inline `F1` command finder overlay as a single ANSI string.
+/// Every line is sanitized via `terminal.sanitize_visible` and strictly fitted to `cols - 1` cells.
+pub fn render_finder_overlay_ansi(
+    prompt_str: str, draft_text: str, f: CommandFinderState, catalog: Vec<CommandCandidate>, cols: u16, was_drawn: bool,
+) -> str {
+    let eff_cols: u64 = if cols == 0u16 { 80u64 } else { cols.to_u64() }
+    let max_w: u64 = if eff_cols > 1u64 { eff_cols - 1u64 } else { 1u64 }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    if was_drawn { out.push_str("\x1b[1A") }
+
+    // Row 0: Prompt + preserved draft (sanitized & fitted so it never wraps)
+    let clean_prompt = terminal.sanitize_visible(strip_ansi_escapes(prompt_str))
+    let clean_draft = terminal.sanitize_visible(draft_text)
+    let row0 = ui.tokens.fit("${clean_prompt}${clean_draft}", max_w, ui.tokens.Cut.Right)
+    out.push_str("\r\x1b[2K\x1b[90m"); out.push_str(row0); out.push_str("\x1b[0m\r\n")
+
+    // Row 1: Finder query row (cursor parks here after body rows are drawn)
+    let q_prefix = "F1 Find: "
+    let q_clean = terminal.sanitize_visible(f.query)
+    let q_full = "${q_prefix}${q_clean}"
+    let q_full_w = ui.tokens.str_width_with(q_full, ui.tokens.WidthMethod.Unicode)
+    let pos_lbl = if f.matches.is_empty() { "0/0" } else { "${f.selected + 1u64}/${f.matches.len()}" }
+    let hint_suffix = "  [${pos_lbl}]  Enter:insert  Esc:cancel"
+
+    out.push_str("\r\x1b[2K")
+    let cursor_col: u64 = if q_full_w <= max_w {
+        out.push_str("\x1b[1;31m"); out.push_str(q_prefix); out.push_str("\x1b[0m"); out.push_str(q_clean)
+        if q_full_w + 6u64 <= max_w {
+            out.push_str("\x1b[90m")
+            out.push_str(ui.tokens.fit(hint_suffix, max_w - q_full_w, ui.tokens.Cut.Right))
+            out.push_str("\x1b[0m")
+        }
+        q_full_w
+    } else if max_w > 4u64 {
+        let q_tail = ui.tokens.fit(q_clean, max_w - 4u64, ui.tokens.Cut.Left)
+        out.push_str("\x1b[1;31mF1: \x1b[0m"); out.push_str(q_tail)
+        4u64 + ui.tokens.str_width_with(q_tail, ui.tokens.WidthMethod.Unicode)
+    } else {
+        let q_tail = ui.tokens.fit(q_clean, max_w, ui.tokens.Cut.Left)
+        out.push_str(q_tail)
+        ui.tokens.str_width_with(q_tail, ui.tokens.WidthMethod.Unicode)
+    }
+
+    // Rows 2..: Matching candidates (bounded strictly by `f.max_visible`; 0 rows when ws_row <= 2)
+    let body_rows: u64 = 0u64
+    if f.max_visible > 0u64 {
+        let origin_cap: u64 = if max_w > 36u64 {
+            let third = max_w / 3u64
+            if third > 34u64 { 34u64 } else { third }
+        } else { 14u64 }
+
+        if f.matches.is_empty() {
+            out.push_str("\r\n\x1b[2K\x1b[90m")
+            out.push_str(ui.tokens.fit("  (no matching commands)", max_w, ui.tokens.Cut.Right))
+            out.push_str("\x1b[0m")
+            body_rows = 1u64
+        } else {
+            let start = if f.scroll_offset < f.matches.len() { f.scroll_offset } else { 0u64 }
+            let end = if start + f.max_visible < f.matches.len() { start + f.max_visible } else { f.matches.len() }
+            for mi in start..end {
+                let cand_idx = f.matches[mi]
+                if cand_idx >= catalog.len() { continue }
+                let c = catalog[cand_idx]
+                let is_sel = mi == f.selected
+                let s_label = terminal.sanitize_visible(c.display_label)
+                let s_origin_raw = terminal.sanitize_visible(c.origin)
+                let s_insert = terminal.sanitize_visible(c.insert_text)
+                let s_detail = terminal.sanitize_visible(c.detail)
+                let s_origin = if s_origin_raw.starts_with("PATH (")
+                    && ui.tokens.str_width_with(s_origin_raw, ui.tokens.WidthMethod.Unicode) > origin_cap
+                { ui.tokens.fit(s_origin_raw, origin_cap, ui.tokens.Cut.Middle) }
+                else { ui.tokens.fit(s_origin_raw, origin_cap, ui.tokens.Cut.Right) }
+                let marker = if is_sel { "▸ " } else { "  " }
+                let raw_line = if (c.origin_kind is .Alias | .Function) && !s_detail.is_empty() {
+                    "${marker}${s_label}  [${s_origin}]  → ${s_insert}  (${s_detail})"
+                } else {
+                    "${marker}${s_label}  [${s_origin}]  → ${s_insert}"
+                }
+                let fitted = ui.tokens.fit(raw_line, max_w, ui.tokens.Cut.Right)
+                if is_sel { out.push_str("\r\n\x1b[2K\x1b[7;1m"); out.push_str(fitted); out.push_str("\x1b[0m") }
+                else { out.push_str("\r\n\x1b[2K"); out.push_str(fitted) }
+                body_rows += 1u64
+            }
+        }
+    }
+
+    out.push_str("\x1b[J")
+    if body_rows > 0u64 { out.push_str("\x1b[${body_rows}A") }
+    out.push_str("\r")
+    if cursor_col > 0u64 { out.push_str("\x1b[${cursor_col}C") }
+    out.to_str() ?? ""
+}
+
+/// Clears a previously rendered inline finder overlay and returns cursor to the prompt row.
+pub fn clear_finder_overlay_ansi(was_drawn: bool) -> str {
+    if !was_drawn { return "" }
+    "\r\x1b[J\x1b[1A\r\x1b[2K"
+}

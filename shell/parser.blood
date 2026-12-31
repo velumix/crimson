@@ -47,10 +47,17 @@ priv struct SimpleCmd {
     redirs: Vec<Redir> = []
 }
 
+@derive(Eq, Copy)
+priv enum PipeConnector {
+    Text
+    Row
+}
+
 @derive(Eq)
 priv struct Pipeline {
     negate: bool = false
     stages: Vec<SimpleCmd> = []
+    connectors: Vec<PipeConnector> = []
 }
 
 @derive(Eq, Copy)
@@ -73,6 +80,7 @@ priv enum Token {
     AndIf
     OrIf
     Pipe
+    RowPipe
     Redir { kind: RedirKind }
 }
 
@@ -136,6 +144,9 @@ priv fn lex_shell(input: str) -> Result<Vec<Token>, str> {
         if b == '|' {
             if i + 1 < n && data[i + 1] == '|' {
                 tokens.push(.OrIf)
+                i += 2
+            } else if i + 1 < n && data[i + 1] == '>' {
+                tokens.push(.RowPipe)
                 i += 2
             } else {
                 tokens.push(.Pipe)
@@ -396,6 +407,8 @@ priv fn parse_shell(tokens: Vec<Token>) -> Result<Vec<ListItem>, str> {
         }
 
         let stages: Vec<SimpleCmd> = []
+        let connectors: Vec<PipeConnector> = []
+        let last_conn: Option<PipeConnector> = .None
         loop {
             let cmd = SimpleCmd {}
             let seen_word = false
@@ -434,24 +447,41 @@ priv fn parse_shell(tokens: Vec<Token>) -> Result<Vec<ListItem>, str> {
                 }
             }
 
+            if (last_conn is .Some(.Row)) && cmd.words.is_empty() {
+                return .Err("Syntax error: expected command after '|>'")
+            }
             if cmd.words.is_empty() && cmd.assigns.is_empty() && cmd.redirs.is_empty() {
-                if !stages.is_empty() {
-                    return .Err("Syntax error: expected command after '|'")
+                return match last_conn {
+                    .Some(.Row) => .Err("Syntax error: expected command after '|>'")
+                    .Some(.Text) => .Err("Syntax error: expected command after '|'")
+                    .None => .Err("Syntax error: unexpected operator")
                 }
-                return .Err("Syntax error: unexpected operator")
             }
             stages.push(cmd)
 
-            if i < n && (tokens[i] is .Pipe) {
-                i += 1
-                continue
+            if i < n {
+                match tokens[i] {
+                    .Pipe => {
+                        connectors.push(.Text)
+                        last_conn = .Some(.Text)
+                        i += 1
+                        continue
+                    }
+                    .RowPipe => {
+                        connectors.push(.Row)
+                        last_conn = .Some(.Row)
+                        i += 1
+                        continue
+                    }
+                    _ => ()
+                }
             }
             break
         }
 
         items.push(ListItem {
             op_before: pending_op,
-            pipeline: Pipeline { negate, stages },
+            pipeline: Pipeline { negate, stages, connectors },
         })
 
         if i < n {
@@ -476,4 +506,51 @@ priv fn parse_shell(tokens: Vec<Token>) -> Result<Vec<ListItem>, str> {
     }
 
     .Ok(items)
+}
+
+priv fn static_word_text(w: LexWord) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    for p in w.parts {
+        match p {
+            .Single { text } => b.push_str(text)
+            .Plain { text } => {
+                if text.contains("$") || text.contains("*") || text.contains("?") { return .None }
+                b.push_str(text)
+            }
+            .Double { text } => {
+                if text.contains("$") { return .None }
+                b.push_str(text)
+            }
+        }
+    }
+    .Some(b.to_str() ?? "")
+}
+
+priv fn precheck_row_pipeline(pipe: Pipeline) -> Option<str> {
+    let has_row = for c in pipe.connectors { if c == .Row { break true } } else { false }
+    if !has_row { return .None }
+    let stage_count = pipe.stages.len()
+    for si in 0..stage_count {
+        let cmd = pipe.stages[si]
+        let is_last = si + 1u64 == stage_count
+        let conn_in: Option<PipeConnector> = if si == 0u64 { .None } else { .Some(pipe.connectors[si - 1u64]) }
+        let conn_out: Option<PipeConnector> = if is_last { .None } else { .Some(pipe.connectors[si]) }
+        let is_to_jsonl = if !cmd.words.is_empty() {
+            match static_word_text(cmd.words[0]) {
+                .Some(w0) => std.text.ascii_lower_str(w0) == "to-jsonl"
+                .None => false
+            }
+        } else { false }
+        let carries_rows = (si == 0u64 && (conn_out is .Some(.Row))) || ((conn_in is .Some(.Row)) && !is_to_jsonl)
+        if !carries_rows || (conn_out is .None) { continue }
+        for r in cmd.redirs {
+            if r.kind is .Out | .Append {
+                return .Some("crsh: stage ${si + 1u64}: cannot redirect output with '>' on an intermediate '|>' row stage\n")
+            }
+        }
+        if conn_out is .Some(.Text) {
+            return .Some("crsh: stage ${si + 2u64}: text pipe '|' cannot consume structured rows directly; insert '|> to-jsonl' before '|'\n")
+        }
+    }
+    .None
 }

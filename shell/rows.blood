@@ -1,0 +1,483 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Typed Row Pipeline Model, Operators, JSONL Serialization & Table Formatting
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum RowType {
+    Text
+    Int
+    Float
+}
+
+@derive(Eq)
+pub enum RowVal {
+    Text { value: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Null
+}
+
+@derive(Eq)
+pub struct RowIdentity {
+    pub host: str = ""
+    pub distro: str = ""
+    pub session: str = ""
+    pub pid: Option<i64> = .None
+    pub created_at: str = ""
+}
+
+@derive(Eq)
+pub struct RowRecord {
+    pub fields: Vec<RowVal> = []
+    pub identity: RowIdentity = RowIdentity {}
+}
+
+@derive(Eq)
+pub struct RowTable {
+    pub columns: Vec<str> = []
+    pub col_types: Vec<RowType> = []
+    pub rows: Vec<RowRecord> = []
+}
+
+@derive(Eq)
+priv enum RowStageOutcome {
+    Rows { table: RowTable }
+    Text { text: str }
+    Err { code: u64, msg: str }
+}
+
+priv struct RowSourceResult {
+    code: u64
+    rows: Option<RowTable>
+    stderr: str
+}
+
+@derive(Eq, Copy)
+priv enum FilterOp {
+    Gt
+    Lt
+    Eq
+    Ne
+    Ge
+    Le
+    Contains
+}
+
+/// Returns `true` when `name` is a typed row pipeline operator built-in.
+pub fn is_row_operator_builtin(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == "filter" || low == "sort-by" || low == "take" || low == "select" || low == "to-jsonl"
+}
+
+priv fn row_err(move msg: str) -> RowStageOutcome {
+    .Err { code: 2u64, msg }
+}
+
+priv fn row_table_with_rows(table: RowTable, move rows: Vec<RowRecord>) -> RowStageOutcome {
+    .Rows {
+        table: RowTable {
+            columns: table.columns.clone(),
+            col_types: table.col_types.clone(),
+            rows,
+        },
+    }
+}
+
+priv fn parse_row_i64(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Overflow {} => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn parse_row_u64(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Overflow {} => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn parse_row_f64(s: str) -> Option<f64> {
+    let val = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    if std.f64.is_finite(val) { .Some(val) } else { .None }
+}
+
+priv fn find_row_col(columns: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn row_type_name(ty: RowType) -> str {
+    match ty {
+        .Text => "text"
+        .Int => "int"
+        .Float => "float"
+    }
+}
+
+priv fn row_unknown_col_err(stage_num: u64, col: str, columns: Vec<str>) -> RowStageOutcome {
+    let avail = std.text.join(columns, ", ")
+    row_err("crsh: stage ${stage_num}: unknown column '${col}'; available fields: ${avail}\n")
+}
+
+priv fn parse_filter_op(raw: str) -> Option<FilterOp> {
+    let low = std.text.ascii_lower_str(raw)
+    if low == "gt" { .Some(.Gt) }
+    else if low == "lt" { .Some(.Lt) }
+    else if low == "eq" { .Some(.Eq) }
+    else if low == "ne" { .Some(.Ne) }
+    else if low == "ge" { .Some(.Ge) }
+    else if low == "le" { .Some(.Le) }
+    else if low == "contains" { .Some(.Contains) }
+    else { .None }
+}
+
+priv fn eval_row_filter(table: RowTable, argv: Vec<str>, stage_num: u64) -> RowStageOutcome {
+    if argv.len() != 4u64 {
+        return row_err("crsh: stage ${stage_num}: usage: filter <column> <gt|lt|eq|ne|ge|le|contains> <value>\n")
+    }
+    let col_name = argv[1]
+    let .Some(col_idx) = find_row_col(table.columns, col_name) else {
+        return row_unknown_col_err(stage_num, col_name, table.columns)
+    }
+    let col_ty: RowType = if col_idx < table.col_types.len() { table.col_types[col_idx] } else { RowType.Text }
+    let .Some(fop) = parse_filter_op(argv[2]) else {
+        return row_err("crsh: stage ${stage_num}: unknown filter operator '${argv[2]}' (expected gt, lt, eq, ne, ge, le, contains)\n")
+    }
+    if fop == .Contains && col_ty != .Text {
+        return row_err("crsh: stage ${stage_num}: operator 'contains' requires text column, but '${col_name}' is ${row_type_name(col_ty)}\n")
+    }
+    if (fop is .Gt | .Lt | .Ge | .Le) && col_ty == .Text {
+        return row_err("crsh: stage ${stage_num}: operator '${argv[2]}' requires numeric column, but '${col_name}' is text\n")
+    }
+
+    let rhs_text = argv[3]
+    let rhs_i: i64 = 0i64
+    let rhs_f: f64 = 0.0
+    match col_ty {
+        .Text => ()
+        .Int => {
+            let .Some(v) = parse_row_i64(rhs_text) else {
+                return row_err("crsh: stage ${stage_num}: expected integer value for column '${col_name}', got '${rhs_text}'\n")
+            }
+            rhs_i = v
+        }
+        .Float => {
+            let .Some(v) = parse_row_f64(rhs_text) else {
+                return row_err("crsh: stage ${stage_num}: expected finite float value for column '${col_name}', got '${rhs_text}'\n")
+            }
+            rhs_f = v
+        }
+    }
+
+    let kept: Vec<RowRecord> = []
+    for row in table.rows {
+        if col_idx >= row.fields.len() { continue }
+        let matched = match row.fields[col_idx] {
+            .Null => false
+            .Text { value } => match fop {
+                .Eq => value == rhs_text
+                .Ne => value != rhs_text
+                .Contains => value.contains(rhs_text)
+                _ => false
+            }
+            .Int { value } => match fop {
+                .Gt => value > rhs_i
+                .Lt => value < rhs_i
+                .Eq => value == rhs_i
+                .Ne => value != rhs_i
+                .Ge => value >= rhs_i
+                .Le => value <= rhs_i
+                .Contains => false
+            }
+            .Float { value } => if !std.f64.is_finite(value) { false } else {
+                match fop {
+                    .Gt => value > rhs_f
+                    .Lt => value < rhs_f
+                    .Eq => value == rhs_f
+                    .Ne => value != rhs_f
+                    .Ge => value >= rhs_f
+                    .Le => value <= rhs_f
+                    .Contains => false
+                }
+            }
+        }
+        if matched { kept.push(row.clone()) }
+    }
+    row_table_with_rows(table, move kept)
+}
+
+priv fn row_field_is_missing(rows: Vec<RowRecord>, row_idx: u64, col_idx: u64) -> bool {
+    if col_idx >= rows[row_idx].fields.len() { return true }
+    match rows[row_idx].fields[col_idx] {
+        .Null => true
+        .Float { value } => !std.f64.is_finite(value)
+        _ => false
+    }
+}
+
+priv fn row_order_comes_before(
+    rows: Vec<RowRecord>,
+    col_idx: u64,
+    desc: bool,
+    ia: u64,
+    ib: u64,
+) -> bool {
+    let a_null = row_field_is_missing(rows, ia, col_idx)
+    let b_null = row_field_is_missing(rows, ib, col_idx)
+    if a_null && b_null { return ia < ib }
+    if a_null { return false }
+    if b_null { return true }
+    let ord: std.Ordering = match rows[ia].fields[col_idx] {
+        .Text { value: va } => match rows[ib].fields[col_idx] {
+            .Text { value: vb } => std.text.cmp(va, vb)
+            _ => .Equal
+        }
+        .Int { value: va } => match rows[ib].fields[col_idx] {
+            .Int { value: vb } => if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+            _ => .Equal
+        }
+        .Float { value: va } => match rows[ib].fields[col_idx] {
+            .Float { value: vb } => if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+            _ => .Equal
+        }
+        .Null => .Equal
+    }
+    let directed = if desc { ord.reverse() } else { ord }
+    match directed {
+        .Less => true
+        .Greater => false
+        .Equal => ia < ib
+    }
+}
+
+priv fn stable_sort_row_indices(rows: Vec<RowRecord>, col_idx: u64, desc: bool) -> Vec<u64> {
+    let n = rows.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    if n <= 1u64 { return order }
+    let scratch: Vec<u64> = Vec.with_capacity(n)
+    let width: u64 = 1u64
+    while width < n {
+        scratch.clear()
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if mid + width < n { mid + width } else { n }
+            let li = left
+            let ri = mid
+            while li < mid && ri < right {
+                if row_order_comes_before(rows, col_idx, desc, order[li], order[ri]) {
+                    scratch.push(order[li])
+                    li += 1u64
+                } else {
+                    scratch.push(order[ri])
+                    ri += 1u64
+                }
+            }
+            while li < mid { scratch.push(order[li]); li += 1u64 }
+            while ri < right { scratch.push(order[ri]); ri += 1u64 }
+            left = right
+        }
+        for k in 0..n { order[k] = scratch[k] }
+        if width > n / 2u64 { break }
+        width = width * 2u64
+    }
+    order
+}
+
+priv fn eval_row_sort_by(table: RowTable, argv: Vec<str>, stage_num: u64) -> RowStageOutcome {
+    if argv.len() < 2u64 {
+        return row_err("crsh: stage ${stage_num}: usage: sort-by <column> [--desc|--asc]\n")
+    }
+    let col_name = ""
+    let desc = false
+    let dir_set = false
+    for i in 1..argv.len() {
+        let a = argv[i]
+        if a == "--desc" || a == "--asc" {
+            if dir_set {
+                return row_err("crsh: stage ${stage_num}: sort-by: duplicate sort direction flag '${a}'\n")
+            }
+            desc = a == "--desc"
+            dir_set = true
+        } else if a.starts_with("-") {
+            return row_err("crsh: stage ${stage_num}: sort-by: unknown flag '${a}'\n")
+        } else if col_name.is_empty() {
+            col_name = a.clone()
+        } else {
+            return row_err("crsh: stage ${stage_num}: sort-by: unexpected argument '${a}'\n")
+        }
+    }
+    if col_name.is_empty() {
+        return row_err("crsh: stage ${stage_num}: usage: sort-by <column> [--desc|--asc]\n")
+    }
+    let .Some(col_idx) = find_row_col(table.columns, col_name) else {
+        return row_unknown_col_err(stage_num, col_name, table.columns)
+    }
+    let order = stable_sort_row_indices(table.rows, col_idx, desc)
+    let sorted_rows: Vec<RowRecord> = Vec.with_capacity(table.rows.len())
+    for idx in order { sorted_rows.push(table.rows[idx].clone()) }
+    row_table_with_rows(table, move sorted_rows)
+}
+
+priv fn eval_row_take(table: RowTable, argv: Vec<str>, stage_num: u64) -> RowStageOutcome {
+    if argv.len() != 2u64 {
+        return row_err("crsh: stage ${stage_num}: usage: take <count>\n")
+    }
+    let .Some(count) = parse_row_u64(argv[1]) else {
+        return row_err("crsh: stage ${stage_num}: take: expected non-negative integer, got '${argv[1]}'\n")
+    }
+    let limit = if count < table.rows.len() { count } else { table.rows.len() }
+    let out_rows: Vec<RowRecord> = Vec.with_capacity(limit)
+    for i in 0..limit { out_rows.push(table.rows[i].clone()) }
+    row_table_with_rows(table, move out_rows)
+}
+
+priv fn eval_row_select(table: RowTable, argv: Vec<str>, stage_num: u64) -> RowStageOutcome {
+    if argv.len() < 2u64 {
+        return row_err("crsh: stage ${stage_num}: usage: select <column...>\n")
+    }
+    let indices: Vec<u64> = []
+    let new_cols: Vec<str> = []
+    let new_types: Vec<RowType> = []
+    for ai in 1..argv.len() {
+        let col = argv[ai]
+        let .Some(idx) = find_row_col(table.columns, col) else {
+            return row_unknown_col_err(stage_num, col, table.columns)
+        }
+        if indices.contains(idx) {
+            return row_err("crsh: stage ${stage_num}: select: duplicate column '${col}'\n")
+        }
+        indices.push(idx)
+        new_cols.push(table.columns[idx].clone())
+        new_types.push(if idx < table.col_types.len() { table.col_types[idx] } else { .Text })
+    }
+    let out_rows: Vec<RowRecord> = Vec.with_capacity(table.rows.len())
+    for row in table.rows {
+        let fields: Vec<RowVal> = Vec.with_capacity(indices.len())
+        for idx in indices {
+            if idx < row.fields.len() { fields.push(row.fields[idx].clone()) }
+            else { fields.push(.Null) }
+        }
+        out_rows.push(RowRecord { fields, identity: row.identity.clone() })
+    }
+    .Rows { table: RowTable { columns: new_cols, col_types: new_types, rows: out_rows } }
+}
+
+/// Evaluates one typed row pipeline operator stage, validating arguments and schema before row traversal.
+pub fn eval_row_operator(table: RowTable, argv: Vec<str>, stage_num: u64) -> RowStageOutcome {
+    if argv.is_empty() { return row_err("crsh: stage ${stage_num}: empty row stage\n") }
+    let op = std.text.ascii_lower_str(argv[0])
+    if op == "filter" {
+        eval_row_filter(table, argv, stage_num)
+    } else if op == "sort-by" {
+        eval_row_sort_by(table, argv, stage_num)
+    } else if op == "take" {
+        eval_row_take(table, argv, stage_num)
+    } else if op == "select" {
+        eval_row_select(table, argv, stage_num)
+    } else if op == "to-jsonl" {
+        if argv.len() != 1u64 {
+            return row_err("crsh: stage ${stage_num}: usage: to-jsonl (takes no arguments)\n")
+        }
+        .Text { text: encode_row_table_jsonl(table) }
+    } else {
+        row_err("crsh: stage ${stage_num} ('${op}'): not a row operator; use '|> to-jsonl | ${op}' for text commands\n")
+    }
+}
+
+/// Encodes `table` as newline-delimited JSON objects in displayed column order, never emitting private `identity`.
+pub fn encode_row_table_jsonl(table: RowTable) -> str {
+    let w = std.json.Writer.new()
+    for row in table.rows {
+        w.object { mut obj =>
+            for ci in 0..table.columns.len() {
+                let col = table.columns[ci]
+                if ci >= row.fields.len() {
+                    obj.field_null(col)
+                } else {
+                    match row.fields[ci] {
+                        .Text { value } => obj.field_str(col, value)
+                        .Int { value } => obj.field_i64(col, value)
+                        .Float { value } => if std.f64.is_finite(value) { obj.field_f64(col, value) } else { obj.field_null(col) }
+                        .Null => obj.field_null(col)
+                    }
+                }
+            }
+        }
+        w.newline()
+    }
+    std.json.Writer.finish(move w)
+}
+
+priv fn format_row_val(val: RowVal) -> str {
+    match val {
+        .Text { value } => std.text.escape_term_hazards(value)
+        .Int { value } => "$value"
+        .Float { value } => if std.f64.is_finite(value) { std.text.fmt_f64_fixed(value, 1u64) } else { "—" }
+        .Null => "—"
+    }
+}
+
+priv fn push_formatted_row(
+    mut out: std.bytes.Bytes,
+    cells: Vec<str>,
+    col_types: Vec<RowType>,
+    widths: Vec<u64>,
+) {
+    let ncols = cells.len()
+    for ci in 0..ncols {
+        if ci > 0u64 { out.push_str("  ") }
+        let cell = cells[ci]
+        let w = std.text.str_width(cell)
+        let pad = if widths[ci] > w { widths[ci] - w } else { 0u64 }
+        let right_align = ci < col_types.len() && col_types[ci] != .Text
+        if right_align {
+            for _ in 0..pad { out.push_byte(' ') }
+            out.push_str(cell)
+        } else {
+            out.push_str(cell)
+            if ci + 1u64 < ncols {
+                for _ in 0..pad { out.push_byte(' ') }
+            }
+        }
+    }
+    out.push_byte('\n')
+}
+
+/// Formats `table` as plain terminal-safe aligned text, using em dash `—` for missing values.
+pub fn format_row_table(table: RowTable) -> str {
+    let ncols = table.columns.len()
+    if ncols == 0u64 { return "" }
+    let header: Vec<str> = Vec.with_capacity(ncols)
+    let widths: Vec<u64> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        let h = std.text.escape_term_hazards(table.columns[ci])
+        widths.push(std.text.str_width(h))
+        header.push(h)
+    }
+    let rendered: Vec<Vec<str>> = Vec.with_capacity(table.rows.len())
+    for row in table.rows {
+        let cells: Vec<str> = Vec.with_capacity(ncols)
+        for ci in 0..ncols {
+            let c = if ci < row.fields.len() { format_row_val(row.fields[ci]) } else { "—" }
+            let cw = std.text.str_width(c)
+            if cw > widths[ci] { widths[ci] = cw }
+            cells.push(c)
+        }
+        rendered.push(cells)
+    }
+    let out = std.bytes.Bytes.new()
+    push_formatted_row(mut out, header, table.col_types, widths)
+    for cells in rendered {
+        push_formatted_row(mut out, cells, table.col_types, widths)
+    }
+    out.to_str() ?? ""
+}

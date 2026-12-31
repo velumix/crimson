@@ -1,0 +1,390 @@
+namespace crimson
+
+priv fn make_test_process_table() -> RowTable {
+    let (columns, col_types) = ps_row_columns()
+    let rows: Vec<RowRecord> = [
+        RowRecord {
+            fields: [.Text { value: "Windows" }, .Text { value: "alpha" }, .Int { value: 40i64 }, .Float { value: 5.0 }, .Float { value: 25.0 }],
+            identity: RowIdentity { host: "Windows", distro: "", session: "Console#1", pid: .Some(40i64), created_at: "2026-01-01T00:00:00Z" },
+        },
+        RowRecord {
+            fields: [.Text { value: "Arch" }, .Text { value: "beta" }, .Int { value: 4i64 }, .Null, .Float { value: 100.0 }],
+            identity: RowIdentity { host: "Arch", distro: "Arch", session: "", pid: .Some(4i64), created_at: "2026-01-01T00:00:01Z" },
+        },
+        RowRecord {
+            fields: [.Text { value: "Windows" }, .Text { value: "gamma" }, .Int { value: 100i64 }, .Float { value: 5.0 }, .Float { value: 9.5 }],
+            identity: RowIdentity { host: "Windows", distro: "", session: "Services#0", pid: .Some(100i64), created_at: "2026-01-01T00:00:02Z" },
+        },
+        RowRecord {
+            fields: [.Text { value: "Arch" }, .Text { value: "delta" }, .Int { value: 12i64 }, .Float { value: 12.5 }, .Null],
+            identity: RowIdentity { host: "Arch", distro: "Arch", session: "", pid: .Some(12i64), created_at: "2026-01-01T00:00:03Z" },
+        },
+        RowRecord {
+            fields: [.Text { value: "Windows" }, .Text { value: "epsilon" }, .Int { value: 7i64 }, .Null, .Null],
+            identity: RowIdentity { host: "Windows", distro: "", session: "Console#2", pid: .Some(7i64), created_at: "2026-01-01T00:00:04Z" },
+        },
+    ]
+    RowTable { columns, col_types, rows }
+}
+
+priv fn make_empty_process_table() -> RowTable {
+    let (columns, col_types) = ps_row_columns()
+    RowTable { columns, col_types, rows: [] }
+}
+
+test "crsh row pipe lexer parser quoted connectors and syntax errors" {
+    // Parse connector sequence accurately across mixed `|>` and `|` pipelines
+    let toks = lex_shell("ps --all |> filter rss_mb gt 200 |> to-jsonl | wc -l").ok() ?? []
+    let items = parse_shell(toks).ok() ?? []
+    assert items.len() == 1u64
+    assert items[0].pipeline.stages.len() == 4u64
+    assert items[0].pipeline.connectors == [PipeConnector.Row, PipeConnector.Row, PipeConnector.Text]
+
+    // Syntax errors for leading, trailing, and double `|>`
+    let lead_err = parse_shell(lex_shell("|> take 5").ok() ?? []).err() ?? ""
+    assert lead_err.contains("unexpected operator")
+
+    let trail_err = parse_shell(lex_shell("ps --all |>").ok() ?? []).err() ?? ""
+    assert trail_err.contains("expected command after '|>'")
+
+    let dbl_err = parse_shell(lex_shell("ps --all |> |> take 5").ok() ?? []).err() ?? ""
+    assert dbl_err.contains("expected command after '|>'")
+
+    // Empty-command stages with redirections or assignments after `|>` fail at parse time
+    let rdr1_err = parse_shell(lex_shell("ps --all |>> out.txt").ok() ?? []).err() ?? ""
+    assert rdr1_err.contains("expected command after '|>'")
+
+    let rdr2_err = parse_shell(lex_shell("ps --all |> > out.txt").ok() ?? []).err() ?? ""
+    assert rdr2_err.contains("expected command after '|>'")
+
+    let asgn_err = parse_shell(lex_shell("ps --all |> FOO=1").ok() ?? []).err() ?? ""
+    assert asgn_err.contains("expected command after '|>'")
+
+    let pipe_err = parse_shell(lex_shell("echo hi |").ok() ?? []).err() ?? ""
+    assert pipe_err.contains("expected command after '|'")
+
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sh = ShellState.new_sandboxed(".")
+
+        // Quoted `|>` inside double and single quotes remains literal text
+        let rq = shell_eval(mut sh, r#"echo "a |> b" && echo 'c |> d'"#, 5_000_000_000u64)
+        assert rq.ok
+        assert rq.stdout == "a |> b\nc |> d\n"
+
+        // Existing text pipelines, redirects, boolean lists, 2>&1 and &> stay unchanged
+        let rt1 = shell_eval(mut sh, "echo one > f.txt && echo two >> f.txt && cat f.txt | wc -l", 5_000_000_000u64)
+        assert rt1.ok
+        assert rt1.stdout.trim() == "2"
+
+        let rt2 = shell_eval(mut sh, "false && echo bad || echo ok", 5_000_000_000u64)
+        assert rt2.ok
+        assert rt2.stdout == "ok\n"
+
+        let rt3 = shell_eval(mut sh, "cat nope.txt 2>&1 | grep nope.txt", 5_000_000_000u64)
+        assert rt3.ok
+        assert rt3.stdout.contains("nope.txt")
+
+        let rt4 = shell_eval(mut sh, "cat nope.txt &> both.txt; cat both.txt", 5_000_000_000u64)
+        assert rt4.ok
+        assert rt4.stdout.contains("nope.txt")
+
+        // Syntax errors return exit code 2 via shell_eval
+        let rs = shell_eval(mut sh, "|> take 5", 5_000_000_000u64)
+        assert !rs.ok && rs.exit_code == 2u64
+        assert rs.stderr.contains("unexpected operator")
+    }
+}
+
+test "crsh ps parsers windows tasklist csv and linux ps output" {
+    let win_raw = "INFO: No tasks are running.\n\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\r\n\"bad.exe\",\"notapid\",\"Console\",\"1\",\"10 K\"\r\n\n\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\"blood.exe\",\"4120\",\"Console\",\"1\",\"128,452 K\"\r\n\"Memory Compression\",\"3120\",\"Services\",\"0\",\"N/A\"\r\n\"odd\"\"name.exe\",\"99\",\"Console\",\"1\",\"1,000 KB\"\r\n"
+    let wt = parse_windows_tasklist_csv(win_raw, "")
+    assert wt.columns == ["host", "name", "pid", "cpu", "rss_mb"]
+    assert wt.col_types == [RowType.Text, RowType.Text, RowType.Int, RowType.Float, RowType.Float]
+    assert wt.rows.len() == 4u64
+    assert wt.rows[1].fields == [RowVal.Text { value: "Windows" }, RowVal.Text { value: "blood.exe" }, RowVal.Int { value: 4120i64 }, RowVal.Null, RowVal.Float { value: 131.53 }]
+    assert wt.rows[1].identity == RowIdentity { host: "Windows", distro: "", session: "Console#1", pid: .Some(4120i64), created_at: "" }
+    assert wt.rows[2].fields[4] == .Null
+    assert wt.rows[2].fields[3] == .Null
+    assert wt.rows[2].identity.session == "Services#0"
+    assert wt.rows[3].fields[1] == .Text { value: "odd\"name.exe" }
+    assert wt.rows[3].fields[4] == .Float { value: 1.02 }
+
+    let wt_filt = parse_windows_tasklist_csv(win_raw, "BLOOD")
+    assert wt_filt.rows.len() == 1u64
+    assert wt_filt.rows[0].fields[1] == .Text { value: "blood.exe" }
+
+    let lin_raw = "Error: /proc must be mounted\nPID RSS COMMAND\n   1   12345 systemd\n  42    4096 Web Content\n 105  204800 blood\n 200       - mystery\n"
+    let lt = parse_linux_ps_output(lin_raw, LinuxPsParseSpec { host_label: "Arch", distro: "Arch", name_filter: "" })
+    assert lt.rows.len() == 4u64
+    assert lt.rows[0].fields == [RowVal.Text { value: "Arch" }, RowVal.Text { value: "systemd" }, RowVal.Int { value: 1i64 }, RowVal.Null, RowVal.Float { value: 12.64 }]
+    assert lt.rows[0].identity == RowIdentity { host: "Arch", distro: "Arch", session: "", pid: .Some(1i64), created_at: "" }
+    assert lt.rows[1].fields[1] == .Text { value: "Web Content" }
+    assert lt.rows[1].fields[2] == .Int { value: 42i64 }
+    assert lt.rows[1].fields[4] == .Float { value: 4.19 }
+    assert lt.rows[2].fields[4] == .Float { value: 209.72 }
+    assert lt.rows[3].fields[3] == .Null
+    assert lt.rows[3].fields[4] == .Null
+
+    let lt_filt = parse_linux_ps_output(lin_raw, LinuxPsParseSpec { host_label: "Arch", distro: "Arch", name_filter: "content" })
+    assert lt_filt.rows.len() == 1u64
+    assert lt_filt.rows[0].fields[1] == .Text { value: "Web Content" }
+
+    // Default WSL distro header extraction & fallback
+    let wsl_raw = "Ubuntu-24.04\n   1   12345 systemd\n  42    4096 Web Content\n"
+    let wsl_t = parse_wsl_distro_and_ps_output(wsl_raw, "")
+    assert wsl_t.rows.len() == 2u64
+    assert wsl_t.rows[0].fields[0] == .Text { value: "Ubuntu-24.04" }
+    assert wsl_t.rows[0].identity == RowIdentity { host: "Ubuntu-24.04", distro: "Ubuntu-24.04", session: "", pid: .Some(1i64), created_at: "" }
+    assert wsl_t.rows[1].fields[1] == .Text { value: "Web Content" }
+    let wsl_empty = parse_wsl_distro_and_ps_output("", "")
+    assert wsl_empty.rows.is_empty() && wsl_empty.columns == ["host", "name", "pid", "cpu", "rss_mb"]
+}
+
+test "crsh row pipelines numeric sort stability nulls select identity and to-jsonl" {
+    let tbl = make_test_process_table()
+
+    // Direct select preserves requested column order AND private RowIdentity
+    let sel_out = eval_row_operator(tbl, ["select", "rss_mb", "name"], 2u64)
+    match move sel_out {
+        .Rows { table: proj } => {
+            assert proj.columns == ["rss_mb", "name"]
+            assert proj.col_types == [RowType.Float, RowType.Text]
+            assert proj.rows.len() == 5u64
+            assert proj.rows[0].fields == [RowVal.Float { value: 25.0 }, RowVal.Text { value: "alpha" }]
+            assert proj.rows[0].identity.session == "Console#1"
+            assert proj.rows[0].identity.pid == .Some(40i64)
+            assert proj.rows[1].identity.distro == "Arch"
+            assert proj.rows[1].identity.pid == .Some(4i64)
+        }
+        _ => assert false
+    }
+
+    // Em dash alignment uses Unicode display width 1 (not 3 UTF-8 bytes) and omits trailing spaces on text last col
+    let fmt_tbl = match eval_row_operator(tbl, ["select", "name", "cpu", "host"], 2u64) {
+        .Rows { table: t } => format_row_table(t)
+        _ => ""
+    }
+    let fmt_lines = fmt_tbl.lines()
+    assert fmt_lines.len() == 6u64
+    assert fmt_lines[0] == "name      cpu  host"
+    assert fmt_lines[1] == "alpha     5.0  Windows"
+    assert fmt_lines[2] == "beta        —  Arch"
+    assert fmt_lines[4] == "delta    12.5  Arch"
+
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sh = ShellState.new_sandboxed(".")
+
+        // Numeric ordering on pid (4, 7, 12, 40, 100 — not lexicographic 100, 12, 4, 40, 7)
+        let r_pid = eval_row_pipeline_seeded(mut sh, tbl, "sort-by pid |> select pid name |> to-jsonl", 5_000_000_000u64)
+        assert r_pid.ok
+        let pid_lines = r_pid.stdout.lines()
+        assert pid_lines == [
+            "{\"pid\":4,\"name\":\"beta\"}",
+            "{\"pid\":7,\"name\":\"epsilon\"}",
+            "{\"pid\":12,\"name\":\"delta\"}",
+            "{\"pid\":40,\"name\":\"alpha\"}",
+            "{\"pid\":100,\"name\":\"gamma\"}",
+        ]
+
+        // Numeric ordering on float rss_mb asc & desc with Nulls ALWAYS LAST
+        let r_rss_asc = eval_row_pipeline_seeded(mut sh, tbl, "sort-by rss_mb |> select name rss_mb |> to-jsonl", 5_000_000_000u64)
+        assert r_rss_asc.ok
+        assert r_rss_asc.stdout.lines() == [
+            "{\"name\":\"gamma\",\"rss_mb\":9.5}",
+            "{\"name\":\"alpha\",\"rss_mb\":25.0}",
+            "{\"name\":\"beta\",\"rss_mb\":100.0}",
+            "{\"name\":\"delta\",\"rss_mb\":null}",
+            "{\"name\":\"epsilon\",\"rss_mb\":null}",
+        ]
+
+        let r_rss_desc = eval_row_pipeline_seeded(mut sh, tbl, "sort-by rss_mb --desc |> select name rss_mb |> to-jsonl", 5_000_000_000u64)
+        assert r_rss_desc.ok
+        assert r_rss_desc.stdout.lines() == [
+            "{\"name\":\"beta\",\"rss_mb\":100.0}",
+            "{\"name\":\"alpha\",\"rss_mb\":25.0}",
+            "{\"name\":\"gamma\",\"rss_mb\":9.5}",
+            "{\"name\":\"delta\",\"rss_mb\":null}",
+            "{\"name\":\"epsilon\",\"rss_mb\":null}",
+        ]
+
+        // Stable tie preservation in BOTH asc and --desc (alpha before gamma on cpu=5.0; beta before epsilon on Null)
+        let r_cpu_asc = eval_row_pipeline_seeded(mut sh, tbl, "sort-by cpu --asc |> select name cpu |> to-jsonl", 5_000_000_000u64)
+        assert r_cpu_asc.ok
+        assert r_cpu_asc.stdout.lines() == [
+            "{\"name\":\"alpha\",\"cpu\":5.0}",
+            "{\"name\":\"gamma\",\"cpu\":5.0}",
+            "{\"name\":\"delta\",\"cpu\":12.5}",
+            "{\"name\":\"beta\",\"cpu\":null}",
+            "{\"name\":\"epsilon\",\"cpu\":null}",
+        ]
+
+        let r_cpu_desc = eval_row_pipeline_seeded(mut sh, tbl, "sort-by --desc cpu |> select name cpu |> to-jsonl", 5_000_000_000u64)
+        assert r_cpu_desc.ok
+        assert r_cpu_desc.stdout.lines() == [
+            "{\"name\":\"delta\",\"cpu\":12.5}",
+            "{\"name\":\"alpha\",\"cpu\":5.0}",
+            "{\"name\":\"gamma\",\"cpu\":5.0}",
+            "{\"name\":\"beta\",\"cpu\":null}",
+            "{\"name\":\"epsilon\",\"cpu\":null}",
+        ]
+
+        // Identity never leaks into table output or JSONL
+        assert !r_cpu_desc.stdout.contains("Console#1")
+        assert !r_cpu_desc.stdout.contains("Services#0")
+        assert !r_cpu_desc.stdout.contains("created_at")
+        assert !r_cpu_desc.stdout.contains("distro")
+
+        // Null rows ALWAYS return false for filter (including ne and lt)
+        let r_ne = eval_row_pipeline_seeded(mut sh, tbl, "filter cpu ne 5.0 |> select name |> to-jsonl", 5_000_000_000u64)
+        assert r_ne.ok
+        assert r_ne.stdout.lines() == ["{\"name\":\"delta\"}"]
+
+        let r_lt = eval_row_pipeline_seeded(mut sh, tbl, "filter rss_mb lt 50 |> select name |> to-jsonl", 5_000_000_000u64)
+        assert r_lt.ok
+        assert r_lt.stdout.lines() == ["{\"name\":\"alpha\"}", "{\"name\":\"gamma\"}"]
+
+        let r_cnt = eval_row_pipeline_seeded(mut sh, tbl, "filter name contains a |> select name |> to-jsonl", 5_000_000_000u64)
+        assert r_cnt.ok
+        assert r_cnt.stdout.lines() == ["{\"name\":\"alpha\"}", "{\"name\":\"beta\"}", "{\"name\":\"gamma\"}", "{\"name\":\"delta\"}"]
+
+        // take 0 preserves schema (header only, 0 JSONL lines)
+        let r_t0 = eval_row_pipeline_seeded(mut sh, tbl, "take 0 |> select name pid", 5_000_000_000u64)
+        assert r_t0.ok
+        assert r_t0.stdout == "name  pid\n"
+
+        // Explicit return to text with `|> to-jsonl | wc -l` and `| grep`
+        let r_wc = eval_row_pipeline_seeded(mut sh, tbl, "filter rss_mb gt 20 |> sort-by rss_mb --desc |> to-jsonl | wc -l", 5_000_000_000u64)
+        assert r_wc.ok
+        assert r_wc.stdout.trim() == "2"
+
+        let r_gr = eval_row_pipeline_seeded(mut sh, tbl, "sort-by pid |> to-jsonl | grep beta | wc -l", 5_000_000_000u64)
+        assert r_gr.ok
+        assert r_gr.stdout.trim() == "1"
+
+        // Redirecting a row stage writes formatted table to file
+        let r_out = eval_row_pipeline_seeded(mut sh, tbl, "sort-by pid |> take 2 |> select name pid > top2.txt", 5_000_000_000u64)
+        assert r_out.ok
+        assert r_out.stdout.is_empty()
+        let r_cat = shell_eval(mut sh, "cat top2.txt", 5_000_000_000u64)
+        assert r_cat.ok
+        assert r_cat.stdout == "name     pid\nbeta       4\nepsilon    7\n"
+    }
+}
+
+test "crsh row pipeline error transitions validation and sandbox refusal" {
+    let tbl = make_test_process_table()
+    let empty_tbl = make_empty_process_table()
+
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sh = ShellState.new_sandboxed(".")
+
+        // Row stage piped directly into `|` fails with stage number + `|> to-jsonl` guidance
+        let e1 = eval_row_pipeline_seeded(mut sh, tbl, "filter rss_mb gt 10 | wc -l", 5_000_000_000u64)
+        assert !e1.ok && e1.exit_code == 2u64
+        assert e1.stderr.contains("stage 3") && e1.stderr.contains("|> to-jsonl")
+
+        // Intermediate `>` on a row stage is rejected before execution (and creates no file)
+        let e1_out = eval_row_pipeline_seeded(mut sh, tbl, "filter rss_mb gt 10 > leak.txt | wc -l", 5_000_000_000u64)
+        assert !e1_out.ok && e1_out.exit_code == 2u64
+        assert e1_out.stderr.contains("stage 2") && e1_out.stderr.contains("'>'")
+        assert !(std.sys.Fs.exists("leak.txt") ?? false)
+
+        let e1_row_out = eval_row_pipeline_seeded(mut sh, tbl, "filter rss_mb gt 10 > leak2.txt |> take 1", 5_000_000_000u64)
+        assert !e1_row_out.ok && e1_row_out.exit_code == 2u64
+        assert e1_row_out.stderr.contains("stage 2") && !(std.sys.Fs.exists("leak2.txt") ?? false)
+
+        // Structural pre-check rejects `ps --all |> ... | wc -l` BEFORE executing Stage 1 `ps`
+        let host_sh = ShellState.new_host(".")
+        let e_pre = shell_eval(mut host_sh, "ps --all |> filter rss_mb gt 10 | wc -l", 5_000_000_000u64)
+        assert !e_pre.ok && e_pre.exit_code == 2u64
+        assert e_pre.stderr.contains("stage 3") && e_pre.stderr.contains("|> to-jsonl")
+
+        // `|` into row operator fails with code 2
+        let e2 = shell_eval(mut sh, "echo hi | filter name eq hi", 5_000_000_000u64)
+        assert !e2.ok && e2.exit_code == 2u64
+        assert e2.stderr.contains("stage 2") && e2.stderr.contains("|>")
+
+        // Standalone row operator without `|>` fails with code 2 and honors `2>` redirection
+        let e3 = shell_eval(mut sh, "filter rss_mb gt 10", 5_000_000_000u64)
+        assert !e3.ok && e3.exit_code == 2u64
+        assert e3.stderr.contains("|>")
+
+        let e3_redir = shell_eval(mut sh, "filter rss_mb gt 10 2> standalone_err.txt", 5_000_000_000u64)
+        assert !e3_redir.ok && e3_redir.exit_code == 2u64
+        assert e3_redir.stderr.is_empty()
+        let e3_cat = shell_eval(mut sh, "cat standalone_err.txt", 5_000_000_000u64)
+        assert e3_cat.ok && e3_cat.stdout.contains("'filter'") && e3_cat.stdout.contains("|>")
+
+        // Unsupported row source feeding `|>` fails BEFORE executing
+        let e4 = shell_eval(mut sh, "echo hi |> take 1", 5_000_000_000u64)
+        assert !e4.ok && e4.exit_code == 2u64
+        assert e4.stdout.is_empty() && e4.stderr.contains("stage 1")
+
+        // `|>` after `to-jsonl` (non-row payload) fails naming stage
+        let e5 = eval_row_pipeline_seeded(mut sh, tbl, "to-jsonl |> take 1", 5_000_000_000u64)
+        assert !e5.ok && e5.exit_code == 2u64
+        assert e5.stderr.contains("stage 3")
+
+        // Unknown command after `|>` tells user to use `|> to-jsonl | <cmd>`
+        let e6 = eval_row_pipeline_seeded(mut sh, tbl, "wc -l", 5_000_000_000u64)
+        assert !e6.ok && e6.exit_code == 2u64
+        assert e6.stderr.contains("stage 2") && e6.stderr.contains("|> to-jsonl | wc")
+
+        // Forbidden redirections `<`, `2>&1`, `&>` on row stages
+        let er_in = eval_row_pipeline_seeded(mut sh, tbl, "take 1 < missing.txt", 5_000_000_000u64)
+        assert !er_in.ok && er_in.exit_code == 2u64 && er_in.stderr.contains("stage 2")
+        let er_e2o = eval_row_pipeline_seeded(mut sh, tbl, "take 1 2>&1", 5_000_000_000u64)
+        assert !er_e2o.ok && er_e2o.exit_code == 2u64 && er_e2o.stderr.contains("stage 2")
+        let er_both = eval_row_pipeline_seeded(mut sh, tbl, "take 1 &> out.txt", 5_000_000_000u64)
+        assert !er_both.ok && er_both.exit_code == 2u64 && er_both.stderr.contains("stage 2")
+
+        // Unknown column fails BEFORE processing even on a 0-row table
+        let eu1 = eval_row_pipeline_seeded(mut sh, empty_tbl, "filter bogus gt 10", 5_000_000_000u64)
+        assert !eu1.ok && eu1.exit_code == 2u64
+        assert eu1.stderr.contains("stage 2") && eu1.stderr.contains("'bogus'") && eu1.stderr.contains("host, name, pid, cpu, rss_mb")
+
+        let eu2 = eval_row_pipeline_seeded(mut sh, empty_tbl, "sort-by bogus", 5_000_000_000u64)
+        assert !eu2.ok && eu2.exit_code == 2u64
+        assert eu2.stderr.contains("stage 2") && eu2.stderr.contains("'bogus'") && eu2.stderr.contains("available fields:")
+
+        let eu3 = eval_row_pipeline_seeded(mut sh, empty_tbl, "select name bogus", 5_000_000_000u64)
+        assert !eu3.ok && eu3.exit_code == 2u64
+        assert eu3.stderr.contains("stage 2") && eu3.stderr.contains("'bogus'")
+
+        // Duplicate column in select
+        let edup = eval_row_pipeline_seeded(mut sh, tbl, "select name name", 5_000_000_000u64)
+        assert !edup.ok && edup.exit_code == 2u64 && edup.stderr.contains("duplicate")
+
+        // Type mismatches and invalid literals fail fast with stage error
+        let tm1 = eval_row_pipeline_seeded(mut sh, empty_tbl, "filter name gt 10", 5_000_000_000u64)
+        assert !tm1.ok && tm1.exit_code == 2u64 && tm1.stderr.contains("stage 2")
+        let tm2 = eval_row_pipeline_seeded(mut sh, empty_tbl, "filter pid contains foo", 5_000_000_000u64)
+        assert !tm2.ok && tm2.exit_code == 2u64 && tm2.stderr.contains("stage 2")
+        let tm3 = eval_row_pipeline_seeded(mut sh, empty_tbl, "filter rss_mb gt nope", 5_000_000_000u64)
+        assert !tm3.ok && tm3.exit_code == 2u64 && tm3.stderr.contains("stage 2")
+        let tm4 = eval_row_pipeline_seeded(mut sh, empty_tbl, "filter rss_mb gt NaN", 5_000_000_000u64)
+        assert !tm4.ok && tm4.exit_code == 2u64 && tm4.stderr.contains("stage 2")
+        let tm5 = eval_row_pipeline_seeded(mut sh, empty_tbl, "filter pid eq 12.5", 5_000_000_000u64)
+        assert !tm5.ok && tm5.exit_code == 2u64 && tm5.stderr.contains("stage 2")
+        let tm6 = eval_row_pipeline_seeded(mut sh, empty_tbl, "take nope", 5_000_000_000u64)
+        assert !tm6.ok && tm6.exit_code == 2u64 && tm6.stderr.contains("stage 2")
+
+        // Sandbox and read-only refusal for ps --all / --windows / --linux (zero host execution)
+        let ro_sh = ShellState.new_host(".")
+        ro_sh.read_only = true
+        for flag in ["--all", "--windows", "--linux"] {
+            let sb_r = shell_eval(mut sh, "ps $flag |> take 5", 5_000_000_000u64)
+            assert !sb_r.ok && sb_r.exit_code == 2u64 && sb_r.stderr.contains("unrestricted")
+            let sb_standalone = shell_eval(mut sh, "ps $flag", 5_000_000_000u64)
+            assert !sb_standalone.ok && sb_standalone.exit_code == 2u64 && sb_standalone.stderr.contains("unrestricted")
+            let ro_r = shell_eval(mut ro_sh, "ps $flag |> take 5", 5_000_000_000u64)
+            assert !ro_r.ok && ro_r.exit_code == 2u64 && ro_r.stderr.contains("unrestricted")
+        }
+
+        // Conflicting and unknown ps flags rejected with exit code 2 before collection
+        let cf = shell_eval(mut sh, "ps --windows --linux |> take 5", 5_000_000_000u64)
+        assert !cf.ok && cf.exit_code == 2u64 && cf.stderr.contains("conflicting")
+        let unk = shell_eval(mut sh, "ps --bogus", 5_000_000_000u64)
+        assert !unk.ok && unk.exit_code == 2u64 && unk.stderr.contains("unknown flag")
+    }
+}

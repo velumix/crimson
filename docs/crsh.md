@@ -43,18 +43,19 @@ WSL uses its default distribution and user. Check the account with `linux id -un
 
 These four commands are disabled in sandboxed and read-only sessions. On a native Linux build, `linux <program>` runs the external program directly. Path conversion requires WSL's `wslpath`.
 
-## Interactive Line Editor (`shell/readline.blood`)
+## Interactive Line Editor (`shell/readline.blood` & `shell/finder.blood`)
 
 Pure-Blood raw-mode replacement for PSReadLine (`terminal.Host`):
+- **Interactive command finder (`F1`):** fuzzy-ranked discovery across built-ins, aliases, functions, `PATH` executables (preserving duplicate entries with distinct origins and disambiguated insertion text), and local history — inserts without launching, restores partially edited Unicode lines on `Esc`/`Ctrl+C`, and never probes WSL on keystrokes
 - **Persistent history:** saved in `~/.crsh_history` (`Up` / `Down` navigation)
 - **Reverse incremental search:** `Ctrl+R`
 - **Tab completion:** built-ins, aliases, user functions, `PATH` executables, and workspace files/directories
 - **Ghost autosuggestions:** dim inline history completion (`Right` / `End` accepts)
 - **Full editing:** `Left`/`Right`, `Home`/`End`, `Ctrl+A`/`Ctrl+E`, `Ctrl+W`/`Ctrl+U`/`Ctrl+K`, `Ctrl+L` clear screen
 
-## Scripting Language (`shell/parser.blood`, `shell/expand.blood` & `shell/blocks.blood`)
+## Scripting Language (`shell/parser.blood`, `shell/expand.blood`, `shell/rows.blood` & `shell/blocks.blood`)
 
-- **Pipelines, chains & redirection:** `|`, `&&`, `||`, `;`, `>`, `>>`, `2>`, `2>&1`, quotes (`'...'`, `"..."`), `$VAR`, `${VAR}`, command substitution `$(...)`, and arithmetic `$(( 1 + 2 * 3 ))`.
+- **Text & typed row pipelines, chains & redirection:** `|` (text), `|>` (typed rows: `ps --all|--windows|--linux`, `filter`, `sort-by`, `take`, `select`, `to-jsonl`), `&&`, `||`, `;`, `>`, `>>`, `2>`, `2>&1`, quotes (`'...'`, `"..."`), `$VAR`, `${VAR}`, command substitution `$(...)`, and arithmetic `$(( 1 + 2 * 3 ))`.
 - **Control flow:**
   ```sh
   for n in $(seq 1 5); do
@@ -75,7 +76,7 @@ Pure-Blood raw-mode replacement for PSReadLine (`terminal.Host`):
 | Category | Built-ins |
 |---|---|
 | Files & Navigation | `cd`, `pwd`, `ls`, `cat`, `head`, `tail`, `touch`, `mkdir`, `rm`, `cp`, `mv`, `find`, `tree`, `du`, `which`, `stat`, `realpath` |
-| Text & Data | `echo`, `printf`, `grep`, `wc`, `sort`, `uniq`, `cut`, `tr`, `replace`, `cols`, `xargs`, `seq`, `json` (dot-path JSON extractor, e.g. `json .provider .crimson/config.json`) |
+| Text & Data | `echo`, `printf`, `grep`, `wc`, `sort`, `uniq`, `cut`, `tr`, `replace`, `cols`, `xargs`, `seq`, `json` (dot-path JSON extractor), typed row operators (`filter`, `sort-by`, `take`, `select`, `to-jsonl` via `|>`) |
 | Native TLS & Crypto | `fetch` / `irm` / `iwr` / `curl` (native Pure-Blood HTTPS), `sha256`, `sha1` |
 | System & Process | `ps`, `kill`, `env`, `export`, `unset`, `path`, `sysinfo`, `uname`, `date`, `time`, `sleep`, `open` / `start`, `clear`, `history`, `help`, `exit` |
 | PowerShell Muscle-Memory Aliases | `dir`, `gci`, `gc`, `gl`, `del`, `ri`, `copy`, `move`, `md`, `cls`, `gcm`, `sls`, `Get-FileHash`, `gps`, `spps` |
@@ -93,6 +94,10 @@ gc package.blood | sls 'name:'
 # SHA-256 hash & disk usage
 sha256 crimson.exe
 du .crimson
+
+# Typed row pipeline over processes (numeric sorting, missing values as — / JSON null)
+ps --all |> filter rss_mb gt 200 |> sort-by rss_mb --desc |> take 5
+ps --windows |> select host pid name rss_mb |> to-jsonl | wc -l
 
 # Loop + arithmetic
 sum=0; for i in $(seq 1 5); do sum=$((sum + i)); done; echo $sum

@@ -47,6 +47,7 @@ priv fn builtin_help_text() -> str {
 
 Syntax & Scripting:
   cmd1 | cmd2               Pipelines (built-ins and external binaries)
+  cmd1 |> op                Typed row pipelines (filter, sort-by, take, select, to-jsonl)
   cmd1 && cmd2 || cmd3      Short-circuit boolean lists & ';' sequencing
   > file, >> file           Redirections (<, >, >>, 2>, 2>>, 2>&1, &>)
   VAR=val, $VAR, $((1+2))   Env vars, arithmetic $((...)), $(cmd), globs *.ext
@@ -60,7 +61,8 @@ Built-ins (100% Pure Blood, zero PowerShell):
   Search/Pipe:   grep (sls), find, sort, uniq, cut, tr, tee, replace, cols, xargs
   HTTP & JSON:   fetch / irm / iwr / curl (native TLS HTTP), json [.path|--keys|--len]
   Crypto/Time:   sha256 / hash (Get-FileHash), sha1, date, sleep, seq, time
-  System/Win:    ps (gps), kill (spps), open / start, which (gcm/where), sysinfo, uname
+  System/Win:    ps [--all|--windows|--linux] (gps), kill (spps), open / start, which (gcm/where), sysinfo, uname
+  Row Ops (|>):  filter <col> <op> <val>, sort-by <col> [--desc|--asc], take <n>, select <cols...>, to-jsonl
   Mutating:      touch, mkdir (md), rm (del/ri), cp (copy), mv (move)
   Setup:         install-shell (set crsh as Windows Terminal default), uninstall-shell
 

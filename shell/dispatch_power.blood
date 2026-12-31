@@ -56,6 +56,7 @@ pub fn is_power_shell_builtin(name: str) -> bool {
         || low == "open" || low == "start" || low == "ps" || low == "kill"
         || low == "alias" || low == "unalias" || low == "source" || low == "."
         || low == "install-shell" || low == "uninstall-shell"
+        || is_row_operator_builtin(low)
         || (resolve_powershell_builtin_alias(low) is .Some(_))
 }
 
@@ -133,7 +134,14 @@ pub fn run_power_shell_builtin(
         return .Some(builtin_open(s, args))
     }
     if low == "ps" {
-        return .Some(builtin_ps(args))
+        return .Some(builtin_ps(s, extra, args, timeout_ns))
+    }
+    if is_row_operator_builtin(low) {
+        return .Some(StageResult {
+            code: 2u64,
+            stdout: "",
+            stderr: "crsh: '${args[0]}' is a row operator and requires '|>' input (for example: ps --all |> ${args[0]} ...)\n",
+        })
     }
     if low == "kill" {
         return .Some(builtin_kill(s, args))

@@ -1,6 +1,6 @@
 # Architecture
 
-Crimson `v0.3.0` is written **in Blood** across **75 modular source files** (`package.blood`, root entrypoints/core modules, and 8 domain subfolders with dedicated `*_tests.blood` suites — every module kept under ~650 lines), with a small **Win32 C/FFI chrome layer** (`native/win_chrome.c`, stubbed on macOS/Linux), zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Host side effects—ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—are tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`); the frameless window, tray and console-attachment chrome is the one native C/FFI surface.
+Crimson `v0.3.0` is written **in Blood** across **80 modular source files** (`package.blood`, root entrypoints/core modules, and 8 domain subfolders with dedicated `*_tests.blood` suites — every module kept under ~650 lines), with a small **Win32 C/FFI chrome layer** (`native/win_chrome.c`, stubbed on macOS/Linux), zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Host side effects—ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—are tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`); the frameless window, tray and console-attachment chrome is the one native C/FFI surface.
 
 ## Module Map (Blood source layout)
 
@@ -11,9 +11,10 @@ Crimson `v0.3.0` is written **in Blood** across **75 modular source files** (`pa
 | | `config.blood`, `cli_args.blood`, `config_tests.blood` | Provider presets, env + `.crimson/config.json` persistence, credential resolution, CLI arg parsing, workspace/Git discovery |
 | Desktop (`desktop/`) | `desktop/state.blood`, `tabs.blood`, `view.blood`, `window.blood` | Standalone GPU desktop terminal (`pkg/ui` + `pkg/ui.terminal` + `pkg/pty`), multi-tab (`◆ Crimson` + `❯ crsh`), Split View, zoom, linear PTY ownership, tab pills & chrome widgets |
 | | `desktop/retro_shader.blood`, `win_chrome.blood`, `desktop_tests.blood` | Built-in retro/CRT background shader uniforms and Blood `extern service WinChrome` bindings to `native/win_chrome.c` |
-| Shell (`shell/`) | `shell/state.blood`, `parser.blood`, `expand.blood`, `eval.blood`, `blocks.blood`, `repl.blood` | POSIX-style lexer/parser/expander (`$VAR`, `$(...)`, `$((...))`, globs), pipeline & external runner, structured `if`/`elif`/`for`/`while`/`fn` block evaluator, `~/.crshrc`, and interactive `crsh` REPL |
+| Shell (`shell/`) | `shell/state.blood`, `parser.blood`, `expand.blood`, `eval.blood`, `blocks.blood`, `repl.blood` | POSIX-style lexer/parser/expander (`|`, `|>`, `$VAR`, `$(...)`, `$((...))`, globs), pipeline & external runner, structured `if`/`elif`/`for`/`while`/`fn` block evaluator, `~/.crshrc`, and interactive `crsh` REPL |
+| | `shell/rows.blood`, `ps_rows.blood`, `rows_tests.blood` | Typed row pipeline engine (`|>` with `filter`, `sort-by`, `take`, `select`, `to-jsonl`, numeric/null-last stable sorting, private `RowIdentity`) and `ps --all`/`--windows`/`--linux` collectors |
 | | `shell/builtins_fs.blood`, `builtins_text.blood`, `builtins_net.blood`, `builtins_sys.blood` | Pure-Blood built-ins: filesystem (`ls`, `cat`, `head`/`tail`, `find`, `cp`, `test`, `tree`, `du`), text (`wc`, `grep`, `sort`, `uniq`, `cut`, `tr`, `replace`, `cols`, `seq`), TLS/data (`fetch`/`irm`/`iwr`, `json`, `sha256`/`sha1`), and system (`date`, `sleep`, `sysinfo`, `path`, `open`, `ps`, `kill`, Windows Terminal installer) |
-| | `shell/dispatch.blood`, `dispatch_power.blood`, `platform.blood`, `readline.blood`, `shell_tests.blood` | Built-in dispatch, PowerShell muscle-memory aliases, WSL/Windows interop, and raw-mode PSReadLine replacement (`~/.crsh_history`, `Ctrl+R`, `Tab` completion, ghost suggestions) |
+| | `shell/dispatch.blood`, `dispatch_power.blood`, `platform.blood`, `readline.blood`, `finder.blood`, `shell_tests.blood`, `finder_tests.blood` | Built-in dispatch, PowerShell muscle-memory aliases, WSL/Windows interop, raw-mode PSReadLine replacement (`~/.crsh_history`, `Ctrl+R`, `Tab`, ghost suggestions), and cached `F1` interactive command finder |
 | Code Mode & MCP (`codemode/`) | `codemode/ranking.blood`, `sdk_source.blood`, `sdk_gen.blood`, `bridge.blood` | Okapi BM25 tool ranker (`k1=1.2, b=0.75`), capability-sandboxed Blood SDK generator (`caps: [.Net, .Stdio, .Env]`), `// @options:` header, output spillover, and authenticated loopback HTTP bridge (`127.0.0.1:0` + 256-bit CSPRNG token) |
 | | `codemode/mcp_config.blood`, `mcp_stdio.blood`, `mcp_http.blood`, `mcp_server.blood`, `codemode_tests.blood` | `.crimson/mcp.json` & `.crimson/codemode/catalog.json` stores, pooled stdio & HTTP JSON-RPC 2.0 MCP client, and 2-tool stdio MCP server (`crimson mcp-serve` exposing `run_blood` + `sdk_docs`) |
 | Multi-CLI (`cli/`) | `cli/detect.blood`, `protocol.blood`, `opencode_sse.blood`, `opencode_warm.blood`, `onboarding.blood`, `cli_tests.blood` | Local AI CLI detection (`opencode`, `agy`, `muse` native `.exe`, `codex`), live streaming + `Esc` cancel, persistent warm `opencode serve` SSE daemon, OpenCode-first onboarding, multi-turn `<run_blood>` / `<sdk_docs>` protocol |
@@ -53,7 +54,7 @@ Crimson `v0.3.0` is written **in Blood** across **75 modular source files** (`pa
 Every subsystem is verified deterministically with zero live network or terminal required using swappable Blood service layers (`std.sys.MemFs`, `std.sys.Clock.Fixed`, `sql.sqlite.Memory`, `tui.TestApp`):
 - `blood check` -> `ok`
 - `blood lint` -> `ok: 0 lint findings`
-- `blood test` -> **38 / 38 passed, 0 failed** (some results served from Blood's incremental cache)
+- `blood test` -> **53 / 53 passed, 0 failed** (some results served from Blood's incremental cache)
 
 ### Security notes (current threat model)
 

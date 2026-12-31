@@ -108,7 +108,27 @@ priv fn builtin_open(s: ShellState, args: Vec<str>) -> StageResult needs { std.s
     }
 }
 
-priv fn builtin_ps(args: Vec<str>) -> StageResult needs { std.sys.Process } {
+priv fn ps_wants_row_mode(args: Vec<str>) -> bool {
+    for i in 1..args.len() {
+        if args[i].starts_with("--") { return true }
+    }
+    false
+}
+
+priv fn builtin_ps(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> StageResult needs { std.sys.Process } {
+    if ps_wants_row_mode(args) {
+        let src = run_ps_row_source(s, extra, args, timeout_ns)
+        let out = match src.rows { .Some(tbl) => format_row_table(tbl), .None => "" }
+        return StageResult { code: src.code, stdout: out, stderr: src.stderr }
+    }
+    if s.sandbox || s.read_only {
+        return StageResult { code: 2u64, stdout: "", stderr: "ps: host process collection requires an unrestricted crsh session\n" }
+    }
     let filter = ""
     for i in 1..args.len() {
         if !args[i].starts_with("-") && filter.is_empty() {

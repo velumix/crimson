@@ -4,7 +4,7 @@
 
 **Recommendation — A, Side panel.** Keep the command, its result and the next prompt in one column. Use the right side to answer two questions without interrupting the draft. What is running? What is consuming resources? Give the whole window back to the terminal with a single toggle.
 
-This is a design proposal. The HTML file works offline with sample data. It runs no programs and changes no processes. The existing `win`, `linux`, `linuxpath` and `winpath` commands are real. The row operators, job commands and Activity UI below are proposed additions.
+This is a design proposal and build tracker. The HTML file works offline with sample data. It runs no programs and changes no processes. The existing `win`, `linux`, `linuxpath`, `winpath` commands, Phase 1 `|>` typed row pipelines (`ps --all|--windows|--linux`, `filter`, `sort-by`, `take`, `select`, `to-jsonl`), and the `F1` interactive command finder are implemented in `shell/`. Background job commands and the desktop Activity UI below remain proposed additions.
 
 ## Try a debugging session
 
@@ -84,7 +84,7 @@ Use the physical Windows host for the overview chart. Adding WSL totals would do
 
 ## Build order and acceptance checks
 
-1. **Prompt and records.** Test cancel with a partially edited Unicode line, duplicate Git candidates, quoted connectors, numeric ordering, missing fields, and unchanged text pipelines.
+1. **Prompt and records (implemented).** Test cancel with a partially edited Unicode line, duplicate Git candidates, quoted connectors, numeric ordering, missing fields, and unchanged text pipelines (`shell/rows_tests.blood`, `shell/finder_tests.blood`).
 2. **Local jobs.** Test large simultaneous stdout and stderr, failed launch, immediate exit, cancellation during exit and closing a busy tab. No unbounded buffers or leaked child handles.
 3. **Read-only Activity.** Exercise narrow splits, keyboard focus, stale rows, unavailable WSL and two hosts sharing the same PID. The shell must stay responsive with Activity closed.
 4. **Cross-tab and guest control.** Test owner disconnects, distro changes, PID reuse and guest descendants. Enable Linux stop only when the guest owner can confirm the outcome.
