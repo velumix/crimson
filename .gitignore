@@ -15,3 +15,6 @@ crimson-session.md
 crimson-session.jsonl
 /crimson
 /crsh
+
+# Release packaging output
+dist/
