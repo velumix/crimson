@@ -8,12 +8,21 @@ Crimson ships with a **standalone GPU desktop terminal** (`desktop.blood`), a de
 |---|---|
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle open desktop tabs (`◆ Crimson`, `❯ crsh`, ...) |
 | `Ctrl+Shift+T` / `+ crsh` | Open a new pure-Blood `crsh` shell tab |
+| `Ctrl+Shift+L` / `+ Linux` | Open the [WSL shell](crsh.md#combine-windows-and-linux-tools) in the desktop workspace on Windows |
 | `Ctrl+Shift+N` / `+ Agent` | Open a new `◆ Crimson` agent tab |
 | `Ctrl+Shift+\` / `◫ Split` | Toggle side-by-side Split View (e.g. Agent + `crsh`) |
 | `Ctrl+Shift+W` / `×` | Close active tab |
+| `Ctrl+Shift+F` / `F Find` | Open search in the active terminal pane |
+| `Ctrl+Shift+C` / `C Copy` | Copy selected terminal text |
+| `Ctrl+Shift+V` / `V Paste` | Paste using the terminal's usual paste checks |
+| `Ctrl+Shift+B` / `B FX` | Cycle the pixel skyline through Motion, Still and Off on supported Windows desktops |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom monospace font in / out / reset |
 
 *(Pass `--tui` to run Crimson inline inside an existing terminal instead of opening a desktop window.)*
+
+The active tab has a graphite background and a blue dot. Other tabs show time since last focus. Hover a tab to reveal its close button. On narrow windows, the tab counter advances to the next tab. The agent sidebar uses the same selection marker and shows time since each saved session was updated.
+
+The 26-point bottom bar shows the active pane's type and grid dimensions. The pixel skyline uses spare width in that bar, so toggling it never changes the terminal grid. Motion runs at eight frames per second and pauses when the window loses focus. Set `CRIMSON_FX=still` or `CRIMSON_FX=off` before launch to choose a quieter default.
 
 ## TUI Keybindings
 
@@ -42,7 +51,8 @@ Crimson ships with a **standalone GPU desktop terminal** (`desktop.blood`), a de
 |---|---|
 | `/setup` (or `/onboard`) | Open guided OpenCode-first Setup & Onboarding modal |
 | `/cli [list\|opencode\|antigravity\|muse\|chatgpt]` | List detected CLIs or switch active CLI backend |
-| `/models [filter]` | Browse unified model catalog (`@smart`, `@code`, `@fast`, `@gpt`, `@gemini`, `@local`, costs) |
+| `/model` (no argument) | Open the **clickable Model Picker**: live `opencode models` for the workspace + bundled catalog, type-to-filter, mouse click or ↑/↓+Enter; selection is saved. The sidebar/welcome `provider/model` chip opens it too |
+| `/models [filter]` | Print the unified model catalog (`@smart`, `@code`, `@fast`, `@gpt`, `@gemini`, `@local`, costs) into the transcript |
 | `/provider <preset>` | Switch preset (`opencode`, `antigravity`, `muse`, `chatgpt`, `anthropic`, `openai`, `gemini`, `openrouter`, `xai`, `groq`, `ollama`, `lmstudio`, `llamacpp`) |
 | `/model <id\|@alias>` | Switch model by ID or virtual `@alias` (also updates provider from catalog) |
 | `/thinking [off\|minimal\|low\|medium\|high\|xhigh]` | Set or cycle extended thinking budget |
@@ -71,7 +81,7 @@ Crimson ships with a **standalone GPU desktop terminal** (`desktop.blood`), a de
 | `/tasks [list\|add <title>\|done <id>]` | Inspect or update the crash-resumable SQLite durable task DAG |
 | `/theme [crimson\|dark\|light\|midnight\|amber\|<custom>]` | Cycle or select built-in or `.crimson/themes/<name>.json` theme |
 | `/steer <instruction>` | Queue a mid-run steering instruction injected after the current tool turn |
-| `/reload` | Hot-reload skills, templates, hooks, Pure-Blood extensions, models, and theme |
+| `/reload` | Hot-reload skills, templates, hooks, Pure-Blood extensions, models, and theme. This also runs **automatically**: a background watcher polls the watched files every ~1.2s and fires the same reload when they change (no restart) |
 
 ### Session & Mode Controls
 | Command | Description |
@@ -95,8 +105,8 @@ crimson cli list | use <name> | run <name> "<prompt>"
 
 ## Persistent Files (`.crimson/`)
 
-- `.crimson/config.json` — Preferences (`provider`, `base_url`, `model`, `mode`, `auto_approve`, `onboarded`, `enabled_clis`, `thinking_level`, `theme`, `code_mode`, `use_host_shell`, `max_tool_turns`).
-- `.crimson/auth.json` — OAuth tokens and refresh tokens (gitignored).
+- `.crimson/config.json` — Preferences (`provider`, `base_url`, `model`, `mode`, `auto_approve`, `onboarded`, `enabled_clis`, `thinking_level`, `theme`, `code_mode`, `use_host_shell`, `max_tool_turns`). Picker and slash-command changes (`/provider`, `/model`, `/url`, `/mode`, `/approve`, `/shell`, `/theme`, `/thinking`, CLI backend) are saved immediately; `/save` writes the same file on demand. Raw `/key` values stay in memory for the session and are never written here.
+- `.crimson/auth.json` — OAuth tokens, refresh tokens and saved API-key profiles (gitignored; currently plaintext JSON under your user profile — prefer env vars for sensitive keys).
 - `.crimson/mcp.json` — Configured stdio/HTTP MCP servers.
 - `.crimson/codemode/` — Generated `package.blood` (`caps: [.Net, .Stdio, .Env]`), `sdk.blood`, `catalog.json`, `main.blood`, and spillover `last_output.txt`.
 - `.crimson/sessions.db` — SQLite (`bsqlite`) sessions, branching `session_entries` tree, token/cost totals, and crash-resumable `durable_tasks` DAG.

@@ -504,7 +504,7 @@ pub fn format_durable_tasks(tasks: Vec<DurableTask>) -> str {
 // ---------------------------------------------------------------------------
 
 test "pi durable branching tree sessions compaction fork jsonl and crash-safe task graph" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_session_db()?
         init_pi_durable_db()?
 

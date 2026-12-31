@@ -15,6 +15,7 @@ priv fn default_palette_entries() -> Vec<PaletteEntry> {
         PaletteEntry { label: "Use CLI: ChatGPT (Codex)", hint: "/cli chatgpt", msg: .SelectCliBackend { preset: "chatgpt" } },
         PaletteEntry { label: "Session Branch Tree (switch branch)", hint: "/tree", msg: .ShowTree },
         PaletteEntry { label: "Fork Active Branch into New Session", hint: "/fork", msg: .ForkSession { entry_id: 0 } },
+        PaletteEntry { label: "Choose model… (clickable OpenCode + catalog)", hint: "/model", msg: .OpenModelPicker },
         PaletteEntry { label: "Browse Unified Model Catalog & Costs", hint: "/models", msg: .ShowModels { filter: "" } },
         PaletteEntry { label: "List Discovered Skills (SKILL.md)", hint: "/skills", msg: .ShowSkills },
         PaletteEntry { label: "List Prompt Templates", hint: "/templates", msg: .ShowTemplates },
@@ -84,6 +85,7 @@ pub struct AppState {
     pub streaming: bool = false
     pub streaming_text: str = ""
     pub streaming_thinking: str = ""
+    pub stream_start_ns: u64 = 0
     pub status_activity: str = "ready"
     pub active_request_id: u64 = 0
     pub next_request_id: u64 = 1
@@ -91,11 +93,18 @@ pub struct AppState {
     pub oauth_prompt: Option<OAuthPromptInfo> = .None
     pub oauth_request_id: u64 = 0
     pub detected_clis: Vec<CliBackendInfo> = []
+    pub opencode_warm_status: str = ""
     pub show_onboarding: bool = false
     pub onboarding_step: u8 = 0
     pub onboarding_status: str = ""
     pub onboarding_request_id: u64 = 0
     pub scroll_y: u32 = 0
+    pub follow_tail: bool = true
+    pub sidebar_scroll_y: u32 = 0
+    pub term_cols: u16 = 120
+    pub term_rows: u16 = 34
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    pub dragging_scrollbar: bool = false
     pub show_sidebar: bool = true
     pub show_palette: bool = false
     pub palette_query: str = ""
@@ -103,6 +112,12 @@ pub struct AppState {
     pub show_file_picker: bool = false
     pub file_query: str = ""
     pub file_selected: u64 = 0
+    pub show_model_picker: bool = false
+    pub model_query: str = ""
+    pub model_selected: u64 = 0
+    pub opencode_models: Vec<ModelEntry> = []
+    pub models_loading: bool = false
+    pub models_request_id: u64 = 0
     pub notice: str = ""
     pub db_enabled: bool = true
 }
@@ -197,6 +212,8 @@ priv fn start_new_session(mut s: AppState) needs { sql.Db, std.sys.Clock } {
     s.pending_approval = .None
     s.status_activity = "ready"
     s.scroll_y = 0
+    s.follow_tail = true
+    s.dragging_scrollbar = false
     s.messages = []
     s.session_tokens = 0
     s.session_cost_micro_usd = 0
@@ -220,6 +237,8 @@ priv fn select_session_by_id(mut s: AppState, sid: i64) needs { sql.Db } {
     s.pending_approval = .None
     s.status_activity = "ready"
     s.scroll_y = 0
+    s.follow_tail = true
+    s.dragging_scrollbar = false
     s.active_leaf_id = get_session_leaf_id(sid)
     s.session_cost_micro_usd = get_session_cost_micro_usd(sid)
     let tree_entries = load_session_entries(sid) ?? []
@@ -420,17 +439,432 @@ priv fn draw_tool_output_body(mut v: tui.View<AppMsg>, text: str, expanded: bool
     }
 }
 
-priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: ThemePalette) {
-    v.col(tui.Box { padding: .xy(2, 1), gap: 1, width: .Fill }) { mut v =>
-        v.text("◆  C R I M S O N  v0.3 (Pi Core in Pure Blood)", .{ foreground: pal.crimson, bold: true })
-        v.text("100% Pure-Blood Agent Harness  •  Multi-CLI  •  Anthropic/OpenAI/Gemini  •  BM25 Blood Code Mode", .{ foreground: pal.muted })
-        v.divider(.{ foreground: pal.border })
+priv fn tui_braille_spinner(tick: u64) -> str {
+    let f = tick % 10u64
+    if f == 0u64 { "⠋" }
+    else if f == 1u64 { "⠙" }
+    else if f == 2u64 { "⠹" }
+    else if f == 3u64 { "⠸" }
+    else if f == 4u64 { "⠼" }
+    else if f == 5u64 { "⠴" }
+    else if f == 6u64 { "⠦" }
+    else if f == 7u64 { "⠧" }
+    else if f == 8u64 { "⠇" }
+    else { "⠏" }
+}
+
+priv fn tui_pulse_wave(tick: u64) -> str {
+    // Smooth bouncing 6-cell kinetic bar (period 10 ticks)
+    let p = tick % 10u64
+    let pos = if p <= 5u64 { p } else { 10u64 - p }
+    if pos == 0u64 { "▰▱▱▱▱▱" }
+    else if pos == 1u64 { "▱▰▱▱▱▱" }
+    else if pos == 2u64 { "▱▱▰▱▱▱" }
+    else if pos == 3u64 { "▱▱▱▰▱▱" }
+    else if pos == 4u64 { "▱▱▱▱▰▱" }
+    else { "▱▱▱▱▱▰" }
+}
+
+priv fn tui_ember_diamond(tick: u64) -> str {
+    let f = (tick / 3u64) % 4u64
+    if f == 0u64 { "◆" }
+    else if f == 1u64 { "◈" }
+    else if f == 2u64 { "◇" }
+    else { "◈" }
+}
+
+priv fn tui_ember_color(tick: u64, phase: u64, crimson_theme: bool, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
+    if !crimson_theme { return fallback }
+    // Smooth 16-step crimson-to-rose ember shimmer wave
+    let step = (tick + phase) % 16u64
+    let level = if step <= 8u64 { step } else { 16u64 - step }
+    let r = (184u64 + level * 8u64).to_u8()
+    let g = (24u64 + level * 12u64).to_u8()
+    let b = (52u64 + level * 11u64).to_u8()
+    ui.tokens.PackedColor.rgb(r, g, b)
+}
+
+priv fn tui_pulse_border_color(tick: u64, streaming: bool, crimson_theme: bool, pal: ThemePalette) -> ui.tokens.PackedColor {
+    if !crimson_theme {
+        return if streaming { pal.border } else { pal.crimson }
+    }
+    if streaming {
+        let step = tick % 16u64
+        let level = if step <= 8u64 { step } else { 16u64 - step }
+        let r = (54u64 + level * 14u64).to_u8()
+        let g = (34u64 + level * 4u64).to_u8()
+        let b = (52u64 + level * 6u64).to_u8()
+        ui.tokens.PackedColor.rgb(r, g, b)
+    } else {
+        let step = (tick / 2u64) % 16u64
+        let level = if step <= 8u64 { step } else { 16u64 - step }
+        let r = (198u64 + level * 6u64).to_u8()
+        let g = (28u64 + level * 5u64).to_u8()
+        let b = (56u64 + level * 6u64).to_u8()
+        ui.tokens.PackedColor.rgb(r, g, b)
+    }
+}
+
+priv fn format_elapsed_tenths(now_ns: u64, start_ns: u64) -> str {
+    if start_ns == 0u64 || now_ns <= start_ns { return "" }
+    let tenths = (now_ns - start_ns) / 100_000_000u64
+    let secs = tenths / 10u64
+    let frac = tenths % 10u64
+    "${secs}.${frac}s"
+}
+
+@derive(Copy)
+priv struct TranscriptMetrics {
+    inner_w: u32
+    inner_h: u32
+    content_h: u32
+    max_scroll: u32
+    has_scrollbar: bool
+    bar_col: u32
+    top_row: u32
+    bottom_row: u32
+}
+
+priv fn find_line_bounds(text: str, start: u64, limit: u64) -> (u64, u64) {
+    let lim = if limit > text.len() { text.len() } else { limit }
+    let p = if start > lim { lim } else { start }
+    let bs: [u8] = text
+    let nl = std.bytes.find_byte(bs, p, lim, 10u8)
+    let ce = if nl < lim && nl > p && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    (ce, nl)
+}
+
+/// Exact wrapped line count matching `pkg/tui`'s `range_wrapped_height` via `ui.tokens.wrap_break_with`.
+priv fn wrapped_str_rows(text: str, width: u64, wm: ui.tokens.WidthMethod) -> u32 {
+    if width == 0u64 { return 0u32 }
+    let lim = text.len()
+    let lines: u32 = 0u32
+    let at: u64 = 0u64
+    loop {
+        let (pe0, nl) = find_line_bounds(text, at, lim)
+        if at >= pe0 {
+            lines += 1u32
+        } else {
+            let cur = at
+            loop {
+                let b = ui.tokens.wrap_break_with(text, cur, pe0, width, wm)
+                lines += 1u32
+                if b.next >= pe0 || b.next <= cur {
+                    break
+                } else {
+                    cur = b.next
+                }
+            }
+        }
+        if nl >= lim {
+            break
+        } else {
+            at = nl + 1u64
+        }
+    }
+    if lines == 0u32 { 1u32 } else { lines }
+}
+
+priv fn measure_markdown_rows(text: str, width: u64, wm: ui.tokens.WidthMethod) -> u32 {
+    let lines = text.lines()
+    let total: u32 = 0u32
+    let in_code = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            total += 1u32
+            continue
+        }
+        if in_code {
+            if line.is_empty() {
+                total += 1u32
+            } else {
+                total += wrapped_str_rows(line, width, wm)
+            }
+        } else {
+            total += wrapped_str_rows(line, width, wm)
+        }
+    }
+    total
+}
+
+priv fn measure_tool_output_rows(text: str, expanded: bool, width: u64, wm: ui.tokens.WidthMethod) -> u32 {
+    let lines = text.lines()
+    let limit: u64 = if expanded { 80u64 } else { 10u64 }
+    let shown: u64 = 0u64
+    let total: u32 = 0u32
+    for i in 0..lines.len() {
+        if shown >= limit {
+            total += 1u32
+            break
+        }
+        let line = lines[i]
+        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@ ") {
+            total += 1u32
+        } else {
+            total += wrapped_str_rows(line, width, wm)
+        }
+        shown += 1u64
+    }
+    total
+}
+
+priv fn measure_transcript_content_rows(s: AppState, avail_w: u32) -> u32 {
+    let wm = s.width_method
+    let aw = avail_w.to_u64()
+    if s.messages.is_empty() && !s.streaming {
+        let w_inner = aw.saturating_sub(4u64)
         let branch_str = if s.git_branch.is_empty() { "" } else { "  •  git:${s.git_branch}" }
-        v.text("Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}", .{ foreground: pal.text, bold: true, wrap: true })
+        let model_line = "Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}"
+        let ep_line = "Endpoint: ${s.cfg.base_url}  •  Thinking: ${thinking_level_label(s.cfg.thinking_level)}  •  Theme: ${s.cfg.theme_name}"
+        return 2u32 + 12u32 + 11u32 + wrapped_str_rows(model_line, w_inner, wm) + wrapped_str_rows(ep_line, w_inner, wm)
+    }
+
+    let card_w = aw.saturating_sub(5u64)
+    let sys_w = aw.saturating_sub(4u64)
+    let total: u32 = 0u32
+    let children: u32 = 0u32
+
+    for i in 0..s.messages.len() {
+        let m = s.messages[i]
+        match m.role {
+            .User => {
+                total += 1u32 + wrapped_str_rows(m.content, card_w, wm)
+                children += 1u32
+            }
+            .Assistant => {
+                if !m.thinking.is_empty() {
+                    if s.cfg.show_thinking {
+                        total += 1u32 + wrapped_str_rows(m.thinking, card_w, wm)
+                    } else {
+                        total += 1u32
+                    }
+                    children += 1u32
+                }
+                if !m.content.is_empty() {
+                    total += 1u32 + measure_markdown_rows(m.content, card_w, wm)
+                    children += 1u32
+                }
+            }
+            .Tool => {
+                total += 1u32 + measure_tool_output_rows(m.content, s.cfg.expand_tools, card_w, wm)
+                children += 1u32
+            }
+            .System => {
+                total += wrapped_str_rows(m.content, sys_w, wm)
+                children += 1u32
+            }
+        }
+    }
+
+    if s.streaming {
+        if !s.streaming_thinking.is_empty() && s.cfg.show_thinking {
+            total += 1u32 + wrapped_str_rows(s.streaming_thinking, card_w, wm)
+            children += 1u32
+        }
+        if s.streaming_text.is_empty() {
+            total += 2u32
+        } else {
+            total += 1u32 + measure_markdown_rows("${s.streaming_text}▍", card_w, wm)
+        }
+        children += 1u32
+    }
+
+    if children > 1u32 {
+        total += children - 1u32
+    }
+    total
+}
+
+priv fn transcript_shows_jump_bar(s: AppState) -> bool {
+    !s.follow_tail && (s.streaming || !s.messages.is_empty())
+}
+
+priv fn compute_transcript_metrics_for(s: AppState, show_jump_bar: bool) -> TranscriptMetrics {
+    let cols = if s.term_cols < 20u16 { 20u32 } else { s.term_cols.to_u32() }
+    let rows = if s.term_rows < 10u16 { 10u32 } else { s.term_rows.to_u32() }
+    let right_x = if s.show_sidebar && cols > 36u32 { 28u32 } else { 0u32 }
+    let right_w = cols.saturating_sub(right_x)
+    let main_h = rows.saturating_sub(3u32)
+    let below_h = (if !s.notice.is_empty() { 1u32 } else { 0u32 })
+        + (if show_jump_bar { 1u32 } else { 0u32 })
+        + (s.editor.line_count().to_u32() + 2u32)
+    let scroll_outer_h = main_h.saturating_sub(below_h)
+    let inner_w = right_w.saturating_sub(2u32)
+    let inner_h = scroll_outer_h.saturating_sub(2u32)
+    let inner_x = right_x + 1u32
+    let top_row = 3u32
+    let bottom_row = top_row + inner_h
+    if inner_w == 0u32 || inner_h == 0u32 {
+        return TranscriptMetrics {
+            inner_w,
+            inner_h,
+            content_h: 0u32,
+            max_scroll: 0u32,
+            has_scrollbar: false,
+            bar_col: inner_x,
+            top_row,
+            bottom_row,
+        }
+    }
+    let content_h = measure_transcript_content_rows(s, inner_w)
+    let has_scrollbar = false
+    if content_h > inner_h && inner_w > 1u32 {
+        let narrow_h = measure_transcript_content_rows(s, inner_w - 1u32)
+        if narrow_h > inner_h {
+            content_h = narrow_h
+            has_scrollbar = true
+        }
+    }
+    let max_scroll = content_h.saturating_sub(inner_h)
+    let bar_col = inner_x + inner_w.saturating_sub(1u32)
+    TranscriptMetrics {
+        inner_w,
+        inner_h,
+        content_h,
+        max_scroll,
+        has_scrollbar,
+        bar_col,
+        top_row,
+        bottom_row,
+    }
+}
+
+priv fn compute_transcript_metrics(s: AppState) -> TranscriptMetrics {
+    compute_transcript_metrics_for(s, transcript_shows_jump_bar(s))
+}
+
+priv fn sidebar_max_scroll(s: AppState) -> u32 {
+    let rows = if s.term_rows < 10u16 { 10u32 } else { s.term_rows.to_u32() }
+    let main_h = rows.saturating_sub(3u32)
+    let inner_h_raw = main_h.saturating_sub(16u32)
+    let inner_h = if inner_h_raw == 0u32 { 1u32 } else { inner_h_raw }
+    let content_h = if s.sessions.is_empty() { 1u32 } else { s.sessions.len().to_u32() }
+    content_h.saturating_sub(inner_h)
+}
+
+priv fn clamp_scroll_states(mut s: AppState) {
+    let tail_m = compute_transcript_metrics_for(s, false)
+    if tail_m.max_scroll == 0u32 {
+        s.follow_tail = true
+        s.scroll_y = 0u32
+    } else if s.follow_tail {
+        s.scroll_y = tail_m.max_scroll
+    } else {
+        let hist_m = compute_transcript_metrics_for(s, true)
+        if s.scroll_y > hist_m.max_scroll {
+            s.scroll_y = hist_m.max_scroll
+        }
+    }
+    let sb_max = sidebar_max_scroll(s)
+    if s.sidebar_scroll_y > sb_max {
+        s.sidebar_scroll_y = sb_max
+    }
+}
+
+priv fn wheel_step_rows(s: AppState) -> i32 {
+    // Inside crimson.exe (`desktop_hosted`), ui.terminal already converts 1 discrete mouse-wheel
+    // notch into 3 SGR wheel events (and trackpad lines into 1 event each), so 1 row/event yields
+    // exact 3 rows per notch without 3x3=9 over-scrolling. External terminals usually send 1 event/notch.
+    if s.cfg.desktop_hosted { 1i32 } else { 3i32 }
+}
+
+priv fn transcript_page_step(s: AppState) -> i32 {
+    let m = compute_transcript_metrics(s)
+    let step = if m.inner_h > 4u32 { m.inner_h - 3u32 } else { 4u32 }
+    step.to_i32()
+}
+
+priv fn scroll_transcript_by(mut s: AppState, delta: i32) -> bool {
+    let tail_m = compute_transcript_metrics_for(s, false)
+    if tail_m.max_scroll == 0u32 {
+        let changed = !s.follow_tail || s.scroll_y != 0u32
+        s.follow_tail = true
+        s.scroll_y = 0u32
+        return changed
+    }
+    let prev_follow = s.follow_tail
+    let prev_y = s.scroll_y
+    let hist_m = compute_transcript_metrics_for(s, true)
+    let cur: i64 = if s.follow_tail {
+        tail_m.max_scroll.to_i64()
+    } else {
+        std.num.min<u32>(s.scroll_y, hist_m.max_scroll).to_i64()
+    }
+    let raw_next = cur + delta.to_i64()
+    if raw_next <= 0i64 {
+        s.scroll_y = 0u32
+        s.follow_tail = false
+    } else if delta > 0i32 && raw_next >= tail_m.max_scroll.to_i64() {
+        s.follow_tail = true
+        s.scroll_y = tail_m.max_scroll
+    } else {
+        let max_hist = hist_m.max_scroll.to_i64()
+        let clamped = if raw_next >= max_hist { max_hist } else { raw_next }
+        s.follow_tail = false
+        s.scroll_y = clamped.to_u32()
+    }
+    s.follow_tail != prev_follow || s.scroll_y != prev_y
+}
+
+priv fn scroll_transcript_to_scrollbar_row(mut s: AppState, row: u32) -> bool {
+    let tail_m = compute_transcript_metrics_for(s, false)
+    if tail_m.max_scroll == 0u32 { return false }
+    let cur_m = compute_transcript_metrics(s)
+    let span = if cur_m.inner_h > 1u32 { cur_m.inner_h - 1u32 } else { 1u32 }
+    let rel = if row <= cur_m.top_row {
+        0u32
+    } else if row >= cur_m.bottom_row {
+        span
+    } else {
+        let r = row - cur_m.top_row
+        if r > span { span } else { r }
+    }
+    let target = ((rel.to_u64() * tail_m.max_scroll.to_u64() + (span.to_u64() / 2u64)) / span.to_u64()).to_u32()
+    let prev_follow = s.follow_tail
+    let prev_y = s.scroll_y
+    if target >= tail_m.max_scroll {
+        s.follow_tail = true
+        s.scroll_y = tail_m.max_scroll
+    } else {
+        s.follow_tail = false
+        s.scroll_y = target
+    }
+    s.follow_tail != prev_follow || s.scroll_y != prev_y
+}
+
+priv fn scroll_sidebar_by(mut s: AppState, delta: i32) -> bool {
+    let max_s = sidebar_max_scroll(s)
+    let cur = std.num.min<u32>(s.sidebar_scroll_y, max_s).to_i64()
+    let next = std.num.clamp<i64>(cur + delta.to_i64(), 0i64, max_s.to_i64()).to_u32()
+    let changed = next != s.sidebar_scroll_y
+    s.sidebar_scroll_y = next
+    changed
+}
+
+priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: ThemePalette, tick: u64) {
+    v.col(tui.Box { padding: .xy(2, 1), gap: 1, width: .Fill }) { mut v =>
+        v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+            v.text("◆", .{ foreground: fx_pack(fx_gem_color(tick)), bold: true })
+            fx_wicked_title(mut v, "C R I M S O N  v0.3", tick, pal.bg)
+            v.text("(Pi Core in Pure Blood)", .{ foreground: pal.muted })
+        }
+        v.text("100% Pure-Blood Agent Harness  •  Multi-CLI  •  Anthropic/OpenAI/Gemini  •  BM25 Blood Code Mode", .{ foreground: pal.muted })
+        v.row(tui.Box { width: .Fill, justify: .Center }) { mut v =>
+            fx_gradient_rule(mut v, tick, 46u64, pal.bg)
+        }
+        let branch_str = if s.git_branch.is_empty() { "" } else { "  •  git:${s.git_branch}" }
+        v.button("model_chip_welcome", "Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}   [click to change ▾]", .OpenModelPicker, .{
+            foreground: pal.text,
+            background: pal.code_bg,
+            bold: true,
+        })
         v.text("Endpoint: ${s.cfg.base_url}  •  Thinking: ${thinking_level_label(s.cfg.thinking_level)}  •  Theme: ${s.cfg.theme_name}", .{ foreground: pal.muted, wrap: true })
         v.text("Workspace: ${s.cfg.workspace} (${s.workspace_files.len()} files, ${s.skills.len()} skills, ${s.templates.len()} templates, ${s.ext_reg.hooks.len()} hooks)", .{ foreground: pal.muted })
         v.divider(.{ foreground: pal.border })
-        v.text("Power features:", .{ foreground: pal.crimson, bold: true })
+        fx_shimmer_ascii(mut v, "Power features:", tick, pal.bg, true)
         v.text("  • Multi-CLI & Unified AI: /setup (OpenCode first)  •  /cli opencode|antigravity|muse|chatgpt  •  /models", .{ foreground: pal.text })
         v.text("  • Pi Harness in Blood: /tree & /fork (branching sessions), /skills & /skill:<name>, /templates, /tasks, /theme, /thinking, /reload", .{ foreground: pal.text })
         v.text("  • Ranked Blood Code Mode (${code_mode_label(s.cfg.code_mode)}): ALL CLIs + APIs + /blood <code> + /sdk + /codemode sync + `crimson mcp-serve`", .{ foreground: pal.text })
@@ -643,16 +1077,82 @@ priv fn draw_onboarding_modal(s: AppState, mut v: tui.View<AppMsg>, pal: ThemePa
     }
 }
 
+priv fn session_age(now_s: i64, updated_s: i64) -> str {
+    if updated_s <= 0 { return "—" }
+    if now_s <= updated_s { return "now" }
+    let elapsed = now_s - updated_s
+    if elapsed < 60 { "now" }
+    else if elapsed < 3_600 { "${elapsed / 60}m" }
+    else if elapsed < 86_400 { "${elapsed / 3_600}h" }
+    else { "${elapsed / 86_400}d" }
+}
+
+/// One keyboard and mouse target, including the trailing marker and both endcaps.
+priv fn draw_session_pill(
+    mut v: tui.View<AppMsg>,
+    item: SessionSummary,
+    active: bool,
+    now_s: i64,
+    pal: ThemePalette,
+    crimson_theme: bool,
+) {
+    v.row_keyed("sess", tui.Box {
+        width: .Fill, height: .Fixed(1), background: pal.sidebar, focusable: true, selected: active,
+    }) { mut v =>
+        let focus = v.is_focused(v.scope_id())
+        let raised = active || focus || v.scope_hovered()
+        let bg = if active && crimson_theme { ui.tokens.PackedColor.rgb(32, 32, 36) }
+            else if raised { pal.card }
+            else { pal.sidebar }
+        let dot = if crimson_theme { ui.tokens.PackedColor.rgb(50, 122, 241) } else { pal.info }
+        v.text(if raised { "◖" } else { " " }, .{ foreground: bg, background: pal.sidebar })
+        v.text_untrusted(item.title, .{
+            foreground: if raised { pal.text } else { pal.muted },
+            background: bg,
+            width: .Fill,
+            height: .Fixed(1),
+            cut: .Right,
+            underline: focus,
+        })
+        let suffix = if active { " ●" } else { " ${session_age(now_s, item.updated_at)}" }
+        v.text(suffix, .{ foreground: if active { dot } else { pal.muted }, background: bg })
+        v.text(if raised { "◗" } else { " " }, .{ foreground: bg, background: pal.sidebar })
+    }
+    v.on_click(.SelectSession { id: item.id })
+}
+
 /// Top-level declarative Blood TUI render function for Crimson v0.3.
-pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
+pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock } {
+    let vw = v.width()
+    let vh = v.height()
+    if vw > 0u16 { s.term_cols = vw }
+    if vh > 0u16 { s.term_rows = vh }
+    s.width_method = v.width_method
+    clamp_scroll_states(mut s)
     let pal = s.palette
+    let now_ns = std.sys.Clock.now()
+    let tick = now_ns / 80_000_000u64
+    let crimson_theme = pal == builtin_theme_palette("crimson")
+    let spin = tui_braille_spinner(tick)
+    let wave = tui_pulse_wave(tick)
+    let elapsed = if s.streaming { format_elapsed_tenths(now_ns, s.stream_start_ns) } else { "" }
+    let elapsed_pad = if elapsed.is_empty() { "" } else { " ${elapsed}" }
+
     let mode_color = match s.cfg.mode {
         .Build => pal.crimson
         .Plan => pal.warn
     }
     let appr_color = if s.cfg.auto_approve { pal.ok } else { pal.orange }
-    let status_dot = if s.streaming { "● ${s.status_activity} (Esc stop)" } else { "○ ready" }
-    let status_color = if s.streaming { pal.ok } else { pal.muted }
+    let status_dot = if s.streaming {
+        "${spin} ${s.status_activity}${elapsed_pad} (Esc stop)"
+    } else {
+        "○ ready"
+    }
+    let status_color = if s.streaming {
+        tui_ember_color(tick, 3u64, crimson_theme, pal.ok)
+    } else {
+        pal.muted
+    }
 
     v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill }) { mut v =>
         // 1. Header bar
@@ -666,7 +1166,10 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
             justify: .SpaceBetween,
         }) { mut v =>
             v.row(tui.Box { gap: 2, align: .Center }) { mut v =>
-                v.text("◆ CRIMSON", .{ foreground: pal.crimson, bold: true })
+                if !s.cfg.desktop_hosted {
+                    v.text("◆", .{ foreground: fx_pack(fx_gem_color(tick)), bold: true })
+                    fx_shimmer_ascii(mut v, "CRIMSON", tick, pal.sidebar, true)
+                }
                 v.text(s.active_title, .{ foreground: pal.text, bold: true })
                 if !s.git_branch.is_empty() {
                     v.text("⎇ ${s.git_branch}", .{ foreground: pal.info })
@@ -677,7 +1180,11 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
                 v.badge(approval_label(s.cfg.auto_approve), .{ foreground: pal.bg, background: appr_color, bold: true })
                 v.badge(code_mode_label(s.cfg.code_mode), .{ foreground: pal.bg, background: if s.cfg.code_mode { pal.purple } else { pal.muted }, bold: true })
                 v.badge(shell_engine_label(s.cfg.use_host_shell), .{ foreground: pal.bg, background: pal.info, bold: true })
-                v.text("${provider_label(s.cfg.provider)}/${s.cfg.model}", .{ foreground: pal.muted })
+                v.button("model_chip_side", "${provider_label(s.cfg.provider)}/${s.cfg.model} ▾", .OpenModelPicker, .{
+                    foreground: pal.muted,
+                    background: pal.sidebar,
+                    bold: true,
+                })
                 let cost_lbl = if s.session_cost_micro_usd > 0u64 { " ${format_cost_micro_usd(s.session_cost_micro_usd)}" } else { "" }
                 v.text("${format_tokens(s.session_tokens)}${cost_lbl}", .{ foreground: pal.muted, dim: true })
                 v.text(status_dot, .{ foreground: status_color, bold: s.streaming })
@@ -705,28 +1212,32 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
                         bold: true,
                     })
                     v.text("SESSIONS (${s.sessions.len()})", .{ foreground: pal.muted, bold: true })
-                    v.scroll("sessions_list", tui.Scroll { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+                    v.scroll("sessions_list", tui.Scroll { width: .Fill, height: .Fill, gap: 0, offset_y: s.sidebar_scroll_y }) { mut v =>
                         if s.sessions.is_empty() {
                             v.text("(no saved sessions)", .{ foreground: pal.muted, dim: true })
                         } else {
-                            for i in 0..s.sessions.len() {
-                                let item = s.sessions[i]
-                                let active = item.id == s.active_session_id
-                                let prefix = if active { "▸ " } else { "  " }
-                                v.indexed(i) { mut v =>
-                                    v.button("sess", "${prefix}${item.title}", .SelectSession { id: item.id }, .{
-                                        foreground: if active { pal.crimson } else { pal.text },
-                                        background: if active { pal.card } else { pal.sidebar },
-                                        width: .Fill,
-                                        bold: active,
-                                    })
+                            let now_s = now_unix_s()
+                            let crimson_theme = pal == builtin_theme_palette("crimson")
+                            for item in s.sessions {
+                                v.indexed(item.id.to_u64()) { mut v =>
+                                    draw_session_pill(mut v, item, item.id == s.active_session_id, now_s, pal, crimson_theme)
                                 }
                             }
                         }
                     }
                     v.divider(.{ foreground: pal.border })
                     let auth_state = if cli_provider_id(s.cfg.provider) is .Some(cid) {
-                        "cli: $cid (ready)"
+                        if cid == "opencode" && !s.opencode_warm_status.is_empty() {
+                            if s.opencode_warm_status == "warming..." {
+                                "cli: opencode (${spin} warming)"
+                            } else if s.opencode_warm_status == "warm" {
+                                "cli: opencode (● warm)"
+                            } else {
+                                "cli: opencode (${s.opencode_warm_status})"
+                            }
+                        } else {
+                            "cli: $cid (ready)"
+                        }
                     } else if !s.cfg.auth_profile.is_empty() {
                         "auth: ${s.cfg.auth_profile} (oauth)"
                     } else if !s.cfg.api_key.is_empty() {
@@ -744,21 +1255,28 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
 
             // Right side: Transcript + Notice + Multi-line Composer
             v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                let t_metrics = compute_transcript_metrics(s)
+                let scroll_offset = if s.follow_tail {
+                    t_metrics.max_scroll
+                } else {
+                    std.num.min<u32>(s.scroll_y, t_metrics.max_scroll)
+                }
                 v.scroll("transcript", tui.Scroll {
                     background: pal.bg,
                     padding: .xy(1, 1),
-                    offset_y: s.scroll_y,
+                    offset_y: scroll_offset,
                     width: .Fill,
                     height: .Fill,
                     gap: 1,
                 }) { mut v =>
                     if s.messages.is_empty() && !s.streaming {
-                        draw_welcome(mut v, s, pal)
+                        draw_welcome(mut v, s, pal, tick)
                     } else {
                         for i in 0..s.messages.len() {
                             draw_message_card(mut v, i, s.messages[i], s, pal)
                         }
                         if s.streaming {
+                            let stream_hdr_col = tui_ember_color(tick, 0u64, crimson_theme, pal.crimson)
                             if !s.streaming_thinking.is_empty() && s.cfg.show_thinking {
                                 v.col(tui.Box {
                                     background: pal.think_bg,
@@ -767,21 +1285,41 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
                                     padding: .xy(2, 0),
                                     width: .Fill,
                                 }) { mut v =>
-                                    v.text("◈ THINKING...", .{ foreground: pal.purple, bold: true })
+                                    v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+                                        v.text("${tui_ember_diamond(tick)}", .{ foreground: fx_pack(fx_gem_color(tick)), bold: true })
+                                        fx_shimmer_ascii(mut v, "THINKING", tick, pal.think_bg, true)
+                                        v.text(wave, .{ foreground: stream_hdr_col })
+                                        if !elapsed.is_empty() {
+                                            v.text(elapsed, .{ foreground: pal.muted, dim: true })
+                                        }
+                                    }
                                     v.text(s.streaming_thinking, .{ foreground: pal.muted, italic: true, wrap: true })
                                 }
                             }
                             v.col(tui.Box {
                                 border: .LeftThin,
-                                border_color: pal.crimson,
+                                border_color: stream_hdr_col,
                                 padding: .xy(2, 0),
                                 width: .Fill,
                             }) { mut v =>
-                                v.text("CRIMSON  ● ${s.status_activity}", .{ foreground: pal.crimson, bold: true })
+                                v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+                                    fx_shimmer_ascii(mut v, "CRIMSON", tick, pal.bg, true)
+                                    v.text(spin, .{ foreground: fx_pack(fx_brand_ramp(tick * 60u64)), bold: true })
+                                    if !s.streaming_text.is_empty() && !s.status_activity.is_empty() {
+                                        v.text(s.status_activity, .{ foreground: stream_hdr_col, bold: true })
+                                    }
+                                    if !elapsed.is_empty() {
+                                        v.text(elapsed, .{ foreground: pal.muted, dim: true })
+                                    }
+                                }
                                 if s.streaming_text.is_empty() {
-                                    v.text("thinking...", .{ foreground: pal.muted, italic: true })
+                                    v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+                                        v.text(wave, .{ foreground: stream_hdr_col })
+                                        v.text("${s.status_activity}", .{ foreground: pal.muted, italic: true })
+                                    }
                                 } else {
-                                    draw_markdown_lines(mut v, "${s.streaming_text}▍", pal)
+                                    let cursor_ch = if (tick % 6u64) < 3u64 { "▍" } else { "▌" }
+                                    draw_markdown_lines(mut v, "${s.streaming_text}${cursor_ch}", pal)
                                 }
                             }
                         }
@@ -799,13 +1337,43 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
                     }
                 }
 
+                if !s.follow_tail && (s.streaming || !s.messages.is_empty()) && t_metrics.max_scroll > 0u32 {
+                    let lines_below = t_metrics.max_scroll.saturating_sub(scroll_offset)
+                    let pct = ((scroll_offset.to_u64() * 100u64) / t_metrics.max_scroll.to_u64()).to_u32()
+                    let hist_label = if s.streaming {
+                        "↑ Viewing history (${pct}% · ${lines_below} lines below · live output)"
+                    } else {
+                        "↑ Viewing history (${pct}% · ${lines_below} lines below)"
+                    }
+                    v.row(tui.Box {
+                        background: pal.sidebar,
+                        padding: .x(2),
+                        gap: 2,
+                        width: .Fill,
+                        height: .Fixed(1),
+                        align: .Center,
+                        justify: .SpaceBetween,
+                    }) { mut v =>
+                        v.text(hist_label, .{ foreground: pal.muted, dim: true })
+                        v.row(tui.Box { gap: 1, height: .Fixed(1), align: .Center }) { mut v =>
+                            v.button("jump_latest", " ↓ Jump to latest ", .JumpToBottom, .{
+                                foreground: pal.bg,
+                                background: pal.crimson,
+                                bold: true,
+                            })
+                            v.text("Ctrl+End", .{ foreground: pal.muted, dim: true })
+                        }
+                    }
+                }
+
                 // Multi-line prompt composer (auto-grows 3..8 rows)
                 let box_h = s.editor.line_count() + 2u16
                 let (crow, ccol) = s.editor.cursor_pos()
+                let composer_border = tui_pulse_border_color(tick, s.streaming, crimson_theme, pal)
                 v.col(tui.Box {
                     background: pal.input_bg,
                     border: .Rounded,
-                    border_color: if s.streaming { pal.border } else { pal.crimson },
+                    border_color: composer_border,
                     padding: .x(1),
                     width: .Fill,
                     height: .Fixed(box_h),
@@ -944,6 +1512,68 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
             }
         }
 
+        // 5c. Clickable Model Picker (live `opencode models` + bundled catalog)
+        if s.show_model_picker {
+            let rows = model_picker_filtered(s.opencode_models, s.model_catalog, s.model_query)
+            let total = rows.len()
+            let max_rows: u64 = 14
+            let sel = if s.model_selected < total { s.model_selected } else { 0u64 }
+            let win_start = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
+            let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
+            tui.kit.modal(mut v, "model_picker", "Select Model — click a row, or ↑/↓ + Enter (Esc closes)", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.crimson,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(80),
+                anchor: .TopCenter,
+                offset_y: 2,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                let q_empty = s.model_query.is_empty()
+                v.input_box("model_input", if q_empty { "Filter models…  e.g. claude, gpt, opencode/" } else { s.model_query.clone() }, .{
+                    foreground: if q_empty { pal.muted } else { pal.text },
+                    background: pal.input_bg,
+                    border: .Single,
+                    border_color: pal.border,
+                    padding: .x(1),
+                    width: .Fill,
+                    is_placeholder: q_empty,
+                })
+                if s.models_loading {
+                    v.text("Querying `opencode models` for this workspace…", .{ foreground: pal.info })
+                }
+                if total == 0 {
+                    v.text("No models match yet. Ensure OpenCode is installed (/cli list), or clear the filter.", .{ foreground: pal.muted, dim: true, wrap: true })
+                } else {
+                    v.text("${total} model(s)  •  live OpenCode list first, then built-in catalog", .{ foreground: pal.muted, dim: true })
+                    for vi in win_start..win_end {
+                        let e = rows[vi]
+                        let is_sel = vi == sel
+                        let row_key = "${e.provider}/${e.id}"
+                        let current_key = "${provider_label(s.cfg.provider)}/${s.cfg.model}"
+                        let is_cur = s.cfg.model == e.id || row_key == current_key
+                        let mark = if is_cur { "●" } else if is_sel { "▸" } else { " " }
+                        let label = "${mark}  ${e.provider}/${e.id}"
+                        v.indexed(vi) { mut v =>
+                            v.button("model_row", label, .SelectModelEntry {
+                                provider: e.provider.clone(),
+                                model: e.id.clone(),
+                                base_url: e.base_url.clone(),
+                            }, .{
+                                foreground: if is_sel { pal.bg } else { pal.text },
+                                background: if is_sel { pal.crimson } else if is_cur { pal.crimson_dim } else { pal.card },
+                                bold: is_sel || is_cur,
+                                width: .Fill,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
         // 6. Command Palette modal (Ctrl+K)
         if s.show_palette {
             let entries = default_palette_entries()
@@ -995,6 +1625,33 @@ pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
     }
 }
 
+/// Merges the live `opencode models` list with the bundled catalog (de-duplicated by
+/// `provider/id`), then filters by the picker query. Live OpenCode models rank first.
+pub fn model_picker_filtered(
+    oc_models: Vec<ModelEntry>,
+    catalog: Vec<ModelEntry>,
+    query: str,
+) -> Vec<ModelEntry> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let seen: Vec<str> = []
+    let out: Vec<ModelEntry> = []
+    for m in oc_models {
+        let key = "${m.provider}/${m.id}"
+        if seen.contains(key.clone()) { continue }
+        if !q.is_empty() && !std.text.ascii_lower_str(key).contains(q) { continue }
+        seen.push(key.clone())
+        out.push(m.clone())
+    }
+    for m in catalog {
+        let key = "${m.provider}/${m.id}"
+        if seen.contains(key.clone()) { continue }
+        if !q.is_empty() && !std.text.ascii_lower_str(key).contains(q) { continue }
+        seen.push(key.clone())
+        out.push(m.clone())
+    }
+    out
+}
+
 /// Applies an `AppMsg` (UI click, background agent event, or OAuth event) to `AppState`.
 pub fn handle_app_msg(
     mut s: AppState,
@@ -1036,19 +1693,22 @@ pub fn handle_app_msg(
         .ToggleMode => {
             s.show_palette = false
             s.cfg.mode = toggle_mode(s.cfg.mode)
-            s.notice = "Switched to ${mode_label(s.cfg.mode)} mode."
+            let _ = save_config_file(s.cfg)
+            s.notice = "Switched to ${mode_label(s.cfg.mode)} mode (saved)."
             .Redraw
         }
         .ToggleApproval => {
             s.show_palette = false
             s.cfg.auto_approve = !s.cfg.auto_approve
-            s.notice = "Tool approval set to ${approval_label(s.cfg.auto_approve)}."
+            let _ = save_config_file(s.cfg)
+            s.notice = "Tool approval set to ${approval_label(s.cfg.auto_approve)} (saved)."
             .Redraw
         }
         .ToggleShellEngine => {
             s.show_palette = false
             s.cfg.use_host_shell = !s.cfg.use_host_shell
-            s.notice = "Shell engine set to ${shell_engine_label(s.cfg.use_host_shell)}."
+            let _ = save_config_file(s.cfg)
+            s.notice = "Shell engine set to ${shell_engine_label(s.cfg.use_host_shell)} (saved)."
             .Redraw
         }
         .ToggleCodeMode => {
@@ -1071,6 +1731,7 @@ pub fn handle_app_msg(
             s.next_request_id += 1
             s.active_request_id = rid
             s.streaming = true
+            s.stream_start_ns = std.sys.Clock.now()
             s.status_activity = "syncing mcp->blood..."
             s.notice = "Introspecting MCP servers and generating typed Blood SDK..."
             dispatch(.SyncMcp {
@@ -1176,8 +1837,20 @@ pub fn handle_app_msg(
                 let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
                 let _ = ensure_codemode_sdk_files(cm_dir, load_mcp_catalog(cat_path))
                 let _ = save_config_file(s.cfg)
+                if s.cfg.provider == .CliOpenCode {
+                    s.opencode_warm_status = "warming..."
+                    dispatch(.WarmupOpenCode {
+                        workspace: s.cfg.workspace.clone(),
+                        base_env: s.shell.base_env.clone(),
+                    })
+                }
                 let lbl = cli_display_name(provider_label(s.cfg.provider))
-                s.notice = "Active CLI set to $lbl (saved to ${s.cfg.config_path}). Switch anytime via /cli."
+                let cli_ready = cli_is_installed_in_list(s.detected_clis, preset)
+                s.notice = if cli_ready {
+                    "Active CLI set to $lbl (saved to ${s.cfg.config_path}). Switch anytime via /cli."
+                } else {
+                    "Active CLI set to $lbl and saved, but '$preset' was not found on PATH — install it, then run /cli list to verify."
+                }
             } else {
                 s.notice = "Unknown CLI backend '$preset'. Use: opencode, antigravity, muse, or chatgpt."
             }
@@ -1204,6 +1877,13 @@ pub fn handle_app_msg(
                 s.cfg.model = report.primary_model
             }
             let _ = save_config_file(s.cfg)
+            if s.cfg.provider == .CliOpenCode {
+                s.opencode_warm_status = "warming..."
+                dispatch(.WarmupOpenCode {
+                    workspace: s.cfg.workspace.clone(),
+                    base_env: s.shell.base_env.clone(),
+                })
+            }
             persist_message(mut s, ChatMessage {
                 role: .System,
                 content: report.details,
@@ -1252,6 +1932,52 @@ pub fn handle_app_msg(
             s.show_palette = false
             persist_message(mut s, ChatMessage { role: .System, content: format_model_catalog(s.model_catalog, filter) })
             s.notice = "Displayed unified model catalog."
+            .Redraw
+        }
+        .OpenModelPicker => {
+            s.show_palette = false
+            s.show_file_picker = false
+            s.show_model_picker = true
+            s.model_query = ""
+            s.model_selected = 0
+            // Lazily fetch OpenCode's full model list once per picker session.
+            if s.opencode_models.is_empty() && !s.models_loading {
+                s.models_loading = true
+                s.models_request_id = s.next_request_id
+                s.next_request_id += 1
+                dispatch(.RefreshModels {
+                    request_id: s.models_request_id,
+                    workspace: s.cfg.workspace.clone(),
+                    base_env: s.shell.base_env.clone(),
+                })
+            }
+            .Redraw
+        }
+        .CloseModelPicker => {
+            s.show_model_picker = false
+            .Redraw
+        }
+        .ModelsLoaded { request_id, entries } => {
+            if request_id == s.models_request_id {
+                s.opencode_models = entries
+                s.models_loading = false
+                s.model_selected = 0
+            }
+            .Redraw
+        }
+        .SelectModelEntry { provider, model, base_url } => {
+            s.show_model_picker = false
+            if apply_provider_preset(mut s.cfg, provider) {
+                s.cfg.model = model.clone()
+                if !base_url.is_empty() {
+                    s.cfg.base_url = base_url.clone()
+                }
+                resolve_credentials(mut s.cfg)
+                let _ = save_config_file(s.cfg)
+                s.notice = "Model set to ${provider}/${model} and saved."
+            } else {
+                s.notice = "Unknown model provider '${provider}'."
+            }
             .Redraw
         }
         .ShowTasks => {
@@ -1344,6 +2070,14 @@ pub fn handle_app_msg(
         .ToggleSidebar => {
             s.show_palette = false
             s.show_sidebar = !s.show_sidebar
+            clamp_scroll_states(mut s)
+            .Redraw
+        }
+        .JumpToBottom => {
+            let tail_m = compute_transcript_metrics_for(s, false)
+            s.follow_tail = true
+            s.scroll_y = tail_m.max_scroll
+            s.dragging_scrollbar = false
             .Redraw
         }
         .OpenPalette => {
@@ -1502,13 +2236,28 @@ pub fn handle_app_msg(
             s.streaming_text = ""
             s.streaming_thinking = ""
             s.scroll_y = 0
+            s.follow_tail = true
+            s.dragging_scrollbar = false
             s.notice = "Cleared transcript view."
             .Redraw
         }
         .RunPreset { preset } => {
             s.show_palette = false
             if apply_provider_preset(mut s.cfg, preset) {
-                s.notice = "Switched to ${provider_label(s.cfg.provider)} (${s.cfg.model} @ ${s.cfg.base_url})"
+                // Re-resolve credentials for the new endpoint (drops the old provider's
+                // key) and persist the choice so the picker survives a restart.
+                resolve_credentials(mut s.cfg)
+                let _ = save_config_file(s.cfg)
+                let needs_key = !is_cli_provider(s.cfg.provider)
+                    && !s.cfg.explicit_local
+                    && !s.cfg.base_url.contains("localhost")
+                    && !s.cfg.base_url.contains("127.0.0.1")
+                let key_hint = if needs_key && s.cfg.api_key.is_empty() {
+                    "  No API key found — use /key <secret>, /login, or set the provider env var."
+                } else {
+                    ""
+                }
+                s.notice = "Switched to ${provider_label(s.cfg.provider)} (${s.cfg.model} @ ${s.cfg.base_url}) and saved.$key_hint"
             } else {
                 s.notice = "Unknown provider preset: $preset"
             }
@@ -1721,6 +2470,10 @@ pub fn handle_app_msg(
             s.notice = summary
             .Redraw
         }
+        .OpenCodeWarmup { status, ready: _ } => {
+            s.opencode_warm_status = status
+            .Redraw
+        }
     }
 }
 
@@ -1759,6 +2512,7 @@ pub fn submit_prompt(
                     s.next_request_id += 1
                     s.active_request_id = rid
                     s.streaming = true
+                    s.stream_start_ns = std.sys.Clock.now()
                     s.status_activity = "ext:/${ext.command}..."
                     dispatch(.RunBloodExtension {
                         request_id: rid,
@@ -1819,6 +2573,7 @@ pub fn submit_prompt(
             .SkillsList => handle_app_msg(mut s, .ShowSkills, dispatch, on_approve, on_cancel)
             .TemplatesList => handle_app_msg(mut s, .ShowTemplates, dispatch, on_approve, on_cancel)
             .ModelsList { filter } => handle_app_msg(mut s, .ShowModels { filter }, dispatch, on_approve, on_cancel)
+            .OpenModelPicker => handle_app_msg(mut s, .OpenModelPicker, dispatch, on_approve, on_cancel)
             .SetTheme { name } => {
                 if name.trim().is_empty() {
                     handle_app_msg(mut s, .CycleTheme, dispatch, on_approve, on_cancel)
@@ -1953,6 +2708,7 @@ pub fn submit_prompt(
                 s.next_request_id += 1
                 s.active_request_id = rid
                 s.streaming = true
+                s.stream_start_ns = std.sys.Clock.now()
                 s.streaming_text = ""
                 s.streaming_thinking = ""
                 s.status_activity = "run_blood..."
@@ -2025,6 +2781,7 @@ pub fn submit_prompt(
                 s.next_request_id += 1
                 s.active_request_id = rid
                 s.streaming = true
+                s.stream_start_ns = std.sys.Clock.now()
                 s.streaming_text = ""
                 s.streaming_thinking = ""
                 s.status_activity = if s.cfg.use_host_shell { "host shell..." } else { "crsh..." }
@@ -2041,35 +2798,64 @@ pub fn submit_prompt(
             }
             .SetShellEngine { use_host } => {
                 s.cfg.use_host_shell = use_host
-                s.notice = "Shell engine set to ${shell_engine_label(use_host)}."
+                let _ = save_config_file(s.cfg)
+                s.notice = "Shell engine set to ${shell_engine_label(use_host)} (saved)."
                 .Redraw
             }
             .SetMode { mode } => {
                 s.cfg.mode = mode
-                s.notice = "Mode set to ${mode_label(mode)}."
+                let _ = save_config_file(s.cfg)
+                s.notice = "Mode set to ${mode_label(mode)} (saved)."
                 .Redraw
             }
             .SetApproval { auto_approve } => {
                 s.cfg.auto_approve = auto_approve
-                s.notice = "Tool approval set to ${approval_label(auto_approve)}."
+                let _ = save_config_file(s.cfg)
+                s.notice = "Tool approval set to ${approval_label(auto_approve)} (saved)."
                 .Redraw
             }
-            .SetProvider { preset } => handle_app_msg(mut s, .RunPreset { preset }, dispatch, on_approve, on_cancel)
+            .SetProvider { preset } => {
+                // CLI backends need the full SelectCliBackend flow (detection, Code Mode
+                // SDK sync, warm-up, persistence), not the API-preset path.
+                let parsed_provider = parse_provider(preset)
+                let is_cli = match parsed_provider {
+                    .Some(p) => is_cli_provider(p),
+                    .None => false,
+                }
+                if is_cli {
+                    let cid = match parsed_provider {
+                        .Some(p) => provider_label(p),
+                        .None => preset.clone(),
+                    }
+                    handle_app_msg(mut s, .SelectCliBackend { preset: cid }, dispatch, on_approve, on_cancel)
+                } else {
+                    handle_app_msg(mut s, .RunPreset { preset }, dispatch, on_approve, on_cancel)
+                }
+            }
             .SetModel { model } => {
+                let provider_changed = false
                 if lookup_model_entry(s.model_catalog, "", model) is .Some(me) {
                     let _ = apply_provider_preset(mut s.cfg, me.provider)
                     s.cfg.model = me.id.clone()
                     if !me.base_url.is_empty() { s.cfg.base_url = me.base_url }
+                    provider_changed = true
                     s.notice = "Switched via catalog to ${provider_label(s.cfg.provider)}/${s.cfg.model}."
                 } else {
                     s.cfg.model = model.clone()
                     s.notice = "Model set to $model."
                 }
+                // A catalog entry can move to a different provider/endpoint; refresh its
+                // credentials. A plain model rename keeps the current session key.
+                if provider_changed {
+                    resolve_credentials(mut s.cfg)
+                }
+                let _ = save_config_file(s.cfg)
                 .Redraw
             }
             .SetUrl { url } => {
                 s.cfg.base_url = url.clone()
-                s.notice = "Base URL set to $url."
+                let _ = save_config_file(s.cfg)
+                s.notice = "Base URL set to $url and saved."
                 .Redraw
             }
             .SetKey { key } => {
@@ -2108,9 +2894,15 @@ pub fn submit_prompt(
     s.next_request_id += 1
     s.active_request_id = rid
     s.streaming = true
+    s.stream_start_ns = std.sys.Clock.now()
     s.streaming_text = ""
     s.streaming_thinking = ""
-    s.status_activity = "connecting..."
+    s.status_activity = if s.cfg.provider == .CliOpenCode && s.opencode_warm_status == "warm" {
+        "waiting for response..."
+    } else {
+        "connecting..."
+    }
+    s.follow_tail = true
     s.notice = if attached_n > 0 { "Attached $attached_n @file mention(s)." } else { "" }
 
     dispatch(.Chat {
@@ -2139,6 +2931,12 @@ pub fn handle_app_event(
     on_steer: str -> (),
 ) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     match ev {
+        .Resize { cols, rows, .. } => {
+            if cols > 0u32 { s.term_cols = if cols > 65535u32 { 65535u16 } else { cols.to_u16() } }
+            if rows > 0u32 { s.term_rows = if rows > 65535u32 { 65535u16 } else { rows.to_u16() } }
+            clamp_scroll_states(mut s)
+            .Redraw
+        }
         .Paste { span } => {
             let start = span.off.to_u64()
             let end = start + span.len.to_u64()
@@ -2259,6 +3057,69 @@ pub fn handle_app_event(
                 } else if code == 'u' || code == 'U' {
                     s.editor.clear()
                     return .Redraw
+                } else if code == terminal.KEY_HOME || code == terminal.KEY_PAGE_UP {
+                    let tail_m = compute_transcript_metrics_for(s, false)
+                    if tail_m.max_scroll == 0u32 {
+                        s.follow_tail = true
+                        s.scroll_y = 0u32
+                        return .None
+                    }
+                    let changed = s.follow_tail || s.scroll_y != 0u32
+                    s.scroll_y = 0u32
+                    s.follow_tail = false
+                    return if changed { .Redraw } else { .None }
+                } else if code == terminal.KEY_END || code == terminal.KEY_PAGE_DOWN {
+                    let tail_m = compute_transcript_metrics_for(s, false)
+                    let changed = !s.follow_tail || s.scroll_y != tail_m.max_scroll
+                    s.follow_tail = true
+                    s.scroll_y = tail_m.max_scroll
+                    return if changed { .Redraw } else { .None }
+                } else if code == terminal.KEY_UP {
+                    let step = if (mods & terminal.MOD_SHIFT) != 0 { 4i32 } else { 1i32 }
+                    return if scroll_transcript_by(mut s, -step) { .Redraw } else { .None }
+                } else if code == terminal.KEY_DOWN {
+                    let step = if (mods & terminal.MOD_SHIFT) != 0 { 4i32 } else { 1i32 }
+                    return if scroll_transcript_by(mut s, step) { .Redraw } else { .None }
+                }
+                return .None
+            }
+
+            // Model picker modal keys (mouse clicks are handled by the row buttons)
+            if s.show_model_picker {
+                if code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .CloseModelPicker, dispatch, on_approve, on_cancel)
+                } else if code == terminal.KEY_UP {
+                    if s.model_selected > 0 { s.model_selected -= 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_DOWN {
+                    let rows = model_picker_filtered(s.opencode_models, s.model_catalog, s.model_query)
+                    if s.model_selected + 1 < rows.len() { s.model_selected += 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_ENTER {
+                    let rows = model_picker_filtered(s.opencode_models, s.model_catalog, s.model_query)
+                    if s.model_selected < rows.len() {
+                        let chosen = rows[s.model_selected]
+                        return handle_app_msg(mut s, .SelectModelEntry {
+                            provider: chosen.provider.clone(),
+                            model: chosen.id.clone(),
+                            base_url: chosen.base_url.clone(),
+                        }, dispatch, on_approve, on_cancel)
+                    }
+                    return .Redraw
+                } else if code == terminal.KEY_BACKSPACE {
+                    if !s.model_query.is_empty() {
+                        let ed = PromptEditor { text: s.model_query.clone(), cursor: s.model_query.len() }
+                        ed.backspace()
+                        s.model_query = ed.text
+                        s.model_selected = 0
+                    }
+                    return .Redraw
+                } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                    let ed = PromptEditor { text: s.model_query.clone(), cursor: s.model_query.len() }
+                    ed.insert_scalar(code)
+                    s.model_query = ed.text
+                    s.model_selected = 0
+                    return .Redraw
                 }
                 return .None
             }
@@ -2378,30 +3239,76 @@ pub fn handle_app_event(
                 s.editor.move_end()
                 return .Redraw
             } else if code == terminal.KEY_UP {
+                if (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0 {
+                    return if scroll_transcript_by(mut s, -2i32) { .Redraw } else { .None }
+                }
                 s.editor.history_prev()
                 return .Redraw
             } else if code == terminal.KEY_DOWN {
+                if (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0 {
+                    return if scroll_transcript_by(mut s, 2i32) { .Redraw } else { .None }
+                }
                 s.editor.history_next()
                 return .Redraw
             } else if code == terminal.KEY_PAGE_UP {
-                s.scroll_y = if s.scroll_y >= 6 { s.scroll_y - 6 } else { 0 }
-                return .Redraw
+                let step = transcript_page_step(s)
+                return if scroll_transcript_by(mut s, -step) { .Redraw } else { .None }
             } else if code == terminal.KEY_PAGE_DOWN {
-                s.scroll_y += 6
-                return .Redraw
+                let step = transcript_page_step(s)
+                return if scroll_transcript_by(mut s, step) { .Redraw } else { .None }
             } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
                 s.editor.insert_scalar(code)
                 return .Redraw
             }
             .None
         }
-        .Mouse { kind, .. } => {
-            if kind == terminal.MOUSE_SCROLL_UP {
-                s.scroll_y = if s.scroll_y >= 3 { s.scroll_y - 3 } else { 0 }
-                return .Redraw
-            } else if kind == terminal.MOUSE_SCROLL_DOWN {
-                s.scroll_y += 3
-                return .Redraw
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE {
+                if s.dragging_scrollbar {
+                    s.dragging_scrollbar = false
+                }
+                return .None
+            }
+            if s.oauth_prompt is .Some(_) || s.pending_approval is .Some(_) || s.show_onboarding {
+                return .None
+            }
+            if s.show_palette {
+                if kind == terminal.MOUSE_SCROLL_UP {
+                    if s.palette_selected > 0 { s.palette_selected -= 1; return .Redraw }
+                } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                    let matches = filtered_palette_indices(s.palette_query)
+                    if s.palette_selected + 1 < matches.len() { s.palette_selected += 1; return .Redraw }
+                }
+                return .None
+            }
+            if s.show_file_picker {
+                if kind == terminal.MOUSE_SCROLL_UP {
+                    if s.file_selected > 0 { s.file_selected -= 1; return .Redraw }
+                } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                    let matches = filtered_file_indices(s.workspace_files, s.file_query)
+                    if s.file_selected + 1 < matches.len() { s.file_selected += 1; return .Redraw }
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                let m = compute_transcript_metrics(s)
+                if m.has_scrollbar && col >= m.bar_col && col <= m.bar_col + 1u32 && row >= m.top_row && row < m.bottom_row {
+                    s.dragging_scrollbar = true
+                    return if scroll_transcript_to_scrollbar_row(mut s, row) { .Redraw } else { .None }
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_DRAG && s.dragging_scrollbar {
+                return if scroll_transcript_to_scrollbar_row(mut s, row) { .Redraw } else { .None }
+            }
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                let step = wheel_step_rows(s)
+                let delta = if kind == terminal.MOUSE_SCROLL_UP { -step } else { step }
+                let in_sidebar = s.show_sidebar && col < 28u32 && row >= 2u32 && row + 1u32 < s.term_rows.to_u32()
+                if in_sidebar {
+                    return if scroll_sidebar_by(mut s, delta) { .Redraw } else { .None }
+                }
+                return if scroll_transcript_by(mut s, delta) { .Redraw } else { .None }
             }
             .None
         }
@@ -2409,8 +3316,29 @@ pub fn handle_app_event(
     }
 }
 
+test "session pill elides by cell width and remains clickable across the age label" {
+    let app = tui.TestApp.new<AppMsg>(24, 3)
+    let pal = builtin_theme_palette("crimson")
+    let item = SessionSummary {
+        id: 42, title: "Crimson Pure Blood Project", updated_at: 1_000,
+        provider: "", model: "", prompt_tokens: 0, completion_tokens: 0,
+    }
+    let _ = app.draw { mut v => draw_session_pill(mut v, item, false, 3_760, pal, true) }
+    assert app.row(0).contains("… 46m")
+    let idx = app.click(22, 0) ?? std.u32.MAX
+    assert app.rt.msg_at(idx) is .Some(.SelectSession { id: 42 })
+    let _ = app.draw { mut v => draw_session_pill(mut v, item, true, 3_760, pal, true) }
+    assert app.row(0).starts_with("◖Crimson Pure Blood…")
+    assert app.row(0).ends_with(" ●◗")
+    let key_idx = app.press(terminal.KEY_ENTER, 0) ?? std.u32.MAX
+    assert app.rt.msg_at(key_idx) is .Some(.SelectSession { id: 42 })
+    assert session_age(100, 110) == "now"
+    assert session_age(3_700, 100) == "1h"
+    assert session_age(86_500, 100) == "1d"
+}
+
 test "crimson tui renders syntax code diffs thinking approval modal oauth and file picker" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
         std.sys.write_text("main.blood", "pub fn main() -> u8 { 0u8 }\n")?
         let s = AppState.new(Config {})
         s.git_branch = "main"
@@ -2418,16 +3346,23 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
         init_app_sessions(mut s)
 
         let app = tui.TestApp.new<AppMsg>(120, 34)
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("CRIMSON")
         assert app.contains("git:main")
+
+        // When hosted inside Crimson's desktop window, omit the redundant CRIMSON header label
+        s.cfg.desktop_hosted = true
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert !app.contains("◆ CRIMSON")
+        assert app.contains("git:main")
+        s.cfg.desktop_hosted = false
 
         // Trigger OAuth login via /login openrouter and verify OAuth modal renders
         let oauth_jobs: u64 = 0
         s.editor.insert_text("/login openrouter")
         let _ = submit_prompt(mut s, { move _ => oauth_jobs += 1 }, { _ => () }, { _ => () }, { _ => () })
         assert oauth_jobs == 1
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("OAuth Sign-In: openrouter")
         let _ = handle_app_msg(mut s, .OAuthSuccess {
             request_id: s.oauth_request_id,
@@ -2458,7 +3393,7 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
             session_id: s.active_session_id,
             usage: TokenUsage { prompt_tokens: 200, completion_tokens: 50, total_tokens: 250 },
         }, { move _ => () }, { _ => () }, { _ => () })
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("THINKING")
         assert app.contains("pub fn hi()")
         assert app.contains("250 tok")
@@ -2470,7 +3405,7 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
             name: "edit_file",
             preview: "path: main.blood",
         }, { move _ => () }, { _ => () }, { _ => () })
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("Approve Mutating Tool?")
         let _ = handle_app_msg(mut s, .ApproveTool { approved: true }, { move _ => () }, { a => approved_val = a }, { _ => () })
         assert approved_val
@@ -2485,7 +3420,7 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
         assert !s.streaming
 
         let _ = handle_app_msg(mut s, .OpenFilePicker, { move _ => () }, { _ => () }, { _ => () })
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("@main.blood")
 
         // Direct !cmd shell shortcut dispatches ShellExec and renders result card
@@ -2506,13 +3441,13 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
             shell: s.shell.clone(),
         }, { move _ => () }, { _ => () }, { _ => () })
         assert !s.streaming
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("echo hello crsh")
     }
 }
 
 test "crimson onboarding wizard guides opencode setup first then cli switching" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
         let s = AppState.new(Config {})
         init_app_sessions(mut s)
         s.detected_clis = [
@@ -2525,7 +3460,7 @@ test "crimson onboarding wizard guides opencode setup first then cli switching" 
         s.onboarding_step = 0u8
 
         let app = tui.TestApp.new<AppMsg>(120, 34)
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("Step 1: OpenCode First")
         assert app.contains("OpenCode")
         assert app.contains("Antigravity")
@@ -2537,7 +3472,7 @@ test "crimson onboarding wizard guides opencode setup first then cli switching" 
         let _ = handle_app_msg(mut s, .StartOpenCodeSetup { with_ai: false }, { move _ => setup_jobs += 1 }, { _ => () }, { _ => () })
         assert setup_jobs == 1
         assert s.onboarding_step == 2u8
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("Running OpenCode Bootstrap")
 
         // Complete onboarding -> sets onboarded=true, primary=opencode
@@ -2598,8 +3533,231 @@ test "crimson onboarding wizard guides opencode setup first then cli switching" 
             shell: s.shell.clone(),
         }, { move _ => () }, { _ => () }, { _ => () })
         assert !s.streaming
-        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("run_blood")
         assert app.contains("hello blood")
+    }
+}
+
+test "provider picker persists preset cli routing mode and url selections" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        let s = AppState.new(Config {})
+        init_app_sessions(mut s)
+
+        // Cloud/local API preset from the palette or /provider must persist.
+        let _ = handle_app_msg(mut s, .RunPreset { preset: "ollama" }, { move _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .OpenAiCompat
+        assert s.cfg.base_url.contains("11434")
+        let saved_ollama = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_ollama.contains("\"provider\": \"openai-compat\"")
+        assert saved_ollama.contains("11434")
+
+        // /provider <cli> routes through the full CLI backend flow and persists.
+        s.editor.insert_text("/provider opencode")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliOpenCode
+        let saved_cli = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_cli.contains("\"provider\": \"opencode\"")
+
+        // /mode and /url slash commands persist their fields.
+        s.editor.insert_text("/mode plan")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        let saved_mode = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_mode.contains("\"mode\": \"plan\"")
+
+        s.editor.insert_text("/url http://127.0.0.1:9999/v1")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        let saved_url = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_url.contains("127.0.0.1:9999")
+    }
+}
+
+test "clickable model picker merges loads and selects opencode models" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        // Pure merge / de-dup / filter logic.
+        let oc: Vec<ModelEntry> = [
+            ModelEntry { id: "big-pickle", provider: "opencode", base_url: "cli://opencode" },
+        ]
+        let cat: Vec<ModelEntry> = [
+            ModelEntry { id: "big-pickle", provider: "opencode", base_url: "cli://opencode" },
+            ModelEntry { id: "claude-sonnet-4-6", provider: "anthropic", base_url: "https://api.anthropic.com/v1" },
+        ]
+        let all = model_picker_filtered(oc, cat, "")
+        assert all.len() == 2
+        let only_claude = model_picker_filtered(oc, cat, "claude")
+        assert only_claude.len() == 1
+        assert only_claude[0].id == "claude-sonnet-4-6"
+
+        let s = AppState.new(Config {})
+        init_app_sessions(mut s)
+
+        // Opening requests the live OpenCode list exactly once.
+        let jobs: u64 = 0
+        let _ = handle_app_msg(mut s, .OpenModelPicker, { move _ => jobs += 1 }, { _ => () }, { _ => () })
+        assert s.show_model_picker
+        assert s.models_loading
+        assert jobs == 1
+
+        let rid = s.models_request_id
+        let loaded: Vec<ModelEntry> = [
+            ModelEntry { id: "opencode/big-pickle", provider: "opencode", base_url: "cli://opencode" },
+            ModelEntry { id: "opencode/crux-alpha-free", provider: "opencode", base_url: "cli://opencode" },
+        ]
+        let _ = handle_app_msg(mut s, .ModelsLoaded { request_id: rid, entries: loaded }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.models_loading
+        assert s.opencode_models.len() == 2
+
+        // Clicking a row selects + persists the full provider/model id.
+        let _ = handle_app_msg(mut s, .SelectModelEntry {
+            provider: "opencode",
+            model: "opencode/crux-alpha-free",
+            base_url: "cli://opencode",
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.show_model_picker
+        assert s.cfg.provider == .CliOpenCode
+        assert s.cfg.model == "opencode/crux-alpha-free"
+        let saved = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved.contains("crux-alpha-free")
+    }
+}
+
+test "chat scroll clamps bounds, avoids tail teleport, handles wrapped text, Ctrl+End, scrollbar, and sidebar" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        let s = AppState.new(Config {})
+        s.cfg.desktop_hosted = true
+        s.db_enabled = false
+
+        // Populate 20 messages including a long wrapped paragraph (no newlines) so transcript overflows
+        for i in 0..18 {
+            s.messages.push(ChatMessage {
+                role: if i % 2 == 0 { .User } else { .Assistant },
+                content: "Message number $i line one\nSecond line of message $i",
+            })
+        }
+        s.messages.push(ChatMessage {
+            role: .Assistant,
+            content: "Wrapped paragraph alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty TAIL_MARKER_END",
+        })
+
+        let app = tui.TestApp.new<AppMsg>(100, 30)
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert s.term_cols == 100u16 && s.term_rows == 30u16
+        assert s.follow_tail
+        // Wrapped tail marker must be visible at bottom when pinned to tail
+        assert app.contains("TAIL_MARKER_END")
+        let bottom_y = s.scroll_y
+        assert bottom_y > 10u32
+
+        // 1) Scrolling up from follow_tail backs up cleanly from bottom (must NOT teleport to 0!)
+        let empty_raw: [u8] = []
+        let a1 = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 60u32, row: 12u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert a1 == .Redraw
+        assert !s.follow_tail
+        // desktop_hosted uses 1 row per SGR event (since ui.terminal emits 3 SGR events per wheel notch)
+        assert s.scroll_y == bottom_y - 1u32
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("Jump to latest")
+
+        // 2) Scrolling down 1 step re-engages follow_tail and never overshoots into blank void
+        let a2 = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 60u32, row: 12u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert a2 == .Redraw
+        assert s.follow_tail
+        assert s.scroll_y == bottom_y
+        // Extra scroll down at bottom is clamped (no redraw, no void)
+        let a3 = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 60u32, row: 12u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert a3 == .None
+        assert s.follow_tail && s.scroll_y == bottom_y
+
+        // 3) Ctrl+Home jumps to top (scroll_y == 0) and Ctrl+End jumps back to bottom!
+        let kh = handle_app_event(
+            mut s,
+            terminal.Event.Key { code: terminal.KEY_HOME, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 0u32, us_key: .None },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert kh == .Redraw
+        assert !s.follow_tail && s.scroll_y == 0u32
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("Message number 0")
+
+        let ke = handle_app_event(
+            mut s,
+            terminal.Event.Key { code: terminal.KEY_END, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 0u32, us_key: .None },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert ke == .Redraw
+        assert s.follow_tail && s.scroll_y == bottom_y
+
+        // 4) Scrollbar click & drag scrubs to top and back to bottom
+        let m = compute_transcript_metrics(s)
+        assert m.has_scrollbar
+        let sp = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: m.bar_col, row: m.top_row, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert sp == .Redraw && s.dragging_scrollbar && !s.follow_tail && s.scroll_y == 0u32
+        let sd = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_DRAG, button: 0u8, col: m.bar_col, row: m.bottom_row - 1u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert sd == .Redraw && s.follow_tail
+        let _ = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0u8, col: m.bar_col, row: m.bottom_row - 1u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert !s.dragging_scrollbar
+
+        // 5) Mouse wheel over sidebar scrolls sessions_list without touching chat scroll
+        for si in 0..30 {
+            s.sessions.push(SessionSummary {
+                id: (si + 1).to_i64(),
+                title: "Session #$si",
+                updated_at: 1000,
+                provider: "", model: "", prompt_tokens: 0, completion_tokens: 0,
+            })
+        }
+        let sb_down = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 10u32, row: 10u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert sb_down == .Redraw
+        assert s.sidebar_scroll_y == 1u32
+        assert s.follow_tail && s.scroll_y == bottom_y
+
+        // 6) Tall window (166x50) with short chat fits with zero scroll offset (never clips top!)
+        let s_tall = AppState.new(Config {})
+        s_tall.db_enabled = false
+        for j in 0..6 {
+            s_tall.messages.push(ChatMessage { role: .User, content: "Tall chat msg $j\nline 2\nline 3" })
+        }
+        let tall_app = tui.TestApp.new<AppMsg>(166, 50)
+        let _ = tall_app.draw { mut v => draw_app(mut s_tall, mut v) }
+        assert s_tall.scroll_y == 0u32 && s_tall.follow_tail
+        assert tall_app.contains("Tall chat msg 0")
+        assert tall_app.contains("Tall chat msg 5")
     }
 }

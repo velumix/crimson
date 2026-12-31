@@ -1123,6 +1123,7 @@ priv struct StageResult {
 
 /// Returns `true` if `name` is handled natively by Crimson Shell (`crsh`).
 pub fn is_shell_builtin(name: str) -> bool {
+    if is_platform_command(name) { return true }
     name == "pwd" || name == "cd" || name == "echo" || name == "printf" || name == "true" || name == "false" || name == "exit" || name == "quit" || name == "export" || name == "unset" || name == "env" || name == "set" || name == "which" || name == "type" || name == "help" || name == "history" || name == "clear" || name == "ls" || name == "cat" || name == "head" || name == "tail" || name == "wc" || name == "grep" || name == "find" || name == "sort" || name == "uniq" || name == "cut" || name == "tr" || name == "tee" || name == "touch" || name == "mkdir" || name == "rm" || name == "cp" || name == "mv" || name == "stat" || name == "basename" || name == "dirname" || name == "realpath" || name == "test" || name == "[" || name == "host" || is_power_shell_builtin(name)
 }
 
@@ -2233,6 +2234,13 @@ Built-ins (100% Pure Blood, zero PowerShell):
   System/Win:    ps (gps), kill (spps), open / start, which (gcm/where), sysinfo, uname
   Mutating:      touch, mkdir (md), rm (del/ri), cp (copy), mv (move)
   Setup:         install-shell (set crsh as Windows Terminal default), uninstall-shell
+
+Windows + Linux (unrestricted crsh):
+  win <program> [args]      Run an external Windows tool, bypassing crsh built-ins
+  linux <program> [args]    Run a Linux tool via WSL or directly on Linux
+  linux                     Enter WSL interactively, then exit to return to crsh
+  linuxpath / winpath [p]   Convert a path via WSL (default: current directory)
+  CRSH_WSL_DISTRO / CRSH_WSL_USER select a WSL distribution and account
 "#
 }
 
@@ -3050,6 +3058,11 @@ priv fn eval_pipeline(
             let r = shell_eval_depth(mut s, fn_body, timeout_ns, depth + 1u64)
             s.pos_args = saved_pos
             StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr }
+        } else if is_platform_command(argv[0]) {
+            match platform_argv(s, extra, argv, inherit_tty && !stage_has_stdin) {
+                .Ok(program) => run_external_stage(s, extra, program, stage_stdin, stage_has_stdin, inherit_tty, timeout_ns)
+                .Err(msg) => StageResult { code: 2, stdout: "", stderr: msg }
+            }
         } else if is_power_shell_builtin(argv[0]) {
             match run_power_shell_builtin(mut s, extra, argv, stage_stdin, timeout_ns, depth) {
                 .Some(pr) => pr
@@ -3401,7 +3414,7 @@ pub fn run_shell_cli(args: Vec<str>, default_sandbox: bool) -> u8 needs {
     let interactive_tty = is_tty && std.sys.Stdio.is_tty(0)
     state.interactive_inherit = interactive_tty
     if is_tty {
-        shell_write_out("\x1b[1;31m◆ Crimson Shell (crsh)\x1b[0m \x1b[90mv1.0 • 100% Pure-Blood PowerShell Replacement • Tab complete • Ctrl+R search • 'help'\x1b[0m\n")
+        shell_write_out("\x1b[1;31m◆ Crimson Shell (crsh)\x1b[0m   \x1b[90mTab complete • Ctrl+R search • 'help'\x1b[0m\n\n")
     }
     let pending = std.bytes.Bytes.new()
     loop {

@@ -687,6 +687,95 @@ pub fn resolve_theme_palette(name: str, workspace: str) -> ThemePalette needs { 
 // Pure-Blood Extensions & Declarative Lifecycle Hooks
 // ---------------------------------------------------------------------------
 
+/// Project instruction / config files and resource directories that feed the live harness.
+/// The TUI file watcher polls these so edits hot-reload without restarting Crimson.
+pub fn harness_watch_files(workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = if workspace.is_empty() { "." } else { workspace }
+    let paths: Vec<str> = []
+
+    let exact: Vec<str> = [
+        ".crimson/hooks.json",
+        ".crimson/models.json",
+        "AGENTS.md",
+        "CRIMSON.md",
+        "CLAUDE.md",
+    ]
+    for rel in exact {
+        paths.push(std.path.join(root, rel))
+    }
+
+    // Flat resource directories plus one level of `<skill>/SKILL.md` for skill roots.
+    let dirs: Vec<str> = [
+        ".crimson/skills",
+        ".pi/skills",
+        ".crimson/prompts",
+        ".crimson/extensions",
+        ".crimson/themes",
+    ]
+    for rel_dir in dirs {
+        let dir = std.path.join(root, rel_dir)
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            let full = std.path.join(dir, e.name)
+            let is_dir = match e.kind {
+                .Dir => true,
+                _ => false,
+            }
+            if is_dir {
+                let children = std.sys.Fs.list(full) ?? []
+                for c in children {
+                    paths.push(std.path.join(full, c.name))
+                }
+            } else {
+                paths.push(full)
+            }
+        }
+    }
+    paths
+}
+
+/// Cheap content fingerprint (file count + total bytes + additive byte sum) of the
+/// watched harness files. Missing/unreadable files contribute nothing. Polled by the
+/// TUI watcher task; a change triggers the normal `/reload` path.
+pub fn harness_fingerprint(workspace: str) -> u64 needs { std.sys.Fs } {
+    let paths = harness_watch_files(workspace)
+    let count: u64 = 0
+    let total: u64 = 0
+    let sum: u64 = 0
+    for p in paths {
+        let bytes = std.sys.Fs.read(p) ?? []
+        if bytes.is_empty() { continue }
+        count += 1
+        total += bytes.len()
+        for b in bytes {
+            sum += b.to_u64()
+        }
+    }
+    count * 1_000_000_000u64 + total * 257u64 + sum
+}
+
+test "harness watch fingerprint changes only for watched files" {
+    provide { std.sys.MemFs } {
+        let fp0 = harness_fingerprint(".")
+
+        std.sys.Fs.make_dir_all(".crimson")?
+        std.sys.write_text(".crimson/hooks.json", "{\"before_tool\":[]}")?
+        let fp1 = harness_fingerprint(".")
+        assert fp1 != fp0
+
+        // Unrelated / non-watched files do not affect the fingerprint.
+        std.sys.write_text("random.txt", "not watched")?
+        std.sys.write_text(".crimson/config.json", "{\"theme\":\"crimson\"}")?
+        let fp2 = harness_fingerprint(".")
+        assert fp2 == fp1
+
+        // Editing a watched file changes it again.
+        std.sys.write_text(".crimson/hooks.json", "{\"before_tool\":[{\"match\":\"*\"}]}")?
+        let fp3 = harness_fingerprint(".")
+        assert fp3 != fp1
+    }
+}
+
 /// Loads declarative hooks from `.crimson/hooks.json` and Pure-Blood extension commands from `.crimson/extensions/*.blood`.
 pub fn load_extension_registry(workspace: str) -> ExtensionRegistry needs { std.sys.Fs } {
     let reg = ExtensionRegistry {}

@@ -1,0 +1,164 @@
+namespace crimson
+
+// Text-first animation/color toolkit for the retained cell TUI.
+//
+// A cell TUI has no CSS/transitions: motion is a pure function of the 80 ms `tick`, and the
+// runtime diffs only changed cells. These helpers produce per-character RGB spans through
+// ordinary `v.rich`/`v.span` leaves, so the effects work in the GPU desktop tab, in
+// `crimson-cli --tui` under Windows Terminal, and over SSH. The GPU-only HLSL shaders in
+// `retro_shader.blood` are a separate desktop-window layer.
+//
+// The render helpers below slice their string one byte at a time, so their `text` argument
+// must be ASCII (box glyphs / symbols are rendered as their own separate spans).
+
+/// Simple RGB triple so color math never has to unpack a `PackedColor`.
+@derive(Copy)
+pub struct FxRgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub fn fx_rgb(r: u64, g: u64, b: u64) -> FxRgb {
+    FxRgb { r: r.to_u8(), g: g.to_u8(), b: b.to_u8() }
+}
+
+pub fn fx_pack(c: FxRgb) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.rgb(c.r, c.g, c.b)
+}
+
+/// Linear interpolation between two colors at `permille` (0..1000, clamped).
+pub fn fx_mix(a: FxRgb, b: FxRgb, permille: u64) -> FxRgb {
+    let p = if permille > 1000u64 { 1000u64 } else { permille }
+    let inv = 1000u64 - p
+    FxRgb {
+        r: ((a.r.to_u64() * inv + b.r.to_u64() * p) / 1000u64).to_u8(),
+        g: ((a.g.to_u64() * inv + b.g.to_u64() * p) / 1000u64).to_u8(),
+        b: ((a.b.to_u64() * inv + b.b.to_u64() * p) / 1000u64).to_u8(),
+    }
+}
+
+/// Small deterministic integer hash (inputs in this app are small enough not to overflow).
+pub fn fx_hash(n: u64) -> u64 {
+    let x = n * 2654435761u64
+    x ^ (x >> 13) ^ (x >> 7)
+}
+
+/// Seamless looping brand ramp: crimson -> rose -> amber -> violet -> crimson.
+/// `phase` is an arbitrary monotonic position; one full loop is 4000 units.
+pub fn fx_brand_ramp(phase: u64) -> FxRgb {
+    let p = phase % 4000u64
+    let crimson = fx_rgb(225u64, 29u64, 72u64)
+    let rose = fx_rgb(251u64, 113u64, 133u64)
+    let amber = fx_rgb(245u64, 158u64, 11u64)
+    let violet = fx_rgb(192u64, 132u64, 252u64)
+    if p < 1000u64 {
+        fx_mix(crimson, rose, p)
+    } else if p < 2000u64 {
+        fx_mix(rose, amber, p - 1000u64)
+    } else if p < 3000u64 {
+        fx_mix(amber, violet, p - 2000u64)
+    } else {
+        fx_mix(violet, crimson, p - 3000u64)
+    }
+}
+
+/// Per-character title color: flowing brand gradient + a bright sweep band + brief,
+/// deterministic glitch highlights. The underlying characters never change, so rendered
+/// text/assertions stay stable — only color and weight animate.
+pub fn fx_title_color(tick: u64, i: u64) -> FxRgb {
+    let c = fx_brand_ramp(i * 150u64 + tick * 30u64)
+
+    // Bright highlight sweeping left -> right and off the end.
+    let sweep = (tick / 2u64) % 40u64
+    let center = if sweep >= 6u64 { sweep - 6u64 } else { 0u64 }
+    let d = if i >= center { i - center } else { center - i }
+    if d <= 2u64 {
+        let boost = (3u64 - d) * 200u64 // 600 / 400 / 200 permille toward white
+        c = fx_mix(c, fx_rgb(255u64, 255u64, 255u64), boost)
+    }
+
+    // Short glitch windows every ~3.8 s; recolor a deterministic subset of cells.
+    if tick % 48u64 < 3u64 {
+        let h = fx_hash(tick / 2u64 + i * 17u64) % 100u64
+        if h < 24u64 {
+            c = if h < 12u64 {
+                fx_rgb(103u64, 232u64, 249u64) // electric cyan
+            } else {
+                fx_rgb(255u64, 255u64, 255u64) // hot white
+            }
+        }
+    }
+    c
+}
+
+/// Slow neon flicker for the leading gem.
+pub fn fx_gem_color(tick: u64) -> FxRgb {
+    let rose = fx_rgb(251u64, 113u64, 133u64)
+    let hot = fx_rgb(255u64, 226u64, 236u64)
+    let flick = fx_hash(tick / 2u64) % 10u64
+    if tick % 24u64 < 2u64 && flick < 4u64 {
+        fx_mix(rose, hot, 700u64)
+    } else {
+        rose
+    }
+}
+
+/// Flowing gradient rule: a row of box cells whose hue scrolls with `tick`.
+pub fn fx_gradient_rule(mut v: tui.View<AppMsg>, tick: u64, cells: u64, bg: ui.tokens.PackedColor) {
+    let glyph = "─"
+    v.rich(.{ background: bg, width: .Hug }) { mut v =>
+        for i in 0..cells {
+            v.span(glyph, .{
+                foreground: fx_pack(fx_brand_ramp(i * 120u64 + tick * 25u64)),
+                background: bg,
+            })
+        }
+    }
+}
+
+/// Renders an ASCII string with the wicked animated title coloring (bold).
+pub fn fx_wicked_title(mut v: tui.View<AppMsg>, text: str, tick: u64, bg: ui.tokens.PackedColor) {
+    v.rich(.{ background: bg, width: .Hug }) { mut v =>
+        let n = text.len()
+        for i in 0..n {
+            let ch: view str = text[i..i + 1u64]
+            v.span(ch.to_owned(), .{
+                foreground: fx_pack(fx_title_color(tick, i)),
+                background: bg,
+                bold: true,
+            })
+        }
+    }
+}
+
+/// Renders an ASCII label with a smooth, looping brand shimmer (no glitch).
+pub fn fx_shimmer_ascii(mut v: tui.View<AppMsg>, text: str, tick: u64, bg: ui.tokens.PackedColor, bold: bool) {
+    v.rich(.{ background: bg, width: .Hug }) { mut v =>
+        let n = text.len()
+        for i in 0..n {
+            let ch: view str = text[i..i + 1u64]
+            v.span(ch.to_owned(), .{
+                foreground: fx_pack(fx_brand_ramp(i * 130u64 + tick * 35u64)),
+                background: bg,
+                bold: bold,
+            })
+        }
+    }
+}
+
+test "fx color math and animated ramps stay valid" {
+    let black = fx_rgb(0u64, 0u64, 0u64)
+    let white = fx_rgb(255u64, 255u64, 255u64)
+    assert fx_mix(black, white, 0u64).r == 0u8
+    assert fx_mix(black, white, 1000u64).r == 255u8
+    let mid = fx_mix(black, white, 500u64)
+    assert mid.r > 120u8 && mid.r < 136u8
+    for t in 0..40u64 {
+        let _ = fx_pack(fx_brand_ramp(t * 137u64))
+        for i in 0..24u64 {
+            let _ = fx_pack(fx_title_color(t, i))
+        }
+    }
+    assert fx_hash(7u64) != fx_hash(8u64)
+}

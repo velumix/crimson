@@ -1015,14 +1015,28 @@ priv fn parse_http_content_length(headers_text: str) -> u64 {
     0u64
 }
 
+/// Timing-resistant string equality for bearer secrets. The length check is allowed to
+/// leak (token length is not secret); equal-length inputs are XOR-accumulated over every
+/// byte so early mismatch position does not change the work performed.
+priv fn constant_time_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
 priv fn check_http_bearer_token(headers_text: str, expected_token: str) -> bool {
-    let want = "bearer ${expected_token}"
+    let want = "bearer ${std.text.ascii_lower_str(expected_token)}"
     for line in headers_text.lines() {
         let low = std.text.ascii_lower_str(line.trim())
         if low.starts_with("authorization:") {
             let rest: view str = line.trim()[14..]
             let val = std.text.ascii_lower_str(rest.to_owned().trim())
-            return val == want
+            return constant_time_eq_str(val, want)
         }
     }
     false
@@ -1125,8 +1139,14 @@ priv fn encode_tool_output_json(out: ToolOutput) -> str {
     b.to_str() ?? "{}"
 }
 
-priv fn generate_bridge_token() -> str needs { std.sys.Random } {
+/// Generates a 256-bit hex bearer token. Returns `.None` when the CSPRNG does not
+/// provide a full 16 bytes; callers must refuse to start the bridge rather than
+/// substitute a predictable/shared secret.
+priv fn generate_bridge_token() -> Option<str> needs { std.sys.Random } {
     let raw = std.sys.Random.bytes(16u64) ?? []
+    if raw.len() != 16u64 {
+        return .None
+    }
     let hex_chars = "0123456789abcdef"
     let out = std.bytes.Bytes.with_capacity(32u64)
     for i in 0..raw.len() {
@@ -1137,7 +1157,10 @@ priv fn generate_bridge_token() -> str needs { std.sys.Random } {
         out.push_byte(hex_chars.byte(lo))
     }
     let tok = out.to_str() ?? ""
-    if tok.is_empty() { "crimson-ephemeral-token" } else { tok }
+    if tok.len() != 32u64 {
+        return .None
+    }
+    .Some(tok)
 }
 
 priv struct BridgeOutcome {
@@ -1151,6 +1174,8 @@ priv fn serve_codemode_bridge(
     token: str,
     workspace: str,
     mode: AgentMode,
+    mcp_actions: str,
+    requested_mode: AgentMode,
     use_host_shell: bool,
     mut shell: ShellState,
     mcp_servers: Vec<McpServerConfig>,
@@ -1206,6 +1231,8 @@ priv fn serve_codemode_bridge(
     }
 
     let _ = port_ch.send(port)
+    let mcp_pool = McpStdioPool.new()
+    defer McpStdioPool.close_all(move mcp_pool)
     let call_trace: Vec<str> = []
     while Shared.with(done_flag, { a => a.load(.SeqCst) == 0u64 }) {
         match try std.sys.Net.accept(listener) {
@@ -1238,7 +1265,9 @@ priv fn serve_codemode_bridge(
                     let srv = cur.str_or("server", "") ?? ""
                     let mtool = cur.str_or("mcp_tool", "") ?? ""
                     call_trace.push("mcp:$srv.$mtool")
-                    mcp_call_tool(mcp_servers, srv, mtool, args_json, shell.base_env, workspace, mode == .Plan)
+                    let scoped = !mcp_actions.is_empty() && srv == mcp_actions
+                    let read_only = if scoped { requested_mode == .Plan } else { mode == .Plan }
+                    mcp_call_tool_pooled(mut mcp_pool, mcp_servers, srv, mtool, args_json, shell.base_env, workspace, McpCallFlags { read_only: read_only, mode_aware: scoped })
                 } else if tool == "cli_list" {
                     call_trace.push("cli_list")
                     let clis = detect_installed_clis(shell.base_env)
@@ -1249,6 +1278,8 @@ priv fn serve_codemode_bridge(
                         summary: "cli_list -> ${ready}/${clis.len()} installed",
                         body: format_cli_status_table(clis, .OpenAiCompat),
                     }
+                } else if tool == "cli_run" && !mcp_actions.is_empty() {
+                    ToolOutput { ok: false, summary: "cli_run blocked", body: "Only the selected MCP adapter may perform actions." }
                 } else if tool == "cli_run" {
                     let ab = std.bytes.Bytes.new()
                     ab.push_str(args_json)
@@ -1386,6 +1417,7 @@ pub fn run_blood_codemode(
     mut shell: ShellState,
     raw_code: str,
     timeout_sec: u64,
+    mcp_actions: str = "",
 ) -> ToolOutput needs {
     std.sys.Fs,
     std.sys.Process,
@@ -1431,8 +1463,16 @@ pub fn run_blood_codemode(
         }
     }
 
-    // Ephemeral authenticated loopback bridge (127.0.0.1:0)
-    let token = generate_bridge_token()
+    // Ephemeral authenticated loopback bridge (127.0.0.1:0). Fail closed: without a
+    // strong per-run bearer token, never expose the tool bridge on a local port.
+    let token = match generate_bridge_token() {
+        .Some(t) => t,
+        .None => return ToolOutput {
+            ok: false,
+            summary: "Code Mode bridge refused to start",
+            body: "The cryptographic random source did not return enough entropy for a 256-bit bearer token. Refusing to expose the Code Mode tool bridge without authentication.",
+        },
+    }
     let done_flag = Shared.new_atomic<u64>(0u64)
     defer Shared.release_atomic(move done_flag)
     let port_ch = std.sync.Channel.new<u16>(1)
@@ -1459,6 +1499,8 @@ pub fn run_blood_codemode(
                 port_ch,
                 token.clone(),
                 workspace.clone(),
+                if mcp_actions.is_empty() { mode } else { AgentMode.Plan },
+                mcp_actions.clone(),
                 mode,
                 use_host_shell,
                 mut worker_shell,
@@ -1614,7 +1656,7 @@ pub fn codemode_prompt_catalog_summary(workspace: str, mcp_config_path: str, cod
 // ---------------------------------------------------------------------------
 
 test "blood code mode generates typed mcp sdk wraps scripts and checks auth" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let tools: Vec<McpToolDef> = [
             McpToolDef {
                 server: "github",
@@ -1674,5 +1716,21 @@ test "blood code mode generates typed mcp sdk wraps scripts and checks auth" {
         assert body == "{\"tool\":\"fs_pwd\"}"
         assert check_http_bearer_token(hdrs, "secret123")
         assert !check_http_bearer_token(hdrs, "wrong")
+
+        // Constant-time comparison agrees with ordinary equality on equal-length secrets.
+        assert constant_time_eq_str("bearer secret123", "bearer secret123")
+        assert !constant_time_eq_str("bearer secret123", "bearer secret124")
+        assert !constant_time_eq_str("short", "a-longer-value")
+
+        // Bridge tokens are 256-bit hex and authenticate; a wrong token is rejected.
+        match generate_bridge_token() {
+            .Some(tok) => {
+                assert tok.len() == 32u64
+                let auth_hdrs = "POST /v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $tok\r\n\r\n"
+                assert check_http_bearer_token(auth_hdrs, tok)
+                assert !check_http_bearer_token(auth_hdrs, "00000000000000000000000000000000")
+            }
+            .None => assert false
+        }
     }
 }

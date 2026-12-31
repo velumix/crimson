@@ -18,7 +18,7 @@ pub struct ToolOutput {
 
 /// Returns `true` for tools that modify workspace state or execute arbitrary commands/scripts.
 pub fn is_mutating_tool(name: str) -> bool {
-    name == "write_file" || name == "edit_file" || name == "delete_file" || name == "run_command" || name == "run_blood"
+    name == "write_file" || name == "edit_file" || name == "delete_file" || name == "move_file" || name == "copy_file" || name == "run_command" || name == "run_blood"
 }
 
 /// Encodes a list of `ToolCall`s to compact JSON for SQLite persistence and multi-turn replay.
@@ -59,8 +59,63 @@ pub fn decode_tool_calls_json(raw: str) -> Vec<ToolCall> {
     out
 }
 
-/// Normalizes a user/agent-supplied path inside `workspace` and rejects `..` escapes.
-pub fn resolve_workspace_path(workspace: str, rel_path: str) -> Result<str, str> {
+/// True when a path produced by `std.path.relative*` escapes its base: a leading parent
+/// component (`..`, `../`, `..\`), or an absolute result (which means a different Windows
+/// drive / root could not be relativized). A file merely named `..foo` is not an escape.
+pub fn relative_path_escapes(rel: str) -> bool {
+    let t = rel.trim()
+    if t.is_empty() || t == "." {
+        return false
+    }
+    if t.starts_with("/") || t.starts_with("\\") {
+        return true
+    }
+    if t.len() >= 2 && t.byte(1) == ':' {
+        return true
+    }
+    t == ".." || t.starts_with("../") || t.starts_with("..\\")
+}
+
+/// True when `candidate` is exactly `root` or located inside it. Works with both absolute
+/// host paths and the relative paths the in-memory test FS produces. Comparison is
+/// case-insensitive on Windows, where drive letters and paths are not case-sensitive.
+pub fn path_is_within_root(root: str, candidate: str) -> bool {
+    let windows = std.os.target() is .Windows
+    let flavor = std.path.host_flavor()
+    let r_norm = std.path.normalize_in(flavor, root)
+    let c_norm = std.path.normalize_in(flavor, candidate)
+    let r = if windows { std.text.ascii_lower_str(r_norm) } else { r_norm }
+    let c = if windows { std.text.ascii_lower_str(c_norm) } else { c_norm }
+    !relative_path_escapes(std.path.relative_in(flavor, r, c))
+}
+
+/// Symlink/junction-aware containment. The lexical checks in `resolve_workspace_path`
+/// stop `..` traversal; this additionally resolves links so an in-workspace symlink that
+/// points outside cannot be used to escape the root.
+///
+/// Best-effort by design: when the FS service cannot canonicalize (notably the in-memory
+/// test FS), the already-validated lexical path is retained. On the real host
+/// `std.path.resolve` follows existing symlink/junction prefixes even when the final file
+/// does not exist yet, so new-file writes through a linked directory are still checked.
+priv fn ensure_canonical_within(workspace: str, candidate: str) -> Result<(), str> needs { std.sys.Fs } {
+    let root_real = match try std.path.resolve(workspace) {
+        .Ok(p) => p,
+        .Err(_) => return .Ok(()),
+    }
+    let cand_real = match try std.path.resolve(candidate) {
+        .Ok(p) => p,
+        .Err(_) => return .Ok(()),
+    }
+    if path_is_within_root(root_real, cand_real) {
+        .Ok(())
+    } else {
+        .Err("Resolved path lies outside the workspace (a symlink/junction may point outside): $candidate")
+    }
+}
+
+/// Normalizes a user/agent-supplied path inside `workspace` and rejects `..` and
+/// symlink/junction escapes.
+pub fn resolve_workspace_path(workspace: str, rel_path: str) -> Result<str, str> needs { std.sys.Fs } {
     let raw = rel_path.trim()
     if raw.is_empty() || raw == "." {
         return .Ok(std.path.normalize(workspace))
@@ -75,10 +130,14 @@ pub fn resolve_workspace_path(workspace: str, rel_path: str) -> Result<str, str>
     if norm_rel == ".." || norm_rel.starts_with("../") || norm_rel.starts_with("..\\") {
         return .Err("Path escapes workspace root: $rel_path")
     }
-    if workspace == "." || workspace.is_empty() {
-        .Ok(norm_rel)
+    let candidate = if workspace == "." || workspace.is_empty() {
+        norm_rel
     } else {
-        .Ok(std.path.join(workspace, norm_rel))
+        std.path.join(workspace, norm_rel)
+    }
+    match ensure_canonical_within(workspace, candidate) {
+        .Ok(()) => .Ok(candidate),
+        .Err(e) => .Err(e),
     }
 }
 
@@ -429,6 +488,7 @@ priv fn run_read_file(workspace: str, args: std.json.Cursor) -> ToolOutput needs
     }
     let start_line = args.u64_or("start_line", 1) ?? 1
     let end_line = args.u64_or("end_line", 0) ?? 0
+    let raw = args.bool_or("raw", false) ?? false
     let target = match resolve_workspace_path(workspace, rel) {
         .Ok(p) => p
         .Err(e) => return ToolOutput { ok: false, summary: "read_file($rel) denied", body: e }
@@ -445,6 +505,27 @@ priv fn run_read_file(workspace: str, args: std.json.Cursor) -> ToolOutput needs
             ok: false,
             summary: "read_file($rel) non-UTF8",
             body: "File '$rel' is not valid UTF-8 text.",
+        }
+    }
+    let total_lines = content.lines().len()
+    if raw {
+        let raw_body = if start_line <= 1 && (end_line == 0 || end_line >= total_lines) {
+            content
+        } else {
+            let raw_lines = content.lines()
+            let rs: u64 = if start_line > 1 { start_line - 1 } else { 0 }
+            let re: u64 = if end_line == 0 || end_line > total_lines { total_lines } else { end_line }
+            let rb = std.bytes.Bytes.new()
+            for i in rs..re {
+                if i > rs { rb.push_byte('\n') }
+                rb.push_str(raw_lines[i])
+            }
+            rb.to_str() ?? ""
+        }
+        return ToolOutput {
+            ok: true,
+            summary: "read_file($rel) raw (${raw_body.len()} bytes, $total_lines lines)",
+            body: trunc_output(raw_body, 100_000),
         }
     }
     let lines = content.lines()
@@ -1033,5 +1114,31 @@ test "tools support regex search glob diff uniqueness check and delete" {
             args_json: "{\"path\":\"src/app.blood\"}",
         })
         assert del_ok.ok
+    }
+}
+
+test "workspace path containment blocks traversal and prefix confusion" {
+    provide { std.sys.MemFs } {
+        // Lexical traversal, absolute and drive-qualified paths are rejected.
+        assert resolve_workspace_path("ws", "../secret.txt") is .Err(_)
+        assert resolve_workspace_path("ws", "a/../../secret.txt") is .Err(_)
+        assert resolve_workspace_path("ws", "/etc/passwd") is .Err(_)
+        assert resolve_workspace_path("ws", "\\\\Windows\\system32") is .Err(_)
+        assert resolve_workspace_path("ws", "C:/Windows/x") is .Err(_)
+        assert resolve_workspace_path("ws", "C:\\Windows\\x") is .Err(_)
+
+        // In-root relative paths (including non-escaping `..`) are accepted.
+        assert resolve_workspace_path("ws", "src/app.blood") is .Ok(_)
+        assert resolve_workspace_path("ws", "./src/../src/app.blood") is .Ok(_)
+
+        // Prefix helper: exact root, children, trailing separator, look-alike siblings.
+        assert path_is_within_root("/srv/ws", "/srv/ws")
+        assert path_is_within_root("/srv/ws", "/srv/ws/src/a.blood")
+        assert path_is_within_root("/srv/ws/", "/srv/ws/src/a.blood")
+        assert !path_is_within_root("/srv/ws", "/srv/ws-evil/x")
+        assert !path_is_within_root("/srv/ws", "/srv/other")
+        assert path_is_within_root("C:\\ws", "C:\\ws\\src\\a.blood")
+        assert path_is_within_root("c:\\ws", "C:\\WS\\src\\a.blood")
+        assert !path_is_within_root("C:\\ws", "C:\\ws2\\x")
     }
 }

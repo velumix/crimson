@@ -110,8 +110,9 @@ pub fn cli_binary_name(cli_id: str) -> str {
 }
 
 /// Resolves an installed CLI executable via snapshotted `PATH` (`base_env`, worker-safe).
-/// For Windows `muse.cmd`, prefers the direct native `muse-bin-<version>.exe` beside `.muse-version`
-/// to avoid `cmd.exe` line-length/quoting limits and PowerShell launcher overhead.
+/// For Windows `muse.cmd` and `opencode.cmd`, prefers the direct native `.exe` binary
+/// to avoid `cmd.exe` line-length/newline/quoting limits and wrapper overhead, and so
+/// persistent background servers (`opencode serve`) can be terminated cleanly.
 pub fn resolve_cli_binary(binary: str, base_env: Vec<ShellEnvVar>) -> Option<str> needs { std.sys.Fs } {
     let probe = ShellState.new_host(".")
     probe.base_env = base_env.clone()
@@ -120,17 +121,33 @@ pub fn resolve_cli_binary(binary: str, base_env: Vec<ShellEnvVar>) -> Option<str
 
     if std.os.target() is .Windows {
         let low = std.text.ascii_lower_str(path)
-        if std.text.ascii_lower_str(binary) == "muse" && (low.ends_with(".cmd") || low.ends_with(".bat")) {
+        let bin_low = std.text.ascii_lower_str(binary)
+        if (low.ends_with(".cmd") || low.ends_with(".bat")) {
             let flavor = std.path.host_flavor()
             let dir = std.path.parent_in(flavor, path) ?? ""
             if !dir.is_empty() {
-                let ver_file = std.path.join_in(flavor, dir, ".muse-version")
-                let ver = (std.sys.Fs.read_text(ver_file) ?? "").trim()
-                if !ver.is_empty() && !ver.contains("\n") {
-                    let native_exe = std.path.join_in(flavor, dir, "muse-bin-${ver}.exe")
-                    if (try std.sys.Fs.stat(native_exe)) is .Ok(st) {
-                        if st.kind == .File {
-                            return .Some(native_exe)
+                if bin_low == "muse" {
+                    let ver_file = std.path.join_in(flavor, dir, ".muse-version")
+                    let ver = (std.sys.Fs.read_text(ver_file) ?? "").trim()
+                    if !ver.is_empty() && !ver.contains("\n") {
+                        let native_exe = std.path.join_in(flavor, dir, "muse-bin-${ver}.exe")
+                        if (try std.sys.Fs.stat(native_exe)) is .Ok(st) {
+                            if st.kind == .File {
+                                return .Some(native_exe)
+                            }
+                        }
+                    }
+                } else if bin_low == "opencode" {
+                    let candidates: Vec<str> = [
+                        std.path.join_in(flavor, dir, "node_modules\\opencode-ai\\node_modules\\opencode-windows-x64\\bin\\opencode.exe"),
+                        std.path.join_in(flavor, dir, "node_modules\\opencode-ai\\node_modules\\opencode-windows-x64-baseline\\bin\\opencode.exe"),
+                        std.path.join_in(flavor, dir, "node_modules\\opencode-ai\\bin\\opencode.exe"),
+                    ]
+                    for cand in candidates {
+                        if (try std.sys.Fs.stat(cand)) is .Ok(st) {
+                            if st.kind == .File {
+                                return .Some(cand.clone())
+                            }
                         }
                     }
                 }
@@ -251,9 +268,11 @@ pub fn build_cli_argv(spec: CliRunSpec) -> Result<Vec<str>, str> {
 
     if cid == "opencode" {
         let args: Vec<str> = ["opencode", "run"]
-        if spec.archived {
-            args.push("--archived")
-        }
+        // NOTE: do not emit `--archived`. Modern `opencode run` (verified on 1.18.x) removed
+        // that flag: `run` is already the non-interactive path and Crimson embeds the full
+        // conversation history in the prompt, so each invocation is stateless. Passing the
+        // unknown flag makes yargs print its help and exit 1. `spec.archived` is retained on
+        // the spec for call-site/back-compat but intentionally maps to no CLI argument.
         if spec.mode == .Build && spec.auto_approve {
             args.push("--auto")
         }
@@ -676,6 +695,41 @@ pub fn pick_opencode_fallback_model(workspace: str, base_env: Vec<ShellEnvVar>) 
     .None
 }
 
+/// Lists every model id `opencode models` reports (one `provider/model` per line) as
+/// catalog entries for the clickable TUI model picker. Unlike `quick_probe_cli_stdout`,
+/// this keeps the full list (the quick probe truncates to 600 chars).
+pub fn list_opencode_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<ModelEntry> = []
+    let cmd = match build_resolved_cli_command("opencode", ["opencode", "models"], workspace, base_env, 20_000_000_000u64) {
+        .Ok(c) => c,
+        .Err(_) => return out,
+    }
+    let raw = match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => strip_ansi_escapes("${r.stdout}\n${r.stderr}"),
+        .Err(_) => return out,
+    }
+    let seen: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        // Be robust to a table layout: keep only the first whitespace-delimited token.
+        let cut_space = match try trimmed.find(" ") { .Ok(i) => i, .Err(_) => u64.MAX }
+        let cut_tab = match try trimmed.find("\t") { .Ok(i) => i, .Err(_) => u64.MAX }
+        let cut = if cut_space < cut_tab { cut_space } else { cut_tab }
+        let id = if cut < u64.MAX { trimmed[0..cut].clone() } else { trimmed.clone() }
+        // Model ids are `provider/model`; skips headers / description rows.
+        if !id.contains("/") { continue }
+        if seen.contains(id.clone()) { continue }
+        seen.push(id.clone())
+        out.push(ModelEntry {
+            id: id.clone(),
+            provider: "opencode",
+            base_url: "cli://opencode",
+        })
+    }
+    out
+}
+
 priv fn looks_like_auth_error(msg: str) -> bool {
     let low = std.text.ascii_lower_str(msg)
     low.contains("authentication") || low.contains("api key") || low.contains("unauthorized") || low.contains("401")
@@ -854,6 +908,668 @@ pub fn stream_cli_turn(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Persistent Warm OpenCode Server (`opencode serve` + Direct HTTP/SSE)
+// ---------------------------------------------------------------------------
+
+/// Live child handle for a background `opencode serve` daemon.
+pub struct WarmOpenCodeProc {
+    pub child: std.sys.IoChild
+}
+
+/// Maps one Crimson SQLite session ID to its warmed OpenCode server session ID.
+@derive(Eq)
+pub struct WarmOpenCodeSession {
+    pub crimson_session_id: i64
+    pub oc_session_id: str
+    pub last_history_len: u64
+    pub auto_approve: bool
+}
+
+/// Persistent background `opencode serve` daemon owned by `agent_worker_loop`.
+/// Eliminates per-turn Bun startup, SQLite open, and provider plugin cold starts,
+/// while enabling live SSE text + reasoning streaming, token usage, and KV cache reuse.
+pub struct WarmOpenCodeServer {
+    pub procs: Vec<WarmOpenCodeProc>
+    pub port: u16 = 0u16
+    pub workspace: str = ""
+    pub ready: bool = false
+    pub spare_session_id: str = ""
+    pub sessions: Vec<WarmOpenCodeSession> = []
+}
+
+pub fn WarmOpenCodeServer.new() -> WarmOpenCodeServer {
+    WarmOpenCodeServer { procs: [] }
+}
+
+pub fn WarmOpenCodeServer.stop_in_place(mut srv: WarmOpenCodeServer) needs { std.sys.Process } {
+    // Drain from the back: `remove(0)` would shift the whole Vec on every iteration.
+    while !srv.procs.is_empty() {
+        if (try srv.procs.pop()) is .Ok(proc) {
+            let WarmOpenCodeProc { child } = move proc
+            child.abort()
+        } else {
+            break
+        }
+    }
+    srv.port = 0u16
+    srv.workspace = ""
+    srv.ready = false
+    srv.spare_session_id = ""
+    srv.sessions = []
+}
+
+pub fn WarmOpenCodeServer.shutdown(move srv: WarmOpenCodeServer) needs { std.sys.Process } {
+    let WarmOpenCodeServer { procs, .. } = move srv
+    for proc in move procs {
+        let WarmOpenCodeProc { child } = move proc
+        child.abort()
+    }
+}
+
+pub fn WarmOpenCodeServer.is_running(mut srv: WarmOpenCodeServer) -> bool needs { std.sys.Process } {
+    if !srv.ready || srv.port == 0u16 || srv.procs.is_empty() {
+        return false
+    }
+    if (try srv.procs[0].child.try_wait()) is .Ok(.None) {
+        true
+    } else {
+        srv.stop_in_place()
+        false
+    }
+}
+
+priv fn opencode_pick_free_port() -> Result<u16, str> needs { std.sys.Net } {
+    let bind_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: 0u16,
+    }
+    let listener = match try std.sys.Net.listen(bind_addr, std.sys.ListenOptions {}) {
+        .Ok(l) => l
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to bind loopback port ('$path'): $kind")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    match try std.sys.Net.local_port(listener) {
+        .Ok(p) => .Ok(p)
+        .Err(std.sys.IoError { path, kind }) => .Err("Failed to read loopback port ('$path'): $kind")
+    }
+}
+
+priv fn opencode_http_request(
+    is_post: bool,
+    url: str,
+    body: str,
+) -> Result<(u16, str), str> needs { http.Client } {
+    let req = if is_post {
+        http.ClientRequest.post(url).with_json_body(body)
+    } else {
+        http.ClientRequest.get(url)
+    }
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        err => return .Err("HTTP request failed ($url): ${err.describe()}")
+    }
+    let (status, _headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = try {
+            http.Client.read_body(mut handle, 4096)?
+        } catch {
+            // A body read failure after the headers is real (truncated response / reset);
+            // surface it instead of silently returning a partial success.
+            _ => return .Err("OpenCode HTTP response body read failed (connection closed or response truncated)."),
+        }
+        if chunk.data.len() > 0 && out.len() < 65_536 {
+            out.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done { break }
+    }
+    .Ok((status, out.to_str() ?? ""))
+}
+
+priv fn opencode_create_session(port: u16, auto_approve: bool) -> Result<str, str> needs { http.Client } {
+    let body = if auto_approve {
+        r#"{"permission":[{"permission":"*","pattern":"*","action":"allow"}]}"#
+    } else {
+        "{}"
+    }
+    let url = "http://127.0.0.1:${port}/session"
+    let (status, resp) = opencode_http_request(true, url, body)?
+    if status < 200 || status >= 300 {
+        return .Err("OpenCode /session returned HTTP $status: $resp")
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(resp)
+    let root = std.json.Cursor.new(buf.view_of())
+    let sid = root.str_or("id", "") ?? ""
+    if sid.is_empty() {
+        return .Err("OpenCode /session response missing 'id': $resp")
+    }
+    .Ok(sid)
+}
+
+/// Ensures a persistent, warmed `opencode serve` server is running for `workspace`.
+/// Pre-warms `/config/providers`, `/agent`, and a ready auto-approved session so the
+/// first user message starts streaming without cold-start overhead.
+pub fn ensure_warm_opencode_server(
+    mut srv: WarmOpenCodeServer,
+    workspace: str,
+    base_env: Vec<ShellEnvVar>,
+    on_status: str -> (),
+) -> Result<u16, str> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, http.Client } {
+    let ws = if workspace.trim().is_empty() { "." } else { workspace.trim() }
+    if srv.is_running() && srv.workspace == ws {
+        return .Ok(srv.port)
+    }
+    srv.stop_in_place()
+
+    let .Some(bin_path) = resolve_cli_binary("opencode", base_env) else {
+        return .Err("OpenCode CLI ('opencode') was not found on PATH.")
+    }
+    let port = opencode_pick_free_port()?
+    on_status("warming opencode...")
+
+    let sh = ShellState.new_host(ws)
+    sh.base_env = base_env.clone()
+    let argv: Vec<str> = [bin_path, "serve", "--hostname", "127.0.0.1", "--port", "$port"]
+    let cmd = build_external_command(sh, [], argv, 0u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to spawn warm OpenCode server ('$path'): $kind")
+    }
+    srv.procs.push(WarmOpenCodeProc { child })
+
+    let health_url = "http://127.0.0.1:${port}/global/health"
+    let healthy = for _ in 0..80 {
+        if (try srv.procs[0].child.try_wait()) is .Ok(.Some(_)) {
+            srv.stop_in_place()
+            return .Err("Warm OpenCode server exited during startup.")
+        }
+        if opencode_http_request(false, health_url, "") is .Ok((st, _)) {
+            if st >= 200 && st < 300 {
+                break true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    } else {
+        false
+    }
+
+    if !healthy {
+        srv.stop_in_place()
+        return .Err("Warm OpenCode server timed out waiting for /global/health.")
+    }
+
+    // Pre-warm provider + agent registries and pre-create one ready session.
+    let _ = opencode_http_request(false, "http://127.0.0.1:${port}/config/providers", "")
+    let _ = opencode_http_request(false, "http://127.0.0.1:${port}/agent", "")
+    if opencode_create_session(port, true) is .Ok(spare_sid) {
+        srv.spare_session_id = spare_sid
+    }
+
+    srv.port = port
+    srv.workspace = ws
+    srv.ready = true
+    on_status("warm")
+    .Ok(port)
+}
+
+/// Parses a Crimson/OpenCode model string into `(providerID, modelID)`.
+/// Empty / `"default"` / `"auto"` returns `("", "")` so OpenCode uses its default model.
+pub fn parse_opencode_model_spec(model: str) -> (str, str) {
+    let eff = effective_cli_model(model)
+    if eff.is_empty() { return ("", "") }
+    if (try eff.find("/")) is .Ok(idx) {
+        let pv: view str = eff[0..idx]
+        let mv: view str = eff[(idx + 1)..]
+        let prov = pv.to_owned().trim()
+        let mid = mv.to_owned().trim()
+        if !prov.is_empty() && !mid.is_empty() {
+            return (prov, mid)
+        }
+    }
+    ("opencode", eff)
+}
+
+/// Builds the JSON payload for `POST /session/{id}/prompt_async`.
+pub fn build_opencode_prompt_body(prompt: str, model: str, mode: AgentMode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"agent\":")
+    std.json.push_str(mut out, match mode {
+        .Plan => "plan"
+        .Build => "build"
+    })
+    let (prov_id, mod_id) = parse_opencode_model_spec(model)
+    if !prov_id.is_empty() && !mod_id.is_empty() {
+        out.push_str(",\"model\":{\"providerID\":")
+        std.json.push_str(mut out, prov_id)
+        out.push_str(",\"modelID\":")
+        std.json.push_str(mut out, mod_id)
+        out.push_byte('}')
+    }
+    out.push_str(",\"parts\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, prompt)
+    out.push_str("}]}")
+    out.to_str() ?? "{}"
+}
+
+/// Builds a compact delta prompt when reusing a warm OpenCode session on follow-up turns.
+/// Preserves OpenCode's server-side KV prompt cache instead of re-sending full history.
+pub fn build_opencode_delta_prompt(cfg: Config, history: Vec<ChatMessage>) -> str {
+    let conv: Vec<ChatMessage> = []
+    for m in history {
+        if m.role != .System {
+            conv.push(m.clone())
+        }
+    }
+    if conv.is_empty() { return "" }
+    let last_msg = conv[conv.len() - 1]
+    if last_msg.role == .Tool {
+        let first_tool = conv.len() - 1
+        while first_tool > 0 && conv[first_tool - 1].role == .Tool {
+            first_tool -= 1
+        }
+        let out = std.bytes.Bytes.new()
+        for i in first_tool..conv.len() {
+            let cm = conv[i]
+            let body = cm.content.trim()
+            let snippet = if body.len() > 8000 {
+                let cut = body.floor_char_boundary(8000)
+                let hv: view str = body[0..cut]
+                "${hv}..."
+            } else {
+                body
+            }
+            let tname = if cm.tool_name.is_empty() { "run_blood" } else { cm.tool_name.clone() }
+            out.push_str("[Crimson Blood Code Mode Result (${tname})]:\n${snippet}\n")
+        }
+        out.push_str("\nContinue using the Crimson Blood Code Mode result(s) above. Emit another <run_blood> or <sdk_docs> block if more work is needed, or provide your final answer.")
+        return out.to_str() ?? ""
+    }
+    if cfg.mode == .Plan {
+        "[Crimson PLAN mode: analyze only, do not edit files or run destructive commands]\n\n${last_msg.content}"
+    } else {
+        last_msg.content.clone()
+    }
+}
+
+/// Incremental parser state for one turn streamed over OpenCode's `/event` SSE feed.
+pub struct OpenCodeSseState {
+    pub assistant_msg_ids: Vec<str> = []
+    pub reasoning_part_ids: Vec<str> = []
+    pub text_part_ids: Vec<str> = []
+    pub full_text: str = ""
+    pub full_thinking: str = ""
+    pub usage: TokenUsage = TokenUsage {}
+    pub error: str = ""
+    pub pending_perm_id: str = ""
+    pub done: bool = false
+}
+
+priv fn vec_has_str(items: Vec<str>, needle: str) -> bool {
+    if needle.is_empty() { return false }
+    for it in items {
+        if it == needle { return true }
+    }
+    false
+}
+
+priv fn vec_push_unique_str(mut items: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    if !vec_has_str(items, val) {
+        items.push(val.clone())
+    }
+}
+
+priv fn extract_opencode_error_msg(err_cur: std.json.Cursor) -> str {
+    let data_opt = err_cur.opt_field("data") ?? .None
+    if data_opt is .Some(dc) {
+        let dm = dc.str_or("message", "") ?? ""
+        if !dm.is_empty() { return dm }
+    }
+    let direct = err_cur.str_or("message", "") ?? ""
+    if !direct.is_empty() { return direct }
+    err_cur.str_or("name", "OpenCode session error") ?? "OpenCode session error"
+}
+
+priv fn extract_opencode_tokens(tok_cur: std.json.Cursor, mut usage: TokenUsage) {
+    let inp = tok_cur.u64_or("input", 0u64) ?? 0u64
+    let outp = tok_cur.u64_or("output", 0u64) ?? 0u64
+    let reas = tok_cur.u64_or("reasoning", 0u64) ?? 0u64
+    let tot = tok_cur.u64_or("total", inp + outp + reas) ?? (inp + outp + reas)
+    if inp > 0u64 || outp > 0u64 || tot > 0u64 {
+        usage = TokenUsage {
+            prompt_tokens: inp,
+            completion_tokens: outp + reas,
+            total_tokens: tot,
+        }
+    }
+}
+
+/// Processes one OpenCode `/event` SSE JSON payload for `target_sid`.
+pub fn process_opencode_sse_payload(
+    payload: str,
+    target_sid: str,
+    mut st: OpenCodeSseState,
+    on_delta: str -> (),
+    on_thinking: str -> (),
+) {
+    let trimmed = payload.trim()
+    if trimmed.is_empty() { return }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(trimmed)
+    let root = std.json.Cursor.new(buf.view_of())
+
+    let ev_type = root.str_or("type", "") ?? ""
+    if ev_type.is_empty() { return }
+    let props_opt = root.opt_field("properties") ?? .None
+    let .Some(props) = props_opt else { return }
+
+    let sid = props.str_or("sessionID", "") ?? ""
+    if !sid.is_empty() && sid != target_sid {
+        return
+    }
+
+    if ev_type == "session.idle" {
+        if sid == target_sid {
+            st.done = true
+        }
+        return
+    }
+
+    if ev_type == "session.error" {
+        if sid.is_empty() || sid == target_sid {
+            let err_opt = props.opt_field("error") ?? .None
+            if err_opt is .Some(ec) {
+                st.error = extract_opencode_error_msg(ec)
+            } else {
+                st.error = "OpenCode returned a session error."
+            }
+            st.done = true
+        }
+        return
+    }
+
+    if ev_type == "permission.asked" || ev_type == "permission.updated" {
+        if sid == target_sid {
+            let pid = props.str_or("id", "") ?? ""
+            if !pid.is_empty() {
+                st.pending_perm_id = pid
+            }
+        }
+        return
+    }
+
+    if ev_type == "message.updated" {
+        let info_opt = props.opt_field("info") ?? .None
+        let .Some(info) = info_opt else { return }
+        let isid = info.str_or("sessionID", sid) ?? sid
+        if !isid.is_empty() && isid != target_sid { return }
+        let role = info.str_or("role", "") ?? ""
+        if role == "assistant" {
+            let mid = info.str_or("id", "") ?? ""
+            vec_push_unique_str(mut st.assistant_msg_ids, mid)
+            let err_opt = info.opt_field("error") ?? .None
+            if err_opt is .Some(ec) {
+                let em = extract_opencode_error_msg(ec)
+                if !em.is_empty() { st.error = em }
+            }
+            let tok_opt = info.opt_field("tokens") ?? .None
+            if tok_opt is .Some(tc) {
+                extract_opencode_tokens(tc, mut st.usage)
+            }
+        }
+        return
+    }
+
+    if ev_type == "message.part.updated" {
+        let part_opt = props.opt_field("part") ?? .None
+        let .Some(part) = part_opt else { return }
+        let psid = part.str_or("sessionID", sid) ?? sid
+        if !psid.is_empty() && psid != target_sid { return }
+        let ptype = part.str_or("type", "") ?? ""
+        let pid = part.str_or("id", "") ?? ""
+        let mid = part.str_or("messageID", "") ?? ""
+        if ptype == "reasoning" {
+            vec_push_unique_str(mut st.reasoning_part_ids, pid)
+        } else if ptype == "text" {
+            if vec_has_str(st.assistant_msg_ids, mid) {
+                vec_push_unique_str(mut st.text_part_ids, pid)
+            }
+        } else if ptype == "step-finish" {
+            let tok_opt = part.opt_field("tokens") ?? .None
+            if tok_opt is .Some(tc) {
+                extract_opencode_tokens(tc, mut st.usage)
+            }
+        }
+        return
+    }
+
+    if ev_type == "message.part.delta" {
+        if sid != target_sid { return }
+        let field = props.str_or("field", "") ?? ""
+        if field != "text" { return }
+        let delta = props.str_or("delta", "") ?? ""
+        if delta.is_empty() { return }
+        let pid = props.str_or("partID", "") ?? ""
+        let mid = props.str_or("messageID", "") ?? ""
+        if vec_has_str(st.reasoning_part_ids, pid) {
+            st.full_thinking.push(delta)
+            on_thinking(delta)
+        } else if vec_has_str(st.text_part_ids, pid) || vec_has_str(st.assistant_msg_ids, mid) {
+            st.full_text.push(delta)
+            on_delta(delta)
+        }
+    }
+}
+
+priv fn find_warm_oc_session_idx(srv: WarmOpenCodeServer, crimson_sid: i64) -> Option<u64> {
+    for i in 0..srv.sessions.len() {
+        if srv.sessions[i].crimson_session_id == crimson_sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_warm_oc_session(
+    mut srv: WarmOpenCodeServer,
+    crimson_sid: i64,
+    oc_sid: str,
+    history_len: u64,
+    auto_approve: bool,
+) {
+    if find_warm_oc_session_idx(srv, crimson_sid) is .Some(idx) {
+        srv.sessions[idx] = WarmOpenCodeSession {
+            crimson_session_id: crimson_sid,
+            oc_session_id: oc_sid.clone(),
+            last_history_len: history_len,
+            auto_approve,
+        }
+    } else {
+        srv.sessions.push(WarmOpenCodeSession {
+            crimson_session_id: crimson_sid,
+            oc_session_id: oc_sid.clone(),
+            last_history_len: history_len,
+            auto_approve,
+        })
+    }
+}
+
+priv fn clear_warm_oc_session(mut srv: WarmOpenCodeServer, crimson_sid: i64) {
+    if find_warm_oc_session_idx(srv, crimson_sid) is .Some(idx) {
+        // `try_remove` is non-failing: the index came from the same Vec moments ago.
+        let _ = srv.sessions.try_remove(idx)
+    }
+}
+
+/// Streams a turn directly through the warmed background `opencode serve` HTTP + SSE server.
+/// Returns live reasoning (`on_thinking`), text (`on_delta`), token usage, and supports Esc abort.
+pub fn stream_warm_opencode_turn(
+    mut srv: WarmOpenCodeServer,
+    crimson_session_id: i64,
+    cfg: Config,
+    history: Vec<ChatMessage>,
+    workspace_ctx: str,
+    git_branch: str,
+    base_env: Vec<ShellEnvVar>,
+    on_delta: str -> (),
+    on_thinking: str -> (),
+    should_cancel: () -> bool,
+) -> Result<LlmTurn, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Clock,
+    http.Client,
+} {
+    if should_cancel() {
+        return .Ok(LlmTurn { cancelled: true })
+    }
+    let port = ensure_warm_opencode_server(mut srv, cfg.workspace, base_env, { _ => () })?
+
+    // Reuse the session for normal continuations to hit OpenCode's KV prompt cache.
+    let oc_sid = ""
+    let reuse_session = false
+    if find_warm_oc_session_idx(srv, crimson_session_id) is .Some(idx) {
+        let existing = srv.sessions[idx]
+        if existing.auto_approve == cfg.auto_approve
+            && history.len() > existing.last_history_len
+            && history.len() <= existing.last_history_len + 3
+        {
+            oc_sid = existing.oc_session_id.clone()
+            reuse_session = true
+        }
+    }
+
+    if oc_sid.is_empty() {
+        if cfg.auto_approve && !srv.spare_session_id.is_empty() {
+            oc_sid = srv.spare_session_id.clone()
+            srv.spare_session_id = ""
+        } else {
+            oc_sid = opencode_create_session(port, cfg.auto_approve)?
+        }
+    }
+
+    let prompt_text = if reuse_session {
+        build_opencode_delta_prompt(cfg, history)
+    } else {
+        build_cli_chat_prompt(cfg, history, workspace_ctx, git_branch)
+    }
+    if prompt_text.trim().is_empty() {
+        return .Ok(LlmTurn {})
+    }
+
+    // 1) Open SSE stream BEFORE posting prompt_async so zero events can be missed.
+    let sse_url = "http://127.0.0.1:${port}/event"
+    let sse_req = http.ClientRequest.get(sse_url)
+    sse_req = try {
+        sse_req.with_header("Accept", "text/event-stream")?
+    } catch {
+        _ => return .Err("Invalid Accept header for OpenCode SSE")
+    }
+    let sse_opened = try {
+        http.Client.open(sse_req)?
+    } catch {
+        err => {
+            srv.stop_in_place()
+            return .Err("OpenCode SSE connect failed: ${err.describe()}")
+        }
+    }
+    let (sse_status, _sse_hdrs, sse_handle) = http.OpenedResponse.into_parts(move sse_opened)
+    defer http.Client.close_body_quiet(move sse_handle)
+    if sse_status < 200 || sse_status >= 300 {
+        return .Err("OpenCode /event returned HTTP $sse_status")
+    }
+
+    // 2) Dispatch prompt asynchronously to the warm server.
+    let body = build_opencode_prompt_body(prompt_text, cfg.model, cfg.mode)
+    let post_url = "http://127.0.0.1:${port}/session/${oc_sid}/prompt_async"
+    let (post_status, post_resp) = opencode_http_request(true, post_url, body)?
+    if post_status < 200 || post_status >= 300 {
+        clear_warm_oc_session(mut srv, crimson_session_id)
+        return .Err("OpenCode prompt_async returned HTTP $post_status: $post_resp")
+    }
+
+    // 3) Stream SSE events until session.idle, session.error, or cancellation.
+    let sse_st = OpenCodeSseState {}
+    let line_buf = std.bytes.Bytes.new()
+    let cancelled = false
+
+    loop {
+        if should_cancel() {
+            cancelled = true
+            let _ = opencode_http_request(true, "http://127.0.0.1:${port}/session/${oc_sid}/abort", "{}")
+            break
+        }
+        let chunk = try {
+            http.Client.read_body(mut sse_handle, 4096)?
+        } catch {
+            err => return .Err("OpenCode SSE read failed: ${err.describe()}")
+        }
+        let data = chunk.data.view_of()
+        for i in 0..data.len() {
+            let b = data[i]
+            if b == '\n' {
+                let line = (line_buf.to_str() ?? "").trim()
+                line_buf.clear()
+                if line.starts_with("data:") {
+                    let pv: view str = line[5..]
+                    process_opencode_sse_payload(pv.to_owned(), oc_sid, mut sse_st, on_delta, on_thinking)
+                    if !sse_st.pending_perm_id.is_empty() && cfg.auto_approve {
+                        let perm_id = sse_st.pending_perm_id.clone()
+                        sse_st.pending_perm_id = ""
+                        let _ = opencode_http_request(
+                            true,
+                            "http://127.0.0.1:${port}/api/session/${oc_sid}/permission/${perm_id}/reply",
+                            r#"{"reply":"always"}"#,
+                        )
+                    }
+                    if sse_st.done { break }
+                }
+            } else if b != '\r' {
+                line_buf.push_byte(b)
+            }
+        }
+        if sse_st.done || chunk.done { break }
+    }
+
+    if cancelled {
+        clear_warm_oc_session(mut srv, crimson_session_id)
+        return .Ok(LlmTurn {
+            text: sse_st.full_text.trim(),
+            thinking: sse_st.full_thinking.trim(),
+            usage: sse_st.usage,
+            cancelled: true,
+        })
+    }
+
+    let final_text = sse_st.full_text.trim()
+    let final_think = sse_st.full_thinking.trim()
+    if !sse_st.error.is_empty() && final_text.is_empty() {
+        clear_warm_oc_session(mut srv, crimson_session_id)
+        return .Err("OpenCode error: ${sse_st.error}")
+    }
+
+    upsert_warm_oc_session(mut srv, crimson_session_id, oc_sid, history.len(), cfg.auto_approve)
+    .Ok(LlmTurn {
+        text: final_text,
+        thinking: final_think,
+        usage: sse_st.usage,
+        cancelled: false,
+    })
+}
+
 /// Runs a one-shot AI CLI request (used by Blood Code Mode `cli_run(...)` and `crimson cli run`).
 pub fn run_cli_oneshot(
     spec: CliRunSpec,
@@ -910,7 +1626,7 @@ priv fn quick_probe_cli_stdout(
 /// 1) Detects OpenCode, Antigravity (`agy`), Muse, and ChatGPT (`codex`) on PATH.
 /// 2) Inspects OpenCode version, stored auth, and MCP config.
 /// 3) Initializes `.crimson/mcp.json` and `.crimson/codemode/sdk.blood` (with `cli_list` + `cli_run`).
-/// 4) Optionally runs OpenCode (`opencode run --archived`) to analyze the workspace and suggest setup/workflow.
+/// 4) Optionally runs OpenCode (`opencode run`) to analyze the workspace and suggest setup/workflow.
 pub fn run_opencode_onboarding_setup(
     opts: OnboardingOptions,
     base_env: Vec<ShellEnvVar>,
@@ -1092,6 +1808,7 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
     assert is_cli_provider(.CliChatGpt)
     assert !is_cli_provider(.OpenAiCompat)
 
+    // archived:true must NOT emit the removed `--archived` flag (regression: opencode 1.18 exits 1).
     let oc_args = build_cli_argv(CliRunSpec {
         cli_id: "opencode",
         model: "anthropic/claude-sonnet-4",
@@ -1100,7 +1817,7 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
         prompt: "hello",
         archived: true,
     })
-    assert oc_args == .Ok(["opencode", "run", "--archived", "--auto", "--model", "anthropic/claude-sonnet-4", "hello"])
+    assert oc_args == .Ok(["opencode", "run", "--auto", "--model", "anthropic/claude-sonnet-4", "hello"])
 
     let agy_args = build_cli_argv(CliRunSpec {
         cli_id: "agy",
@@ -1169,4 +1886,83 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
     let follow_p = build_cli_chat_prompt(cfg, tool_hist, "", "main")
     assert follow_p.contains("[Crimson Blood Code Mode Result (run_blood)]:")
     assert follow_p.contains("22 files found")
+
+    // Verify warm OpenCode model parsing, prompt JSON, delta prompt, and SSE event parser
+    assert parse_opencode_model_spec("opencode/big-pickle") == ("opencode", "big-pickle")
+    assert parse_opencode_model_spec("default") == ("", "")
+    assert parse_opencode_model_spec("big-pickle") == ("opencode", "big-pickle")
+
+    let oc_body = build_opencode_prompt_body("Say hi", "opencode/big-pickle", .Build)
+    assert oc_body.contains("\"agent\":\"build\"")
+    assert oc_body.contains("\"providerID\":\"opencode\"")
+    assert oc_body.contains("\"modelID\":\"big-pickle\"")
+    assert oc_body.contains("\"text\":\"Say hi\"")
+
+    let oc_plan = build_opencode_prompt_body("Check", "default", .Plan)
+    assert oc_plan.contains("\"agent\":\"plan\"")
+    assert !oc_plan.contains("\"model\"")
+
+    assert build_opencode_delta_prompt(cfg, hist) == "follow up"
+    let delta_tool = build_opencode_delta_prompt(cfg, tool_hist)
+    assert delta_tool.contains("[Crimson Blood Code Mode Result (run_blood)]:")
+    assert delta_tool.contains("22 files found")
+
+    let sse_st = OpenCodeSseState {}
+    let sse_deltas: Vec<str> = []
+    let sse_thoughts: Vec<str> = []
+    process_opencode_sse_payload(
+        r#"{"type":"message.updated","properties":{"sessionID":"ses_1","info":{"id":"msg_a1","role":"assistant","sessionID":"ses_1"}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_r1","messageID":"msg_a1","sessionID":"ses_1","type":"reasoning","text":""}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.delta","properties":{"sessionID":"ses_1","messageID":"msg_a1","partID":"prt_r1","field":"text","delta":"Thinking..."}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_t1","messageID":"msg_a1","sessionID":"ses_1","type":"text","text":""}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.delta","properties":{"sessionID":"ses_1","messageID":"msg_a1","partID":"prt_t1","field":"text","delta":"Hello!"}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_sf","messageID":"msg_a1","sessionID":"ses_1","type":"step-finish","tokens":{"input":100,"output":12,"reasoning":8,"total":120}}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"session.idle","properties":{"sessionID":"ses_1"}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    assert sse_st.done
+    assert sse_st.full_thinking == "Thinking..."
+    assert sse_st.full_text == "Hello!"
+    assert sse_thoughts.len() == 1
+    assert sse_deltas.len() == 1
+    assert sse_st.usage.total_tokens == 120
 }

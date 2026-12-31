@@ -1,0 +1,243 @@
+namespace crimson
+
+// Embedded so the desktop never looks for executable shader source in the workspace.
+// Dispatches 4 tagged GPU pixel shaders through ui's premultiplied-alpha triangle PSO:
+//   0x4C: Crimson Dusk synthwave skyline (bottom toolbar, 60 FPS smooth)
+//   0x4D: Crimson Plasma Horizon Bar (2px reactive accent divider below tab bar)
+//   0x4E: TUI Atmospheric Shader Overlay (Band 1 premultiplied overlay over terminal viewport:
+//         soft breathing rim vignette, streaming edge aurora, pointer top highlight,
+//         and crisp tab-switch light-sweep wipe)
+//   0x4F: Split-Pane Energy Beam (glowing vertical divider in split mode)
+priv const RETRO_HLSL: str = r#"
+cbuffer Frame : register(b0) { float2 viewport; float scale; uint frameIndex; };
+cbuffer Draw : register(b1) { uint base; uint clipCount; uint imageFlags; uint pad; };
+struct Triangle { float2 a,b,c; uint2 ca,cb,cc; uint4 meta; };
+struct Clip { float4 rect, radii; };
+StructuredBuffer<Triangle> triangles : register(t1);
+StructuredBuffer<Clip> scissors : register(t3);
+
+float hash(float2 p) {
+    float3 q = frac(p.xyx * float3(.1031,.1030,.0973));
+    q += dot(q, q.yzx + 33.33);
+    return frac((q.x + q.y) * q.z);
+}
+float noise(float x, float key) {
+    return lerp(hash(float2(floor(x),key)),hash(float2(floor(x)+1,key)),frac(x));
+}
+float ridge(float x, float k) {
+    return .53*noise(x*.022,k) + .30*noise(x*.059,k+1) + .13*noise(x*.14,k+2) + .04*noise(x*.58,k+3);
+}
+float3 srgbToLinear(float3 col) {
+    col = saturate(col);
+    return lerp(col/12.92, pow((col+.055)/1.055, 2.4), step(.04045, col));
+}
+
+// 0x4C: Upgraded 60 FPS Crimson Dusk Skyline for the bottom toolbar
+float3 landscape(float2 px, float2 size, float time, float activity) {
+    float2 p = floor(px);
+    float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float2 sun = float2(round(dim.x * .63), round(dim.y * .40));
+    float2 d = p - sun;
+    float r = max(4.0, round(dim.y * .33));
+    float dist = length(d);
+    float3 night = float3(.052, .056, .078);
+    float pulse = 1.0 + .16 * activity + .05 * sin(time * 1.7);
+    float glow = exp2(-length(d * float2(.34, 1.0)) / r) * pulse;
+    float3 c = night + float3(.82, .11, .24) * glow + float3(.18, .035, .10) * uv.y;
+
+    // Sparse stars twinkle smoothly at 60 Hz; comet glides across sky
+    float spark = hash(p);
+    if (spark > .989 && uv.y < .56)
+        c += float3(1.0, .76, .74) * (.32 + .38 * sin(time * 2.4 + spark * 5100.0));
+
+    float cometT = fmod(time * .85, 8.5);
+    float2 cometHead = float2(dim.x * .88 - 22.0 * cometT, 1.5 + 1.8 * cometT);
+    float2 streak = px - cometHead;
+    if (streak.x >= 0.0 && streak.x < 18.0 && abs(streak.y + streak.x * .11) < 1.05) {
+        float tail = (1.0 - streak.x / 18.0);
+        c += float3(1.0, .78, .62) * (tail * tail) * saturate(1.0 - uv.y * 1.8);
+    }
+
+    // Synthwave sun with smooth scrolling scan slices
+    if (dist <= r) {
+        float sliceY = d.y + fmod(time * 1.6, 4.0);
+        if (d.y < 0.0 || fmod(abs(sliceY), 4.0) > floor(saturate(d.y / r) * 2.2)) {
+            c = lerp(float3(1.0, .76, .58), float3(1.0, .10, .34), saturate(.48 + .52 * d.y / r));
+        }
+    }
+
+    // Smooth parallax drifting dusk cloud bands
+    float cloudX = floor((px.x + time * 4.5) / 14.0);
+    float cloud = hash(float2(cloudX, p.y));
+    if (cloud > .948 && uv.y > .20 && uv.y < .66)
+        c = lerp(c, float3(1.0, .34, .46), .24);
+
+    // Mountain valley + rim-lit ridges + conifer silhouettes
+    float valley = saturate(1.0 - abs(d.x) / (.20 * dim.x));
+    float farY = dim.y * (.64 + .22 * valley - .46 * ridge(p.x, 15.0));
+    if (p.y >= farY) {
+        float rim = saturate((ridge(p.x + 2.0, 15.0) - ridge(p.x - 2.0, 15.0)) * 5.0);
+        c = lerp(float3(.34, .10, .22), float3(.88, .20, .36), saturate(rim * 1.65) * exp2((farY - p.y) * .28));
+    }
+    if (uv.y > .80 + .16 * valley - .40 * ridge(p.x + 61.0, 23.0))
+        c = float3(.21, .083, .17) + .08 * glow;
+    float baseY = dim.y * (.91 + .14 * valley - .29 * ridge(p.x, 4.0));
+    if (p.y > baseY) c = float3(.115, .071, .13);
+
+    float treeX = floor(p.x / 6.0);
+    float h = dim.y * (.065 + .21 * hash(float2(treeX, 1.0))) * (1.0 - .8 * valley);
+    float ground = dim.y * (.98 + .07 * valley - .19 * noise(treeX * .09, 32.0));
+    float t = (p.y - ground + h) / max(h, .001);
+    if (p.y >= ground || (t >= 0.0 && abs(fmod(p.x, 6.0) - 3.0) < .6 + t * 2.9 - frac(t * 3.0) * .9))
+        c = night;
+
+    float fade = smoothstep(0.0, .10, uv.x) * (1.0 - smoothstep(.86, 1.0, uv.x));
+    float scan = .975 + .025 * cos(px.y * 3.14159265 + .47);
+    return lerp(float3(21.0, 22.0, 29.0) / 255.0, saturate(c * scan), fade);
+}
+
+// 0x4D: 2px Crimson Plasma Horizon Bar between tab bar and TUI viewport
+float4 horizonBar(float2 uv, float time, float activity, float tabFlash, float pointerX, float motion) {
+    float t = time * motion;
+    float w1 = .5 + .5 * sin(uv.x * 9.0 - t * 2.6);
+    float w2 = .5 + .5 * sin(uv.x * 19.0 + t * 3.9 + 1.4);
+    float wave = w1 * .65 + w2 * .35;
+
+    // Traveling crimson comet pulse along the top edge
+    float beamPos = frac(t * .18);
+    float beamDist = min(abs(uv.x - beamPos), 1.0 - abs(uv.x - beamPos));
+    float comet = exp(-beamDist * 18.0) * (.45 + .55 * activity) * motion;
+
+    // Subtle pointer-reactive specular highlight
+    float cursorGlow = exp(-abs(uv.x - pointerX) * 14.0) * .32;
+
+    // Tab-switch outward flash surge
+    float flashSweep = exp(-abs(uv.x - (1.0 - tabFlash)) * 7.0) * tabFlash;
+
+    float3 baseCol = float3(.15, .16, .22);
+    float3 crimson = float3(.86, .12, .24);
+    float3 rose    = float3(1.0, .48, .58);
+    float3 hot     = float3(1.0, .82, .86);
+
+    float energy = saturate(.26 + .32 * wave + .42 * activity + .55 * comet + cursorGlow + .75 * flashSweep);
+    float3 col = lerp(baseCol, crimson, saturate(energy * 1.15));
+    col = lerp(col, rose, saturate((comet + activity * .5 + cursorGlow) * .85));
+    col = lerp(col, hot, saturate(flashSweep * .85 + comet * activity * .6));
+    return float4(srgbToLinear(col), 1.0);
+}
+
+// 0x4E: Translucent TUI Atmospheric Pixel Shader (Band 1 premultiplied-alpha overlay over TUI)
+float4 tuiOverlay(float2 px, float2 size, float time, float activity, float tabFlash, float pointerX, float motion) {
+    float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float t = time * motion;
+
+    // 1. Soft modern corner vignette & breathing crimson edge aurora (center stays 100% crystal clear)
+    float2 centered = uv - float2(.5, .5);
+    float edgeR = length(centered * float2(1.42, 1.55));
+    float vig = smoothstep(.56, 1.10, edgeR);
+    float vigA = vig * .09;
+
+    // Breathing top & bottom rim glow (amplified when agent/shell is streaming)
+    float topEdge = exp(-px.y / 34.0);
+    float botEdge = exp(-(dim.y - px.y) / 28.0);
+    float sideEdge = exp(-min(px.x, dim.x - px.x) / 22.0);
+    float breath = .55 + .45 * sin(t * 1.8 + uv.x * 3.6);
+    float auroraAmt = (topEdge * (.038 + .055 * activity) + botEdge * (.025 + .045 * activity) + sideEdge * .020 * activity) * breath;
+    float3 auroraCol = lerp(float3(.88, .12, .26), float3(.56, .24, .92), .30 + .35 * sin(uv.x * 3.14159 + t * .9));
+
+    // Top-edge pointer specular highlight (subtle reflection under tab bar)
+    float ptrGlow = exp(-px.y / 22.0) * exp(-abs(uv.x - pointerX) * 9.0) * .042 * motion;
+
+    // 2. Crisp tab-switch specular sweep wipe (decays smoothly in ~360ms)
+    float sweepX = 1.0 - tabFlash;
+    float diag = uv.x + (uv.y - .5) * .12;
+    float sweep = exp(-abs(diag - sweepX) * 14.0) * tabFlash * .18;
+    float3 sweepCol = float3(1.0, .42, .54);
+
+    // Combine additive light layers + subtle edge vignette in premultiplied linear space
+    float3 lightRgb = auroraCol * auroraAmt + float3(1.0, .34, .46) * ptrGlow + sweepCol * sweep;
+    float lightA = saturate(auroraAmt + ptrGlow + sweep);
+    float darkA = saturate(vigA);
+
+    float3 linearLight = srgbToLinear(saturate(lightRgb / max(lightA, .001))) * lightA;
+    float3 darkTint = srgbToLinear(float3(.025, .020, .040)) * darkA;
+    float totalA = saturate(darkA + lightA);
+    float3 outPremul = darkTint * (1.0 - lightA) + linearLight;
+    return float4(outPremul, totalA);
+}
+
+// 0x4F: 2px Vertical Split-Pane Energy Divider
+float4 splitBeam(float2 uv, float time, float activity, float motion) {
+    float t = time * motion;
+    float pulse = .5 + .5 * sin(uv.y * 8.0 - t * 2.8);
+    float3 baseCol = float3(.15, .17, .23);
+    float3 glowCol = float3(.88, .15, .30);
+    float3 hiCol   = float3(1.0, .54, .64);
+    float k = saturate(.18 + .25 * pulse + .45 * activity);
+    float3 col = lerp(baseCol, glowCol, k);
+    col = lerp(col, hiCol, saturate(pulse * activity * .65));
+    return float4(srgbToLinear(col), 1.0);
+}
+
+struct Varying {
+    float4 pos:SV_Position;
+    float2 pt:TEXCOORD0;
+    float4 ink:COLOR0;
+    nointerpolation uint id:TEXCOORD1;
+};
+float4 decode(uint2 color) {
+    return float4(f16tof32(color.x),f16tof32(color.x>>16),f16tof32(color.y),f16tof32(color.y>>16));
+}
+Varying tri_vs(uint v:SV_VertexID,uint instance:SV_InstanceID) {
+    Varying o;
+    o.id=base+instance;
+    Triangle t=triangles[o.id];
+    uint tag = t.meta.y & 0xff000000u;
+    if (tag == 0x4c000000u || tag == 0x4d000000u || tag == 0x4e000000u || tag == 0x4f000000u) {
+        float2 uv = float2(v==1||v==3||v==4, v==2||v==4||v==5);
+        o.pt = lerp(t.a, float2(t.b.x, t.c.y), uv);
+        o.ink = 0;
+    } else {
+        o.pt = v==1?t.b:v==2?t.c:t.a;
+        o.ink = decode(v==1?t.cb:v==2?t.cc:t.ca);
+    }
+    o.pos = float4(o.pt / viewport * float2(2,-2) + float2(-1,1), 0, 1);
+    return o;
+}
+float4 tri_fs(Varying i):SV_Target0 {
+    Triangle t = triangles[i.id];
+    if (t.meta.x < clipCount) {
+        float4 box = scissors[t.meta.x].rect;
+        if (any(box != 0) && (any(i.pt < box.xy) || any(i.pt >= box.xy + box.zw))) discard;
+    }
+    uint tag = t.meta.y & 0xff000000u;
+    if (tag != 0x4c000000u && tag != 0x4d000000u && tag != 0x4e000000u && tag != 0x4f000000u) {
+        return i.ink;
+    }
+    float2 size = max(float2(t.b.x, t.c.y) - t.a, float2(1.0, 1.0));
+    float2 localPt = i.pt - t.a;
+    float2 uv = saturate(localPt / size);
+
+    float4 p0 = decode(t.ca);
+    float4 p1 = decode(t.cb);
+    float time = p0.y * 8.0 + p0.x * 8.0;
+    float activity = saturate(p0.z);
+    float tabFlash = saturate(p1.x);
+    float pointerX = saturate(p1.y);
+    float motion = saturate(p1.z);
+
+    if (tag == 0x4c000000u) {
+        float3 col = saturate(landscape(localPt, size, time, activity));
+        return float4(srgbToLinear(col), 1.0);
+    }
+    if (tag == 0x4d000000u) {
+        return horizonBar(uv, time, activity, tabFlash, pointerX, motion);
+    }
+    if (tag == 0x4e000000u) {
+        return tuiOverlay(localPt, size, time, activity, tabFlash, pointerX, motion);
+    }
+    return splitBeam(uv, time, activity, motion);
+}
+"#

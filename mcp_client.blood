@@ -373,7 +373,7 @@ pub fn extract_jsonrpc_response_by_id(raw: str, target_id: u64) -> Option<str> {
         buf.push_str(candidate)
         let cur = std.json.Cursor.new(buf.view_of())
         let id = cur.u64_or("id", 0) ?? 0
-        if id == target_id {
+        if id == target_id && (try cur.raw()) is .Ok(_) {
             return .Some(candidate)
         }
     }
@@ -384,11 +384,18 @@ pub fn extract_jsonrpc_response_by_id(raw: str, target_id: u64) -> Option<str> {
         buf.push_str(trimmed)
         let cur = std.json.Cursor.new(buf.view_of())
         let id = cur.u64_or("id", 0) ?? 0
-        if id == target_id {
+        if id == target_id && (try cur.raw()) is .Ok(_) {
             return .Some(trimmed)
         }
     }
     .None
+}
+
+test "MCP never accepts a partial stdio frame even after seeing its ID" {
+    let prefix = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"first"}"#
+    assert extract_jsonrpc_response_by_id(prefix, 2) is .None
+    let whole = "${prefix}]}}"
+    assert extract_jsonrpc_response_by_id(whole, 2) is .Some(_)
 }
 
 /// Parses a `tools/list` JSON-RPC response into typed `Vec<McpToolDef>`.
@@ -501,6 +508,230 @@ pub fn parse_mcp_tools_call_response(resp_json: str) -> (bool, str) {
 // ---------------------------------------------------------------------------
 // Stdio & HTTP MCP Transports
 // ---------------------------------------------------------------------------
+
+/// Pops and returns the JSON-RPC response matching `target_id` from a streaming stdio buffer,
+/// discarding consumed preceding lines (such as server notifications) while preserving any
+/// trailing bytes belonging to subsequent frames.
+pub fn pop_jsonrpc_response_by_id(mut accum: std.bytes.Bytes, target_id: u64) -> Option<str> {
+    let raw = accum.to_str() ?? ""
+    if raw.is_empty() { return .None }
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let rest_v: view str = raw[pos..]
+        let line_end: u64 = raw.len()
+        let next_pos: u64 = raw.len()
+        if (try rest_v.find("\n")) is .Ok(rel_nl) {
+            line_end = pos + rel_nl
+            next_pos = line_end + 1u64
+        }
+        let line_v: view str = raw[pos..line_end]
+        let t = line_v.to_owned().trim()
+        if !t.is_empty() {
+            let candidate = if t.starts_with("data:") {
+                let rv: view str = t[5..]
+                rv.to_owned().trim()
+            } else {
+                t
+            }
+            if candidate.starts_with("{") {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(candidate)
+                let cur = std.json.Cursor.new(buf.view_of())
+                let id = cur.u64_or("id", 0) ?? 0
+                if id == target_id && (try cur.raw()) is .Ok(_) {
+                    let tail = if next_pos < raw.len() {
+                        let tv: view str = raw[next_pos..]
+                        tv.to_owned()
+                    } else {
+                        ""
+                    }
+                    accum.clear()
+                    if !tail.is_empty() { accum.push_str(tail) }
+                    return .Some(candidate)
+                }
+            }
+        }
+        pos = next_pos
+    }
+    .None
+}
+
+/// True when `list_roblox_studios` returned an empty studio list while Studio's proxy handshake is still settling.
+pub fn mcp_studio_list_empty(body: str) -> bool {
+    let t = body.trim()
+    t == "{\"studios\":[]}" || t.contains("\"studios\":[]") || t.contains("ROBLOX_STUDIO_NOT_FOUND")
+}
+
+/// One live, initialized stdio MCP child process reused across multiple calls in a Code Mode run.
+pub struct McpLiveStdio {
+    pub key: str
+    pub server_name: str
+    pub child: std.sys.IoChild
+    pub next_id: u64
+    pub accum: std.bytes.Bytes
+}
+
+/// Pool of persistent stdio MCP child sessions owned by a Code Mode bridge.
+pub struct McpStdioPool {
+    pub sessions: Vec<McpLiveStdio>
+}
+
+pub fn McpStdioPool.new() -> McpStdioPool {
+    McpStdioPool { sessions: [] }
+}
+
+pub fn McpStdioPool.close_all(move pool: McpStdioPool) needs { std.sys.Process } {
+    let McpStdioPool { sessions } = move pool
+    for sess in move sessions {
+        let McpLiveStdio { child, .. } = move sess
+        child.abort()
+    }
+}
+
+priv fn mcp_live_stdio_wait(
+    mut sess: McpLiveStdio,
+    target_id: u64,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Clock } {
+    if pop_jsonrpc_response_by_id(mut sess.accum, target_id) is .Some(already) {
+        return .Ok(already)
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline_ns {
+        let chunk = std.bytes.Bytes.new()
+        let got = try {
+            sess.child.read_stdout_within(mut chunk, 200_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.TimedOut || kind is std.sys.IoKind.WouldBlock {
+                    0u64
+                } else {
+                    break
+                }
+            }
+        }
+        if got > 0u64 {
+            sess.accum.push_bytes(chunk.view_of())
+            if pop_jsonrpc_response_by_id(mut sess.accum, target_id) is .Some(resp) {
+                return .Ok(resp)
+            }
+        } else {
+            if (try sess.child.try_wait()) is .Ok(.Some(_)) {
+                break
+            }
+        }
+    }
+    let err_tail = std.bytes.Bytes.new()
+    try {
+        let _ = sess.child.read_stderr_within(mut err_tail, 50_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => { err_tail.push_str("") }
+    }
+    let err_s = (err_tail.to_str() ?? "").trim()
+    if err_s.is_empty() {
+        .Err("MCP server '${sess.server_name}' timed out waiting for JSON-RPC response id=$target_id")
+    } else {
+        .Err("MCP server '${sess.server_name}' failed: $err_s")
+    }
+}
+
+priv fn mcp_live_stdio_send_req(
+    mut sess: McpLiveStdio,
+    req_json: str,
+    target_id: u64,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Clock } {
+    let pbuf = std.bytes.Bytes.new()
+    pbuf.push_str("${req_json}\n")
+    try {
+        sess.child.write_all(pbuf.view_of())?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed writing MCP stdin ('$path'): $kind")
+    }
+    mcp_live_stdio_wait(mut sess, target_id, timeout_ms)
+}
+
+priv fn mcp_pool_find_session(pool: McpStdioPool, key: str) -> Option<u64> {
+    for i in 0..pool.sessions.len() {
+        if pool.sessions[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mcp_pool_get_or_spawn(
+    mut pool: McpStdioPool,
+    key: str,
+    srv: McpServerConfig,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+    timeout_ms: u64,
+) -> Result<(u64, bool), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if mcp_pool_find_session(pool, key) is .Some(existing) {
+        if (try pool.sessions[existing].child.try_wait()) is .Ok(.None) {
+            return .Ok((existing, false))
+        }
+        if (try pool.sessions.remove(existing)) is .Ok(dead) {
+            let McpLiveStdio { child, .. } = move dead
+            child.abort()
+        }
+    }
+
+    let sh_state = ShellState.new_host(workspace)
+    sh_state.base_env = base_env.clone()
+    let extra: Vec<ShellEnvVar> = []
+    for kv in srv.env {
+        extra.push(ShellEnvVar {
+            key: kv.key.clone(),
+            value: expand_config_env_refs(kv.value, base_env),
+        })
+    }
+    let argv: Vec<str> = [srv.command.clone()]
+    for a in srv.args {
+        argv.push(expand_config_env_refs(a, base_env))
+    }
+    // Persistent stdio servers stay alive for the entire Code Mode bridge run (no per-call process timeout).
+    let cmd = build_external_command(sh_state, extra, argv, 0u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to spawn MCP server '${srv.name}' ('$path'): $kind")
+    }
+
+    let sess = McpLiveStdio {
+        key: key.clone(),
+        server_name: srv.name.clone(),
+        child,
+        next_id: 2u64,
+        accum: std.bytes.Bytes.new(),
+    }
+    let init_timeout = if timeout_ms < 15_000u64 { timeout_ms } else { 15_000u64 }
+    match mcp_live_stdio_send_req(mut sess, mcp_build_initialize_req(1), 1u64, init_timeout) {
+        .Ok(_) => ()
+        .Err(err) => {
+            sess.child.abort()
+            return .Err(err)
+        }
+    }
+    let notif = std.bytes.Bytes.new()
+    notif.push_str("${mcp_build_initialized_notif()}\n")
+    try {
+        sess.child.write_all(notif.view_of())?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            sess.child.abort()
+            return .Err("Failed writing MCP initialized notification ('$path'): $kind")
+        }
+    }
+    let idx = pool.sessions.len()
+    pool.sessions.push(move sess)
+    .Ok((idx, true))
+}
 
 priv fn mcp_stdio_exchange(
     srv: McpServerConfig,
@@ -719,17 +950,32 @@ pub fn mcp_sync_all_servers(
     (all_tools, logs)
 }
 
-/// Executes one MCP tool call over stdio or HTTP JSON-RPC 2.0 on behalf of Crimson Code Mode.
-pub fn mcp_call_tool(
+/// Execution-mode flags for an MCP tool call. Grouped into one struct so adjacent
+/// booleans (`read_only` vs `mode_aware`) cannot be transposed at call sites.
+@derive(Copy)
+pub struct McpCallFlags {
+    /// Block tool names that do not look read-only when the adapter is not mode-aware.
+    pub read_only: bool = false
+    /// Scoped/mode-aware adapter: receives CRIMSON_MCP_MODE and per-mode sessions.
+    pub mode_aware: bool = false
+}
+
+/// Executes one MCP tool call reusing persistent stdio child sessions in `pool`.
+/// Keeps native proxies like Roblox `StudioMCP.exe` alive across calls in a Code Mode run and
+/// automatically waits briefly for Studio's WebSocket registration on a fresh `list_roblox_studios`.
+pub fn mcp_call_tool_pooled(
+    mut pool: McpStdioPool,
     servers: Vec<McpServerConfig>,
     server_name: str,
     tool_name: str,
     args_json: str,
     base_env: Vec<ShellEnvVar>,
     workspace: str,
-    read_only: bool,
+    flags: McpCallFlags,
 ) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
-    if read_only {
+    let read_only = flags.read_only
+    let mode_aware = flags.mode_aware
+    if read_only && !mode_aware {
         let low = std.text.ascii_lower_str(tool_name)
         let looks_read = low.starts_with("get_") || low.starts_with("list_") || low.starts_with("read_") || low.starts_with("search_") || low.starts_with("find_") || low.starts_with("query_") || low.starts_with("describe_") || low.starts_with("inspect_") || low.starts_with("show_") || low.starts_with("fetch_")
         if !looks_read {
@@ -765,27 +1011,107 @@ pub fn mcp_call_tool(
         }
     }
 
-    let req_json = mcp_build_tools_call_req(3, tool_name, args_json)
-    let raw_resp = if !srv.url.is_empty() {
-        mcp_http_exchange(srv, base_env, req_json, 3)
-    } else {
-        mcp_stdio_exchange(srv, base_env, workspace, req_json, 3, 30_000)
+    if mode_aware {
+        if !srv.url.is_empty() {
+            return ToolOutput { ok: false, summary: "stdio required", body: "Scoped MCP actions require a mode-aware stdio adapter." }
+        }
+        srv.env.push(ShellEnvVar { key: "CRIMSON_MCP_MODE", value: if read_only { "plan" } else { "build" } })
     }
-    match raw_resp {
-        .Err(err) => ToolOutput {
+
+    if !srv.url.is_empty() {
+        let req_json = mcp_build_tools_call_req(3, tool_name, args_json)
+        return match mcp_http_exchange(srv, base_env, req_json, 3) {
+            .Err(err) => ToolOutput {
+                ok: false,
+                summary: "mcp:$server_name.$tool_name error",
+                body: err,
+            }
+            .Ok(resp_json) => {
+                let (ok, body) = parse_mcp_tools_call_response(resp_json)
+                ToolOutput {
+                    ok,
+                    summary: if ok { "mcp:$server_name.$tool_name ok" } else { "mcp:$server_name.$tool_name failed" },
+                    body: trunc_output(body, 20_000),
+                }
+            }
+        }
+    }
+
+    let timeout_ms: u64 = if mode_aware { 130_000u64 } else { 30_000u64 }
+    let sess_key = if mode_aware {
+        "${target_low}:${if read_only { "plan" } else { "build" }}"
+    } else {
+        target_low
+    }
+    let (idx, freshly_spawned) = match mcp_pool_get_or_spawn(mut pool, sess_key, srv, base_env, workspace, timeout_ms) {
+        .Ok(pair) => pair
+        .Err(err) => return ToolOutput {
             ok: false,
             summary: "mcp:$server_name.$tool_name error",
             body: err,
         }
-        .Ok(resp_json) => {
-            let (ok, body) = parse_mcp_tools_call_response(resp_json)
-            ToolOutput {
-                ok,
-                summary: if ok { "mcp:$server_name.$tool_name ok" } else { "mcp:$server_name.$tool_name failed" },
-                body: trunc_output(body, 20_000),
+    }
+
+    let req_id = pool.sessions[idx].next_id
+    pool.sessions[idx].next_id += 1u64
+    let req_json = mcp_build_tools_call_req(req_id, tool_name, args_json)
+    let first_resp = match mcp_live_stdio_send_req(mut pool.sessions[idx], req_json, req_id, timeout_ms) {
+        .Ok(r) => r
+        .Err(err) => {
+            if (try pool.sessions.remove(idx)) is .Ok(dead) {
+                let McpLiveStdio { child, .. } = move dead
+                child.abort()
+            }
+            return ToolOutput {
+                ok: false,
+                summary: "mcp:$server_name.$tool_name error",
+                body: err,
             }
         }
     }
+
+    let (ok, body) = parse_mcp_tools_call_response(first_resp)
+    // Native Roblox StudioMCP.exe takes ~1-10s on first spawn for open Studio instances to register
+    // over its local WebSocket proxy. Poll the same live session until Studio appears.
+    if freshly_spawned && ok && tool_name == "list_roblox_studios" && mcp_studio_list_empty(body) {
+        let wait_deadline = std.sys.Clock.now() + 12_000_000_000u64
+        while std.sys.Clock.now() < wait_deadline {
+            std.sys.Clock.sleep(std.time.millis(500i64))
+            let poll_id = pool.sessions[idx].next_id
+            pool.sessions[idx].next_id += 1u64
+            let poll_req = mcp_build_tools_call_req(poll_id, tool_name, args_json)
+            match mcp_live_stdio_send_req(mut pool.sessions[idx], poll_req, poll_id, 5_000u64) {
+                .Ok(poll_resp) => {
+                    let (pok, pbody) = parse_mcp_tools_call_response(poll_resp)
+                    ok = pok
+                    body = pbody
+                    if !pok || !mcp_studio_list_empty(body) { break }
+                }
+                .Err(_) => break
+            }
+        }
+    }
+
+    ToolOutput {
+        ok,
+        summary: if ok { "mcp:$server_name.$tool_name ok" } else { "mcp:$server_name.$tool_name failed" },
+        body: trunc_output(body, 20_000),
+    }
+}
+
+/// Executes one standalone MCP tool call over stdio or HTTP JSON-RPC 2.0 on behalf of Crimson Code Mode.
+pub fn mcp_call_tool(
+    servers: Vec<McpServerConfig>,
+    server_name: str,
+    tool_name: str,
+    args_json: str,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+    flags: McpCallFlags,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let tmp_pool = McpStdioPool.new()
+    defer McpStdioPool.close_all(move tmp_pool)
+    mcp_call_tool_pooled(mut tmp_pool, servers, server_name, tool_name, args_json, base_env, workspace, flags)
 }
 
 test "mcp config catalog and jsonrpc schema parsing roundtrip" {
@@ -829,4 +1155,24 @@ test "mcp config catalog and jsonrpc schema parsing roundtrip" {
         assert ok
         assert body == "issue #42: Code Mode"
     }
+}
+
+test "pop_jsonrpc_response_by_id preserves subsequent frames and detects empty studio lists" {
+    let accum = std.bytes.Bytes.new()
+    accum.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+    accum.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"studios\\\":[]}\"}]}}\n")
+    accum.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n")
+
+    let r2 = pop_jsonrpc_response_by_id(mut accum, 2) ?? ""
+    assert r2.contains("\"id\":2")
+    let (ok2, body2) = parse_mcp_tools_call_response(r2)
+    assert ok2
+    assert mcp_studio_list_empty(body2)
+
+    let r3 = pop_jsonrpc_response_by_id(mut accum, 3) ?? ""
+    assert r3.contains("\"id\":3")
+    let (ok3, body3) = parse_mcp_tools_call_response(r3)
+    assert ok3 && body3 == "ok"
+    assert !mcp_studio_list_empty("{\"studios\":[{\"id\":\"abc\"}]}")
+    assert accum.is_empty()
 }

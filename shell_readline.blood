@@ -126,11 +126,11 @@ priv fn all_builtin_command_names() -> Vec<str> {
         "alias", "basename", "cat", "cd", "clear", "cls", "cols", "copy", "cp", "curl",
         "date", "del", "dir", "dirname", "du", "echo", "env", "exit", "export", "false",
         "fetch", "find", "for", "gc", "gci", "gcm", "gl", "grep", "hash", "head", "help",
-        "history", "host", "if", "irm", "iwr", "json", "kill", "ls", "md", "mkdir", "move",
+        "history", "host", "if", "irm", "iwr", "json", "kill", "linux", "linuxpath", "ls", "md", "mkdir", "move",
         "mv", "open", "path", "printf", "ps", "pwd", "quit", "realpath", "replace", "ri",
         "rm", "seq", "set", "sha1", "sha256", "sleep", "sls", "sort", "source", "start",
         "stat", "sysinfo", "tail", "tee", "test", "time", "touch", "tr", "tree", "true",
-        "type", "unalias", "uname", "uniq", "unset", "wc", "where", "which", "while", "xargs",
+        "type", "unalias", "uname", "uniq", "unset", "wc", "where", "which", "while", "win", "winpath", "xargs",
     ]
 }
 

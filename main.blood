@@ -592,8 +592,19 @@ priv fn run_tui_with_db(mut state: AppState) -> u8 needs {
     state.detected_clis = detect_installed_clis(state.shell.base_env)
     init_app_sessions(mut state)
 
-    let config = tui.RunConfig { title: "crimson", alt_screen: true, mouse: true }
-    let rt = tui.Runtime.new<AppMsg>(120, 34, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    // 80ms (~12.5 Hz) animation tick drives smooth spinners, ember shimmers, and elapsed timers;
+    // retained grid diffing emits only changed cells.
+    let config = tui.RunConfig { title: "crimson", alt_screen: true, mouse: true, tick_ms: 80u64 }
+    // The GPU desktop hosts this TUI in its own ConPTY + VT renderer (full 24-bit color)
+    // but the GUI process usually launches without TERM/COLORTERM, which can downgrade
+    // caps to the mono/16-color fallback. Force truecolor only for the embedded host;
+    // a real external terminal keeps its own detected capabilities.
+    let term_caps = if state.cfg.desktop_hosted {
+        terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    } else {
+        terminal.caps_from_env()
+    }
+    let rt = tui.Runtime.new<AppMsg>(120, 34, ui.tokens.Theme.Dark, term_caps, config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let waker = wake.waker()
@@ -617,11 +628,39 @@ priv fn run_tui_with_db(mut state: AppState) -> u8 needs {
             agent_worker_loop(job_ch, tx_ch, approval_ch, steer_ch, worker_cancel, waker)
         }
 
+        // Auto-reload watcher: polls the harness resource files and emits the normal
+        // /reload event when skills, prompts, hooks, extensions, models or themes change.
+        let watch_ws = state.cfg.workspace.clone()
+        let watch_waker = wake.waker()
+        let watch_stop = Shared.new_atomic<u64>(0u64)
+        defer Shared.release_atomic(move watch_stop)
+        let watcher = fork {
+            let stop = watch_stop.share()
+            defer Shared.release_atomic(move stop)
+            let last_fp = harness_fingerprint(watch_ws)
+            loop {
+                std.sys.Clock.sleep(std.time.millis(1200i64))
+                if Shared.with(stop, { a => a.load(.SeqCst) }) != 0u64 { break }
+                let fp = harness_fingerprint(watch_ws)
+                if fp != last_fp {
+                    last_fp = fp
+                    let _ = tx_ch.send(.ReloadHarness)
+                    let _ = watch_waker.wake()
+                }
+            }
+        }
+
         // Guided OpenCode-first Onboarding Wizard on first run (never hijack browser with OAuth before setup!)
         if should_show_onboarding(state.cfg) {
             state.show_onboarding = true
             state.onboarding_step = 0u8
             state.notice = "Welcome! Step 1: Set up with OpenCode, then switch across Antigravity, Muse, or ChatGPT anytime."
+        } else if state.cfg.provider == .CliOpenCode {
+            state.opencode_warm_status = "warming..."
+            let _ = job_ch.send(.WarmupOpenCode {
+                workspace: state.cfg.workspace.clone(),
+                base_env: state.shell.base_env.clone(),
+            })
         } else if should_auto_oauth(state.cfg) is .Some(auto_prov) {
             let resolved = resolve_oauth_provider(OAuthLookup {
                 provider: auto_prov.clone(),
@@ -665,7 +704,7 @@ priv fn run_tui_with_db(mut state: AppState) -> u8 needs {
             config,
             wake,
             tx_ch,
-            { s, mut v => draw_app(s, mut v) },
+            { mut s, mut v => draw_app(mut s, mut v) },
             { mut s, move msg => handle_app_msg(
                 mut s,
                 move msg,
@@ -695,6 +734,8 @@ priv fn run_tui_with_db(mut state: AppState) -> u8 needs {
         std.sync.Channel.close(steer_ch)
         std.sync.Channel.close(job_ch)
         std.tasks.Task.join_ok(move worker)
+        Shared.with(watch_stop, { a => a.store(1u64, .SeqCst) })
+        std.tasks.Task.join_ok(move watcher)
     }
 
     if status == 0 { 0u8 } else { 1u8 }
@@ -707,6 +748,7 @@ pub fn main() -> u8 {
         std.os.ExitCleanup,
         std.tasks.PoolTasks,
         ui.WindowHost,
+        WinChrome,
         pty.PtySys,
         terminal.HostSys,
         terminal.TermWakeSys,
@@ -721,6 +763,9 @@ pub fn main() -> u8 {
         let cfg = load_config_from_env()
         let raw_args = std.os.args()
         let action = apply_cli_args(mut cfg, raw_args)
+        if !(action is .RunDesktop) && !(action is .RunShellDesktop) {
+            let _ = WinChrome.attach_console(0u32)
+        }
         match action {
             .ShowHelp => {
                 print_out("${help_text()}\n")
@@ -732,6 +777,9 @@ pub fn main() -> u8 {
             }
             .RunDesktop => {
                 return run_crimson_desktop(cfg.workspace, raw_args, false)
+            }
+            .RunShellDesktop => {
+                return run_crimson_desktop(cfg.workspace, [], true)
             }
             .PrintMode { prompt } => {
                 return run_print_or_json_mode(mut cfg, prompt, false)

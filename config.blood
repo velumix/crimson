@@ -37,10 +37,15 @@ pub struct Config {
     pub mcp_config_path: str = ".crimson/mcp.json"
     pub codemode_dir: str = ".crimson/codemode"
     pub mode: AgentMode = .Build
+    /// Restrict explicit BUILD calls to one trusted, mode-aware stdio adapter.
+    pub mcp_actions: str = ""
     pub auto_approve: bool = true
     pub auto_login: bool = true
     pub explicit_local: bool = false
     pub onboarded: bool = false
+    /// Runtime-only: true when config.json explicitly named a provider. Not serialized;
+    /// prevents first-run env-key auto-detection from overriding a saved provider choice.
+    pub provider_explicit: bool = false
     pub enabled_clis: Vec<str> = []
     pub thinking_level: ThinkingLevel = .Medium
     pub theme_name: str = "crimson"
@@ -48,6 +53,7 @@ pub struct Config {
     pub expand_tools: bool = false
     pub use_host_shell: bool = false
     pub code_mode: bool = true
+    pub desktop_hosted: bool = false
     pub max_tool_turns: u64 = 16
 }
 
@@ -207,6 +213,7 @@ pub fn load_saved_config(mut cfg: Config) needs { std.sys.Fs } {
     let prov = root.str_or("provider", "") ?? ""
     if parse_provider(prov) is .Some(p) {
         cfg.provider = p
+        cfg.provider_explicit = true
     }
     let url = root.str_or("base_url", "") ?? ""
     if !url.is_empty() { cfg.base_url = url }
@@ -301,24 +308,26 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
     let env_provider = std.sys.Env.var("CRIMSON_PROVIDER") ?? ""
     let env_base = std.sys.Env.var("CRIMSON_BASE_URL") ?? ""
     let env_model = std.sys.Env.var("CRIMSON_MODEL") ?? ""
-    let env_key = std.sys.Env.var("CRIMSON_API_KEY") ?? ""
     let anthropic_key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
     let gemini_key = std.sys.Env.var("GEMINI_API_KEY") ?? ""
     let openai_key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
     let openrouter_key = std.sys.Env.var("OPENROUTER_API_KEY") ?? ""
-    let xai_key = std.sys.Env.var("XAI_API_KEY") ?? ""
-    let groq_key = std.sys.Env.var("GROQ_API_KEY") ?? ""
 
     if !env_provider.is_empty() {
         let _ = apply_provider_preset(mut cfg, env_provider)
-    } else if !anthropic_key.is_empty() && gemini_key.is_empty() && openai_key.is_empty() && openrouter_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
-        let _ = apply_provider_preset(mut cfg, "anthropic")
-    } else if !gemini_key.is_empty() && openai_key.is_empty() && openrouter_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
-        let _ = apply_provider_preset(mut cfg, "gemini")
-    } else if !openrouter_key.is_empty() && openai_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
-        let _ = apply_provider_preset(mut cfg, "openrouter")
-    } else if !openai_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
-        let _ = apply_provider_preset(mut cfg, "openai")
+    } else if !cfg.provider_explicit {
+        // First-run convenience: infer a cloud provider from exported keys only when the
+        // user has not already saved an explicit provider. A saved Ollama/local setup uses
+        // the same default localhost URL and must not be overridden by a stray cloud key.
+        if !anthropic_key.is_empty() && gemini_key.is_empty() && openai_key.is_empty() && openrouter_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+            let _ = apply_provider_preset(mut cfg, "anthropic")
+        } else if !gemini_key.is_empty() && openai_key.is_empty() && openrouter_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+            let _ = apply_provider_preset(mut cfg, "gemini")
+        } else if !openrouter_key.is_empty() && openai_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+            let _ = apply_provider_preset(mut cfg, "openrouter")
+        } else if !openai_key.is_empty() && cfg.base_url == "http://localhost:11434/v1" {
+            let _ = apply_provider_preset(mut cfg, "openai")
+        }
     }
 
     if !env_base.is_empty() {
@@ -328,51 +337,77 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
         cfg.model = env_model
     }
 
+    resolve_credentials(mut cfg)
+
+    cfg
+}
+
+/// Resolves the active credential for `cfg.provider` / `cfg.base_url`: an explicit
+/// `CRIMSON_API_KEY`, then the matching provider environment key, then a saved OAuth/API
+/// profile from `.crimson/auth.json`. CLI providers own their login and receive no key.
+///
+/// Unlike startup-only loading, this also clears a credential left over from a previous
+/// provider so a runtime provider/model switch never sends the old provider's secret to a
+/// new endpoint. Safe to call after a UI provider or catalog-model switch.
+pub fn resolve_credentials(mut cfg: Config) needs { std.sys.Env, std.sys.Fs } {
+    let env_key = std.sys.Env.var("CRIMSON_API_KEY") ?? ""
+    let anthropic_key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
+    let gemini_key = std.sys.Env.var("GEMINI_API_KEY") ?? ""
+    let openai_key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
+    let openrouter_key = std.sys.Env.var("OPENROUTER_API_KEY") ?? ""
+    let xai_key = std.sys.Env.var("XAI_API_KEY") ?? ""
+    let groq_key = std.sys.Env.var("GROQ_API_KEY") ?? ""
+
     if !env_key.is_empty() {
         cfg.api_key = env_key
         cfg.auth_kind = .ApiKey
-    } else {
-        match cfg.provider {
-            .Anthropic => {
-                if !anthropic_key.is_empty() {
-                    cfg.api_key = anthropic_key
-                    cfg.auth_kind = .ApiKey
-                }
-            }
-            .Gemini => {
-                if !gemini_key.is_empty() {
-                    cfg.api_key = gemini_key
-                    cfg.auth_kind = .ApiKey
-                }
-            }
-            .OpenAiCompat => {
-                if cfg.base_url.contains("openrouter.ai") && !openrouter_key.is_empty() {
-                    cfg.api_key = openrouter_key
-                    cfg.auth_kind = .ApiKey
-                } else if cfg.base_url.contains("api.x.ai") && !xai_key.is_empty() {
-                    cfg.api_key = xai_key
-                    cfg.auth_kind = .ApiKey
-                } else if cfg.base_url.contains("api.groq.com") && !groq_key.is_empty() {
-                    cfg.api_key = groq_key
-                    cfg.auth_kind = .ApiKey
-                } else if !openai_key.is_empty() {
-                    cfg.api_key = openai_key
-                    cfg.auth_kind = .ApiKey
-                } else if !openrouter_key.is_empty() {
-                    cfg.api_key = openrouter_key
-                    cfg.auth_kind = .ApiKey
-                }
-            }
-            _ => ()
-        }
+        return
     }
 
-    // Load saved OAuth credentials from .crimson/auth.json when no explicit env API key is set
+    // No explicit key: drop any credential/profile left over from another provider.
+    cfg.api_key = ""
+    cfg.auth_profile = ""
+
+    match cfg.provider {
+        .Anthropic => {
+            if !anthropic_key.is_empty() {
+                cfg.api_key = anthropic_key
+                cfg.auth_kind = .ApiKey
+            }
+        }
+        .Gemini => {
+            if !gemini_key.is_empty() {
+                cfg.api_key = gemini_key
+                cfg.auth_kind = .ApiKey
+            }
+        }
+        .OpenAiCompat => {
+            if cfg.base_url.contains("openrouter.ai") && !openrouter_key.is_empty() {
+                cfg.api_key = openrouter_key
+                cfg.auth_kind = .ApiKey
+            } else if cfg.base_url.contains("api.x.ai") && !xai_key.is_empty() {
+                cfg.api_key = xai_key
+                cfg.auth_kind = .ApiKey
+            } else if cfg.base_url.contains("api.groq.com") && !groq_key.is_empty() {
+                cfg.api_key = groq_key
+                cfg.auth_kind = .ApiKey
+            } else if !openai_key.is_empty() {
+                cfg.api_key = openai_key
+                cfg.auth_kind = .ApiKey
+            } else if !openrouter_key.is_empty() {
+                cfg.api_key = openrouter_key
+                cfg.auth_kind = .ApiKey
+            }
+        }
+        _ => ()
+    }
+
+    // Saved OAuth / API-key profiles are the fallback for non-CLI providers.
     if cfg.api_key.is_empty() && !is_cli_provider(cfg.provider) {
         let saved_auth = load_auth_store(cfg.auth_path)
         if !saved_auth.is_empty() {
             let matched: Option<AuthProfile> = match cfg.provider {
-                .Gemini => find_auth_profile(saved_auth, "google")
+                .Gemini => find_auth_profile(saved_auth, "google"),
                 .OpenAiCompat => {
                     if cfg.base_url.contains("openrouter.ai") {
                         find_auth_profile(saved_auth, "openrouter")
@@ -389,8 +424,6 @@ pub fn load_config_from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
             }
         }
     }
-
-    cfg
 }
 
 /// Detects the active Git branch in `workspace` (or `""` if not a Git repo).
@@ -457,6 +490,7 @@ pub fn discover_workspace_context(workspace: str) -> str needs { std.sys.Fs } {
 @derive(Eq)
 pub enum CliAction {
     RunDesktop
+    RunShellDesktop
     RunTui
     PrintMode { prompt: str }
     JsonMode { prompt: str }
@@ -520,6 +554,10 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
                 cfg.mode = .Plan
             } else if args[j] == "--build" {
                 cfg.mode = .Build
+            } else if args[j] == "--mcp-actions" {
+                if j + 1 >= args.len() || args[j + 1].trim().is_empty() { cfg.mode = .Plan; break }
+                j += 1
+                cfg.mcp_actions = args[j].trim()
             } else if args[j] == "--workspace" && j + 1 < args.len() {
                 j += 1
                 cfg.workspace = args[j].clone()
@@ -577,6 +615,7 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
 
     let i: u64 = 0
     let want_tui = false
+    let want_shell_window = false
     let run_mode = ""
     let print_prompt = ""
     while i < args.len() {
@@ -587,6 +626,8 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
             return .ShowVersion
         } else if a == "--tui" {
             want_tui = true
+        } else if a == "--shell-window" {
+            want_shell_window = true
         } else if a == "--desktop" || a == "--window" {
             want_tui = false
         } else if (a == "-p" || a == "--print") && i + 1 < args.len() {
@@ -620,6 +661,8 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
             cfg.code_mode = true
         } else if a == "--classic-tools" {
             cfg.code_mode = false
+        } else if a == "--desktop-hosted" {
+            cfg.desktop_hosted = true
         } else if a == "--provider" && i + 1 < args.len() {
             i += 1
             let _ = apply_provider_preset(mut cfg, args[i])
@@ -643,6 +686,7 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
     if run_mode == "rpc" { return .RpcMode }
     if run_mode == "json" { return .JsonMode { prompt: print_prompt } }
     if run_mode == "print" || !print_prompt.is_empty() { return .PrintMode { prompt: print_prompt } }
+    if want_shell_window { return .RunShellDesktop }
     if want_tui { .RunTui } else { .RunDesktop }
 }
 
@@ -661,7 +705,8 @@ Usage:
   crimson sh [options] [-c "<command>" | script.sh]
   crimson -c "<command>"
   crimson codemode init | sync | sdk [filter] | run [-e "<code>" | <file.blood> | -]
-  crimson mcp-serve [--plan | --workspace DIR]  2-tool stdio MCP server (run_blood + sdk_docs)
+  crimson mcp-serve [--plan | --build] [--mcp-actions SERVER] [--workspace DIR]
+    --mcp-actions limits explicit build requests to a trusted stdio adapter enforcing CRIMSON_MCP_MODE
   crimson mcp list | sync | serve | add <name> <cmd> [args...] | add-url <name> <url> | remove <name>
   crimson auth login [openrouter|google|custom] [--client-id ID] [--client-secret SECRET]
   crimson auth status | refresh [provider] | logout [provider|all]
@@ -796,6 +841,7 @@ test "provider presets cli flags onboarding and config persistence work" {
         let loaded = Config {}
         load_saved_config(mut loaded)
         assert loaded.provider == .Gemini
+        assert loaded.provider_explicit
         assert loaded.model == "gemini-2.5-pro"
         assert loaded.mode == .Plan
         assert !loaded.auto_approve

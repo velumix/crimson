@@ -12,6 +12,7 @@ pub fn main() -> u8 {
         std.os.ExitCleanup,
         std.tasks.PoolTasks,
         ui.WindowHost,
+        crimson.WinChrome,
         pty.PtySys,
         terminal.HostSys,
         http.DnsLookup,

@@ -113,13 +113,14 @@ pub fn mcp_server_handle_message(
         if tool_name == "run_blood" {
             let code = ""
             let timeout_s: u64 = 60
-            let req_mode = cfg.mode
+            let req_mode = if cfg.mcp_actions.is_empty() { cfg.mode } else { AgentMode.Plan }
             if (try params.field("arguments")) is .Ok(ac) {
                 code = ac.str_or("code", "") ?? ""
                 timeout_s = ac.u64_or("timeout_sec", 60u64) ?? 60u64
                 let ms = std.text.ascii_lower_str(ac.str_or("mode", "") ?? "")
-                // Allow downgrading to read-only PLAN per call, never escalating a PLAN server to BUILD
-                if ms == "plan" {
+                if ms == "build" && cfg.mode == .Build {
+                    req_mode = .Build
+                } else if ms == "plan" {
                     req_mode = .Plan
                 }
             }
@@ -300,6 +301,7 @@ pub fn run_mcp_stdio_server(cfg: Config) -> u8 needs {
                     mut sh,
                     code,
                     t_sec,
+                    cfg.mcp_actions,
                 ) },
                 { => mcp_sync_all_servers(mcp_path, cat_path, base_env, cfg.workspace) },
             )
@@ -329,6 +331,7 @@ pub fn run_mcp_stdio_server(cfg: Config) -> u8 needs {
                         mut sh,
                         code,
                         t_sec,
+                        cfg.mcp_actions,
                     ) },
                     { => mcp_sync_all_servers(mcp_path, cat_path, base_env, cfg.workspace) },
                 )
@@ -345,6 +348,29 @@ pub fn run_mcp_stdio_server(cfg: Config) -> u8 needs {
 // ---------------------------------------------------------------------------
 // Headless Unit Tests
 // ---------------------------------------------------------------------------
+
+test "scoped MCP uses plan by default, requires explicit build and respects plan-only hosts" {
+    provide { std.sys.MemFs } {
+        let cfg = Config { workspace: ".", mode: .Build, mcp_actions: "roblox" }
+        let seen = AgentMode.Build
+        for request in ["", "plan", "build", "other"] {
+            let json = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_blood\",\"arguments\":{\"code\":\"print(1)\",\"mode\":\"$request\"}}}"
+            for host in [AgentMode.Build, AgentMode.Plan] {
+                cfg.mode = host
+                let response = mcp_server_handle_message(
+                    json, cfg,
+                    { _, mode, _ => {
+                        seen = mode
+                        ToolOutput { ok: true, summary: "", body: "" }
+                    } },
+                    { => ([], []) },
+                )
+                assert response is .Some(_)
+                assert (seen == .Build) == (host == .Build && request == "build")
+            }
+        }
+    }
+}
 
 test "crimson mcp-serve handles initialize tools/list tools/call framing and errors" {
     provide { std.sys.MemFs } {

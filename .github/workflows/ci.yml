@@ -1,0 +1,58 @@
+name: CI
+
+# Crimson is Windows-first (native Win32/D3D11 chrome, ConPTY shell, Windows-oriented
+# headless tests). The macOS/Linux C entry is a stub; enable those jobs once the suite is
+# verified cross-platform.
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: check · lint · test · build (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://blood-lang.org/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          & "$env:RUNNER_TEMP\install-blood.ps1" -Version 0.0.28 -SkipDoctor
+          $bloodBin = "$env:LOCALAPPDATA\Programs\Blood\bin"
+          if (-not (Test-Path (Join-Path $bloodBin "blood.exe"))) {
+            throw "blood.exe was not installed to $bloodBin"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          & (Join-Path $bloodBin "blood.exe") --version
+
+      - name: blood check
+        shell: pwsh
+        run: blood check
+
+      - name: blood lint
+        shell: pwsh
+        run: blood lint
+
+      - name: blood test
+        shell: pwsh
+        run: blood test
+
+      - name: blood build (native binary + C/FFI chrome)
+        shell: pwsh
+        run: blood build -o crimson-ci.exe
+
+      - name: Smoke test CLI backend detection
+        shell: pwsh
+        run: |
+          $out = & .\crimson-ci.exe cli list 2>&1 | Out-String
+          Write-Output $out
+          if ($LASTEXITCODE -ne 0) { throw "crimson cli list exited $LASTEXITCODE" }

@@ -1,6 +1,6 @@
 # ◆ Crimson `v0.3.0`
 
-> **A 100% pure-Blood standalone GPU terminal, AI coding agent, Pi-core harness, universal Blood Code Mode framework, and `crsh` shell** — compiled to native executables with zero garbage collector and zero Node/Python/PowerShell runtime dependencies.
+> **A Blood-native standalone GPU terminal, AI coding agent, Pi-core harness, universal Blood Code Mode framework, and `crsh` shell** — all application logic is written in Blood, with a small Win32 C/FFI layer for frameless window, tray and console chrome. It compiles to native executables with zero garbage collector and zero Node/Python/PowerShell runtime dependencies.
 
 **[Documentation Site (GitHub Pages)](https://velumix.github.io/crimson/)** · **[Getting Started](docs/getting-started.md)** · **[Blood Code Mode & MCP](docs/codemode.md)** · **[Crimson Shell (`crsh`)](docs/crsh.md)** · **[OAuth & Multi-CLI](docs/oauth.md)** · **[Agent Tools](docs/tools.md)** · **[TUI Reference](docs/tui-reference.md)** · **[Architecture](docs/architecture.md)**
 
@@ -24,7 +24,7 @@
 
 ## Quickstart
 
-Requires the [Blood toolchain](https://blood-lang.org/) (`v0.0.28` or newer).
+Requires the [Blood toolchain](https://blood-lang.org/) — developed and verified with `v0.0.28` (the exact dependency revisions are pinned in `package.lock`; earlier `0.x` releases are not guaranteed to work).
 
 ```powershell
 git clone https://github.com/velumix/crimson.git
@@ -44,6 +44,8 @@ blood build crimson.sh.main --release -o crsh.exe
 *(On macOS/Linux, omit `.exe`: `blood build --release -o crimson && ./crimson`.)*
 
 ### Everyday Commands
+
+On Windows, use **Ctrl+Shift+L** to open a Linux tab through WSL. From standalone `crsh`, [combine Windows and Linux tools](docs/crsh.md#combine-windows-and-linux-tools) in one command, such as `win git ls-files | linux grep -E '\.blood$' | wc -l`.
 
 ```powershell
 crimson                                   # Launch native GPU window (◆ Crimson + ❯ crsh tabs)
@@ -68,7 +70,7 @@ crsh install-shell                        # Register crsh as Windows Terminal de
 | [OAuth 2.0 & Multi-CLI](docs/oauth.md) | OpenCode/Antigravity/Muse/ChatGPT CLIs, OpenRouter/Google PKCE, custom OIDC & Device Flow, API keys |
 | [Agent Tools & Safety](docs/tools.md) | Code Mode vs 10 classic tools, workspace sandboxing, `BUILD`/`PLAN`, `AUTO`/`ASK`, hooks, `@file` |
 | [TUI & CLI Reference](docs/tui-reference.md) | Desktop shortcuts, TUI keybindings, all slash commands (`/blood`, `/tree`, `/fork`, `/tasks`, `/theme`), config files |
-| [Architecture](docs/architecture.md) | 23-module Pure-Blood map, capability grants, loopback sandbox bridge, structured concurrency, 22/22 headless tests |
+| [Architecture](docs/architecture.md) | 28-file Blood module map, capability grants, loopback sandbox bridge, structured concurrency, 37/37 headless tests |
 
 > **Pre-alpha notice:** Blood is early pre-alpha (`0.x`) and its built-in TLS/crypto libraries are currently unaudited. Crimson is intended for personal/experimental local workflows rather than production-audited security environments.
 

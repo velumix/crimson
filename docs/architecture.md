@@ -1,8 +1,8 @@
 # Architecture
 
-Crimson `v0.3.0` is written **100% in Blood** across **23 modules** with zero C shims, zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Every host side effect—GPU windowing, ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—is tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`).
+Crimson `v0.3.0` is written **in Blood** across **28 source files** (23 feature modules plus entry points, FFI declarations, and desktop/shell helpers), with a small **Win32 C/FFI chrome layer** (`native/win_chrome.c`, stubbed on macOS/Linux), zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Host side effects—ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—are tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`); the frameless window, tray and console-attachment chrome is the one native C/FFI surface.
 
-## Module Map (23 Pure-Blood Modules)
+## Module Map (Blood source files)
 
 | Area | File | Responsibility |
 |---|---|---|
@@ -28,7 +28,12 @@ Crimson `v0.3.0` is written **100% in Blood** across **23 modules** with zero C 
 | | `config.blood` | Provider presets, env + `.crimson/config.json` persistence, CLI arg parsing, workspace/Git discovery |
 | | `session.blood` | Pure-Blood SQLite (`sql.sqlite` / `bsqlite`) session & message store, Markdown export, compaction |
 | | `editor.blood` | UTF-8 multi-line prompt buffer (cursor row/col, history) and slash-command parser (including multiline `/blood`) |
+| | `fx.blood` | Pure cell-TUI text-effects kit: integer RGB mixing, seamless brand ramp, per-character shimmer/sweep/glitch titles and labels, neon gem, color-cycling spinner and flowing gradient rule, all rendered via `v.rich`/`v.span`; used by the welcome hero and the live THINKING/CRIMSON/top-bar headers |
 | | `ui.blood` | Declarative `tui.View<AppMsg>` renderer: themed palettes, `syntax`-lexed code blocks, colorized diffs, thinking/tool cards, onboarding/OAuth/approval modals, `Ctrl+P` file picker, `Ctrl+K` palette |
+| | `desktop_components.blood` | Reusable GPU desktop tab/sidebar/chrome widgets shared by `desktop.blood` |
+| | `retro_shader.blood` | Built-in retro/CRT background shader and uniform plumbing for the GPU window |
+| | `shell_platform.blood` | Platform shell integration: WSL/Windows interop, environment and path helpers for `crsh` |
+| | `win_chrome.blood` | Blood `extern service WinChrome` declarations bound to `native/win_chrome.c` (frameless window, tray, console attach) |
 
 ## Runtime Topology & Security Boundaries
 
@@ -56,5 +61,12 @@ Crimson `v0.3.0` is written **100% in Blood** across **23 modules** with zero C 
 
 Every subsystem is verified deterministically with zero live network or terminal required using swappable Blood service layers (`std.sys.MemFs`, `std.sys.Clock.Fixed`, `sql.sqlite.Memory`, `tui.TestApp`):
 - `blood check` -> `ok`
-- `blood lint` -> `0 lint findings`
-- `blood test` -> **22 / 22 passed, 0 failed**
+- `blood lint` -> `ok: 0 lint findings`
+- `blood test` -> **37 / 37 passed, 0 failed** (some results served from Blood's incremental cache)
+
+### Security notes (current threat model)
+
+- The Code Mode subprocess is capability-restricted (`caps: [.Net, .Stdio, .Env]`, no direct `Fs`/`Process`/FFI), but the authenticated loopback bridge re-exposes `fs_*`, `crsh`, `cli_run`, task and MCP tools to the agent. Treat it as a **mediated, audited boundary gated by Plan/Build and approval mode — not an OS sandbox** against a prompt-injected model.
+- The bridge binds `127.0.0.1:0` with a per-run 256-bit CSPRNG bearer token and **fails closed** if token generation cannot produce 16 random bytes (it never falls back to a shared/default token).
+- File tools resolve paths inside the workspace and reject absolute/drive-qualified paths and `..` escapes; the final canonical path is checked with `std.path.resolve`, which also follows symlinks/junctions so an in-workspace link cannot point outside the root.
+- OAuth/API credentials are stored as plaintext JSON in `.crimson/auth.json` (default user-profile ACLs). Blood's TLS/crypto is pre-alpha and unaudited; for high-value accounts prefer environment variables or an external secret store.

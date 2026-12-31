@@ -14,6 +14,35 @@ crimson sh -c "sysinfo"        # Invoke bundled crsh via crimson
 
 Inside the Crimson TUI, prefix any prompt with **`!cmd`** or **`/sh cmd`** to execute directly in `crsh` with persistent `cwd` and environment state.
 
+## Combine Windows and Linux tools
+
+In a standalone Windows `crsh` session, use `win` to run an external Windows tool or `linux` to run a program through WSL. Plain commands still use Crimson's usual resolution rules. For example, `curl` uses the Blood HTTP client, while the two commands below select the platform builds.
+
+```sh
+win curl --version | head -n 1
+linux curl --version | head -n 1
+
+# Windows Git lists tracked files, Linux grep filters them, crsh counts them.
+win git ls-files | linux grep -E '\.blood$' | wc -l
+
+# Each command inherits crsh's current directory.
+cd docs && linux pwd
+linux rg -n 'crsh' .
+
+# Convert paths in either direction. Without an argument, use the current folder.
+linuxpath 'C:\Program Files\Git'
+winpath /mnt/c/Windows
+linux ls -ld "$(linuxpath 'C:\Program Files\Git')"
+```
+
+Crimson handles quoting, expansion, pipes and redirection. It passes Linux arguments to `wsl.exe --exec` without a second shell parse. Use `linux sh -c '...'` when you want Linux shell syntax. Pipelines buffer text between stages, so keep large or binary streams inside one platform toolchain.
+
+For an interactive session, type `linux` at the prompt and `exit` to return, or press **Ctrl+Shift+L** to open a separate Linux tab in the desktop workspace. **Ctrl+Shift+\\** toggles split view. A tab keeps its own shell state. A single `linux` command uses the current directory in `crsh`.
+
+WSL uses its default distribution and user. Check the account with `linux id -un`. To select an existing account or distribution, set `CRSH_WSL_USER` or `CRSH_WSL_DISTRO` before launching Crimson. For a single command, use `CRSH_WSL_DISTRO=archlinux linux uname -s`. Changes made inside a running `crsh` session affect its commands only.
+
+These four commands are disabled in sandboxed and read-only sessions. On a native Linux build, `linux <program>` runs the external program directly. Path conversion requires WSL's `wslpath`.
+
 ## Interactive Line Editor (`shell_readline.blood`)
 
 Pure-Blood raw-mode replacement for PSReadLine (`terminal.Host`):

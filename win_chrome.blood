@@ -1,0 +1,18 @@
+namespace crimson
+
+/// Native Windows frameless window chrome, system tray & /SUBSYSTEM:WINDOWS bridge (`native/win_chrome.c`).
+pub extern service WinChrome {
+    fn init(caption_h_pt: f32, left_w_pt: f32, right_w_pt: f32, is_shell: u32) -> u32 = "crimson_win_init"
+    fn set_drag_bounds(caption_h_pt: f32, left_w_pt: f32, right_w_pt: f32) = "crimson_win_set_drag_bounds"
+    fn minimize() = "crimson_win_minimize"
+    fn toggle_maximize() = "crimson_win_toggle_maximize"
+    fn is_maximized() -> u32 = "crimson_win_is_maximized"
+    fn hide_to_tray() = "crimson_win_hide_to_tray"
+    fn close_window() = "crimson_win_close"
+    fn cleanup_tray() = "crimson_win_cleanup_tray"
+    fn poll_tray_cmd() -> u32 = "crimson_win_poll_tray_cmd"
+    fn attach_console(allow_conpty_alloc: u32) -> u32 = "crimson_win_attach_console"
+    fn has_redirected_stdin() -> u32 = "crimson_win_has_redirected_stdin"
+    fn logo_dim() -> u32 = "crimson_win_logo_dim"
+    fn copy_logo_rgba(mut out: [u8], is_shell: u32) -> u32 = "crimson_win_copy_logo_rgba"
+}

@@ -328,7 +328,7 @@ pub fn compact_history(messages: Vec<ChatMessage>, keep_recent: u64) -> Vec<Chat
 }
 
 test "sqlite session store persists thinking tool_calls usage and exports markdown" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_session_db()?
         let sid = create_session("First Chat", "openai-compat", "qwen2.5-coder:7b", 100)?
         let _ = append_message(ChatMessage { session_id: sid, role: .User, content: "hello crimson", created_at: 101 })?

@@ -2,7 +2,19 @@ Package {
     name: "crimson"
     version: "0.3.0"
     entry: "crimson.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["crimson_win_*"]
+        windows: Link {
+            c_sources: ["native/win_chrome.c"]
+            libs: ["user32", "dwmapi", "comctl32", "gdi32", "shell32"]
+        }
+        macos: Link {
+            c_sources: ["native/win_chrome_stub.c"]
+        }
+        linux: Link {
+            c_sources: ["native/win_chrome_stub.c"]
+        }
+    }
     deps: [
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
