@@ -1,0 +1,332 @@
+namespace crimson
+
+@derive(Copy)
+priv struct TranscriptMetrics {
+    inner_w: u32
+    inner_h: u32
+    content_h: u32
+    max_scroll: u32
+    has_scrollbar: bool
+    bar_col: u32
+    top_row: u32
+    bottom_row: u32
+}
+
+priv fn find_line_bounds(text: str, start: u64, limit: u64) -> (u64, u64) {
+    let lim = if limit > text.len() { text.len() } else { limit }
+    let p = if start > lim { lim } else { start }
+    let bs: [u8] = text
+    let nl = std.bytes.find_byte(bs, p, lim, 10u8)
+    let ce = if nl < lim && nl > p && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    (ce, nl)
+}
+
+/// Exact wrapped line count matching `pkg/tui`'s `range_wrapped_height` via `ui.tokens.wrap_break_with`.
+priv fn wrapped_str_rows(text: str, width: u64, wm: ui.tokens.WidthMethod) -> u32 {
+    if width == 0u64 { return 0u32 }
+    let lim = text.len()
+    let lines: u32 = 0u32
+    let at: u64 = 0u64
+    loop {
+        let (pe0, nl) = find_line_bounds(text, at, lim)
+        if at >= pe0 {
+            lines += 1u32
+        } else {
+            let cur = at
+            loop {
+                let b = ui.tokens.wrap_break_with(text, cur, pe0, width, wm)
+                lines += 1u32
+                if b.next >= pe0 || b.next <= cur {
+                    break
+                } else {
+                    cur = b.next
+                }
+            }
+        }
+        if nl >= lim {
+            break
+        } else {
+            at = nl + 1u64
+        }
+    }
+    if lines == 0u32 { 1u32 } else { lines }
+}
+
+priv fn measure_markdown_rows(text: str, width: u64, wm: ui.tokens.WidthMethod) -> u32 {
+    let lines = text.lines()
+    let total: u32 = 0u32
+    let in_code = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            total += 1u32
+            continue
+        }
+        if in_code {
+            if line.is_empty() {
+                total += 1u32
+            } else {
+                total += wrapped_str_rows(line, width, wm)
+            }
+        } else {
+            total += wrapped_str_rows(line, width, wm)
+        }
+    }
+    total
+}
+
+priv fn measure_tool_output_rows(text: str, expanded: bool, width: u64, wm: ui.tokens.WidthMethod) -> u32 {
+    let lines = text.lines()
+    let limit: u64 = if expanded { 80u64 } else { 10u64 }
+    let shown: u64 = 0u64
+    let total: u32 = 0u32
+    for i in 0..lines.len() {
+        if shown >= limit {
+            total += 1u32
+            break
+        }
+        let line = lines[i]
+        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@ ") {
+            total += 1u32
+        } else {
+            total += wrapped_str_rows(line, width, wm)
+        }
+        shown += 1u64
+    }
+    total
+}
+
+priv fn measure_transcript_content_rows(s: AppState, avail_w: u32) -> u32 {
+    let wm = s.width_method
+    let aw = avail_w.to_u64()
+    if s.messages.is_empty() && !s.streaming {
+        let w_inner = aw.saturating_sub(4u64)
+        let branch_str = if s.git_branch.is_empty() { "" } else { "  •  git:${s.git_branch}" }
+        let model_line = "Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}"
+        let ep_line = "Endpoint: ${s.cfg.base_url}  •  Thinking: ${thinking_level_label(s.cfg.thinking_level)}  •  Theme: ${s.cfg.theme_name}"
+        return 2u32 + 12u32 + 11u32 + wrapped_str_rows(model_line, w_inner, wm) + wrapped_str_rows(ep_line, w_inner, wm)
+    }
+
+    let card_w = aw.saturating_sub(5u64)
+    let sys_w = aw.saturating_sub(4u64)
+    let total: u32 = 0u32
+    let children: u32 = 0u32
+
+    for i in 0..s.messages.len() {
+        let m = s.messages[i]
+        match m.role {
+            .User => {
+                total += 1u32 + wrapped_str_rows(m.content, card_w, wm)
+                children += 1u32
+            }
+            .Assistant => {
+                if !m.thinking.is_empty() {
+                    if s.cfg.show_thinking {
+                        total += 1u32 + wrapped_str_rows(m.thinking, card_w, wm)
+                    } else {
+                        total += 1u32
+                    }
+                    children += 1u32
+                }
+                if !m.content.is_empty() {
+                    total += 1u32 + measure_markdown_rows(m.content, card_w, wm)
+                    children += 1u32
+                }
+            }
+            .Tool => {
+                total += 1u32 + measure_tool_output_rows(m.content, s.cfg.expand_tools, card_w, wm)
+                children += 1u32
+            }
+            .System => {
+                total += wrapped_str_rows(m.content, sys_w, wm)
+                children += 1u32
+            }
+        }
+    }
+
+    if s.streaming {
+        if !s.streaming_thinking.is_empty() && s.cfg.show_thinking {
+            total += 1u32 + wrapped_str_rows(s.streaming_thinking, card_w, wm)
+            children += 1u32
+        }
+        if s.streaming_text.is_empty() {
+            total += 2u32
+        } else {
+            total += 1u32 + measure_markdown_rows("${s.streaming_text}▍", card_w, wm)
+        }
+        children += 1u32
+    }
+
+    if children > 1u32 {
+        total += children - 1u32
+    }
+    total
+}
+
+priv fn transcript_shows_jump_bar(s: AppState) -> bool {
+    !s.follow_tail && (s.streaming || !s.messages.is_empty())
+}
+
+priv fn compute_transcript_metrics_for(s: AppState, show_jump_bar: bool) -> TranscriptMetrics {
+    let cols = if s.term_cols < 20u16 { 20u32 } else { s.term_cols.to_u32() }
+    let rows = if s.term_rows < 10u16 { 10u32 } else { s.term_rows.to_u32() }
+    let right_x = if s.show_sidebar && cols > 36u32 { 28u32 } else { 0u32 }
+    let right_w = cols.saturating_sub(right_x)
+    let main_h = rows.saturating_sub(3u32)
+    let below_h = (if !s.notice.is_empty() { 1u32 } else { 0u32 })
+        + (if show_jump_bar { 1u32 } else { 0u32 })
+        + (s.editor.line_count().to_u32() + 2u32)
+    let scroll_outer_h = main_h.saturating_sub(below_h)
+    let inner_w = right_w.saturating_sub(2u32)
+    let inner_h = scroll_outer_h.saturating_sub(2u32)
+    let inner_x = right_x + 1u32
+    let top_row = 3u32
+    let bottom_row = top_row + inner_h
+    if inner_w == 0u32 || inner_h == 0u32 {
+        return TranscriptMetrics {
+            inner_w,
+            inner_h,
+            content_h: 0u32,
+            max_scroll: 0u32,
+            has_scrollbar: false,
+            bar_col: inner_x,
+            top_row,
+            bottom_row,
+        }
+    }
+    let content_h = measure_transcript_content_rows(s, inner_w)
+    let has_scrollbar = false
+    if content_h > inner_h && inner_w > 1u32 {
+        let narrow_h = measure_transcript_content_rows(s, inner_w - 1u32)
+        if narrow_h > inner_h {
+            content_h = narrow_h
+            has_scrollbar = true
+        }
+    }
+    let max_scroll = content_h.saturating_sub(inner_h)
+    let bar_col = inner_x + inner_w.saturating_sub(1u32)
+    TranscriptMetrics {
+        inner_w,
+        inner_h,
+        content_h,
+        max_scroll,
+        has_scrollbar,
+        bar_col,
+        top_row,
+        bottom_row,
+    }
+}
+
+priv fn compute_transcript_metrics(s: AppState) -> TranscriptMetrics {
+    compute_transcript_metrics_for(s, transcript_shows_jump_bar(s))
+}
+
+priv fn sidebar_max_scroll(s: AppState) -> u32 {
+    let rows = if s.term_rows < 10u16 { 10u32 } else { s.term_rows.to_u32() }
+    let main_h = rows.saturating_sub(3u32)
+    let inner_h_raw = main_h.saturating_sub(16u32)
+    let inner_h = if inner_h_raw == 0u32 { 1u32 } else { inner_h_raw }
+    let content_h = if s.sessions.is_empty() { 1u32 } else { s.sessions.len().to_u32() }
+    content_h.saturating_sub(inner_h)
+}
+
+priv fn clamp_scroll_states(mut s: AppState) {
+    let tail_m = compute_transcript_metrics_for(s, false)
+    if tail_m.max_scroll == 0u32 {
+        s.follow_tail = true
+        s.scroll_y = 0u32
+    } else if s.follow_tail {
+        s.scroll_y = tail_m.max_scroll
+    } else {
+        let hist_m = compute_transcript_metrics_for(s, true)
+        if s.scroll_y > hist_m.max_scroll {
+            s.scroll_y = hist_m.max_scroll
+        }
+    }
+    let sb_max = sidebar_max_scroll(s)
+    if s.sidebar_scroll_y > sb_max {
+        s.sidebar_scroll_y = sb_max
+    }
+}
+
+priv fn wheel_step_rows(s: AppState) -> i32 {
+    // Inside crimson.exe (`desktop_hosted`), ui.terminal already converts 1 discrete mouse-wheel
+    // notch into 3 SGR wheel events (and trackpad lines into 1 event each), so 1 row/event yields
+    // exact 3 rows per notch without 3x3=9 over-scrolling. External terminals usually send 1 event/notch.
+    if s.cfg.desktop_hosted { 1i32 } else { 3i32 }
+}
+
+priv fn transcript_page_step(s: AppState) -> i32 {
+    let m = compute_transcript_metrics(s)
+    let step = if m.inner_h > 4u32 { m.inner_h - 3u32 } else { 4u32 }
+    step.to_i32()
+}
+
+priv fn scroll_transcript_by(mut s: AppState, delta: i32) -> bool {
+    let tail_m = compute_transcript_metrics_for(s, false)
+    if tail_m.max_scroll == 0u32 {
+        let changed = !s.follow_tail || s.scroll_y != 0u32
+        s.follow_tail = true
+        s.scroll_y = 0u32
+        return changed
+    }
+    let prev_follow = s.follow_tail
+    let prev_y = s.scroll_y
+    let hist_m = compute_transcript_metrics_for(s, true)
+    let cur: i64 = if s.follow_tail {
+        tail_m.max_scroll.to_i64()
+    } else {
+        std.num.min<u32>(s.scroll_y, hist_m.max_scroll).to_i64()
+    }
+    let raw_next = cur + delta.to_i64()
+    if raw_next <= 0i64 {
+        s.scroll_y = 0u32
+        s.follow_tail = false
+    } else if delta > 0i32 && raw_next >= tail_m.max_scroll.to_i64() {
+        s.follow_tail = true
+        s.scroll_y = tail_m.max_scroll
+    } else {
+        let max_hist = hist_m.max_scroll.to_i64()
+        let clamped = if raw_next >= max_hist { max_hist } else { raw_next }
+        s.follow_tail = false
+        s.scroll_y = clamped.to_u32()
+    }
+    s.follow_tail != prev_follow || s.scroll_y != prev_y
+}
+
+priv fn scroll_transcript_to_scrollbar_row(mut s: AppState, row: u32) -> bool {
+    let tail_m = compute_transcript_metrics_for(s, false)
+    if tail_m.max_scroll == 0u32 { return false }
+    let cur_m = compute_transcript_metrics(s)
+    let span = if cur_m.inner_h > 1u32 { cur_m.inner_h - 1u32 } else { 1u32 }
+    let rel = if row <= cur_m.top_row {
+        0u32
+    } else if row >= cur_m.bottom_row {
+        span
+    } else {
+        let r = row - cur_m.top_row
+        if r > span { span } else { r }
+    }
+    let target = ((rel.to_u64() * tail_m.max_scroll.to_u64() + (span.to_u64() / 2u64)) / span.to_u64()).to_u32()
+    let prev_follow = s.follow_tail
+    let prev_y = s.scroll_y
+    if target >= tail_m.max_scroll {
+        s.follow_tail = true
+        s.scroll_y = tail_m.max_scroll
+    } else {
+        s.follow_tail = false
+        s.scroll_y = target
+    }
+    s.follow_tail != prev_follow || s.scroll_y != prev_y
+}
+
+priv fn scroll_sidebar_by(mut s: AppState, delta: i32) -> bool {
+    let max_s = sidebar_max_scroll(s)
+    let cur = std.num.min<u32>(s.sidebar_scroll_y, max_s).to_i64()
+    let next = std.num.clamp<i64>(cur + delta.to_i64(), 0i64, max_s.to_i64()).to_u32()
+    let changed = next != s.sidebar_scroll_y
+    s.sidebar_scroll_y = next
+    changed
+}

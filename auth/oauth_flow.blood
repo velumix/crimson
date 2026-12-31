@@ -1,0 +1,587 @@
+namespace crimson
+
+priv fn url_encode_comp(val: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, val)
+    out
+}
+
+priv fn url_encode_form_val(val: str) -> str {
+    let out: str = ""
+    std.url.encode_form(mut out, val)
+    out
+}
+
+/// Parses `GET /callback?code=...&state=... HTTP/1.1` and extracts `(path, code, state, error)`.
+pub fn parse_oauth_callback_request(raw_http: str) -> (str, str, str, str) {
+    let lines = raw_http.lines()
+    if lines.is_empty() { return ("", "", "", "") }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 { return ("", "", "", "") }
+    let target = parts[1]
+
+    let path: str = target.clone()
+    let query: str = ""
+    if (try target.find("?")) is .Ok(qidx) {
+        let p_v: view str = target[0..qidx]
+        path = p_v.to_owned()
+        let q_v: view str = target[(qidx + 1)..]
+        query = q_v.to_owned()
+    }
+
+    let code: str = ""
+    let state: str = ""
+    let err_msg: str = ""
+    let at: u64 = 0
+    while at < query.len() {
+        let p_opt: Option<std.url.Param> = try std.url.next_param(query, mut at)
+        match p_opt {
+            .Some(param) => {
+                if param.key == "code" {
+                    code = param.value.clone()
+                } else if param.key == "state" {
+                    state = param.value.clone()
+                } else if param.key == "error" || param.key == "error_description" {
+                    if err_msg.is_empty() {
+                        err_msg = param.value.clone()
+                    } else {
+                        err_msg = "${err_msg}: ${param.value}"
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    (path, code, state, err_msg)
+}
+
+/// Launches the user's default system browser cleanly across Windows, macOS, and Linux (zero PowerShell!).
+pub fn open_system_browser(url: str) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let rd = std.sys.command("rundll32.exe")
+        rd.args = ["url.dll,FileProtocolHandler", url.clone()]
+        rd.timeout_ns = 5_000_000_000
+        let rd_ok = try {
+            let _ = std.sys.Process.run(rd)?
+            true
+        } catch {
+            std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
+        }
+        if rd_ok { return true }
+
+        // Fallback to explorer.exe directly on Windows (still zero PowerShell)
+        let ex = std.sys.command("explorer.exe")
+        ex.args = [url.clone()]
+        ex.timeout_ns = 5_000_000_000
+        return try {
+            let _ = std.sys.Process.run(ex)?
+            true
+        } catch {
+            std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
+        }
+    }
+    let cmd = if std.os.target() is .MacOs {
+        let c = std.sys.command("open")
+        c.args = [url.clone()]
+        c
+    } else {
+        let c = std.sys.command("xdg-open")
+        c.args = [url.clone()]
+        c
+    }
+    cmd.timeout_ns = 5_000_000_000
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+priv fn send_loopback_http(conn: std.os.Fd, raw_response: str) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw_response)
+    try {
+        std.sys.Net.send(conn, b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn sleep_poll_ms(ms: i64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        std.tasks.Cancelled {} => false
+    }
+}
+
+priv fn recv_loopback_http(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let req_buf = std.bytes.Bytes.new()
+    let read_ok = try {
+        let _ = std.sys.Net.recv_upto(conn, mut req_buf, 8192)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !read_ok { return "" }
+    req_buf.to_str() ?? ""
+}
+
+priv fn callback_html_page(ok: bool, headline: str, detail: str) -> str {
+    let accent = if ok { "#e11d48" } else { "#f87171" }
+    let body = "<!doctype html><html><head><meta charset='utf-8'><title>Crimson OAuth</title><style>body{background:#0c0c11;color:#f1f5f9;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#181822;border:1px solid #303042;border-left:4px solid ${accent};border-radius:10px;padding:28px 36px;max-width:480px}h1{margin:0 0 10px;font-size:20px;color:${accent}}p{margin:0;color:#94a3b8;line-height:1.5}</style></head><body><div class='card'><h1>◆ ${headline}</h1><p>${detail}</p></div></body></html>"
+    let status = if ok { "200 OK" } else { "400 Bad Request" }
+    "HTTP/1.1 ${status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn wait_for_loopback_callback(
+    listener: std.os.Fd,
+    expected_state: str,
+    require_state: bool,
+    timeout_s: u64,
+    should_cancel: () -> bool,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to set loopback nonblocking ('$path'): $kind")
+    }
+
+    let deadline_ns = std.sys.Clock.now() + timeout_s * 1_000_000_000
+    loop {
+        if should_cancel() {
+            return .Err("OAuth login cancelled.")
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timed out waiting for OAuth browser callback (${timeout_s}s).")
+        }
+        let conn_res = try std.sys.Net.accept(listener)
+        match conn_res {
+            .Err(io_err) => {
+                if io_err.kind is std.sys.IoKind.WouldBlock {
+                    if !sleep_poll_ms(60) {
+                        return .Err("OAuth login cancelled.")
+                    }
+                    continue
+                }
+                return .Err("Loopback accept failed: ${io_err.kind}")
+            }
+            .Ok(conn) => {
+                defer std.sys.Net.close_quiet(move conn)
+                let raw = recv_loopback_http(conn)
+                let (path, code, state, err_msg) = parse_oauth_callback_request(raw)
+
+                // Ignore browser favicon probes
+                if path == "/favicon.ico" {
+                    let _ = send_loopback_http(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    continue
+                }
+
+                if !err_msg.is_empty() {
+                    let _ = send_loopback_http(conn, callback_html_page(false, "Crimson Sign-In Failed", "Provider returned error: $err_msg"))
+                    return .Err("OAuth provider returned error: $err_msg")
+                }
+
+                if require_state && state != expected_state {
+                    let _ = send_loopback_http(conn, callback_html_page(false, "Invalid OAuth State", "CSRF state mismatch. Please retry login from Crimson."))
+                    return .Err("OAuth CSRF state mismatch.")
+                }
+
+                if code.is_empty() {
+                    let _ = send_loopback_http(conn, callback_html_page(false, "Missing Authorization Code", "No authorization code was included in the redirect."))
+                    continue
+                }
+
+                let _ = send_loopback_http(conn, callback_html_page(true, "Signed in to Crimson", "Authentication succeeded. You can close this browser tab and return to your terminal."))
+                return .Ok(code)
+            }
+        }
+    }
+}
+
+priv fn exchange_openrouter_code(
+    ocfg: OAuthProviderConfig,
+    code: str,
+    verifier: str,
+) -> Result<AuthProfile, str> needs { http.Client } {
+    let body_b = std.bytes.Bytes.new()
+    body_b.push_str("{\"code\":")
+    std.json.push_str(mut body_b, code)
+    body_b.push_str(",\"code_verifier\":")
+    std.json.push_str(mut body_b, verifier)
+    body_b.push_str(",\"code_challenge_method\":\"S256\"}")
+    let body = body_b.to_str() ?? "{}"
+
+    let req = http.ClientRequest.post(ocfg.token_url).with_json_body(body)
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Err("OpenRouter token exchange failed: ${err.describe()}")
+    }
+    let text = resp.text() ?? ""
+    if !resp.is_ok() {
+        return .Err("OpenRouter returned HTTP ${resp.status}: $text")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    let key = root.str_or("key", "") ?? ""
+    if key.is_empty() {
+        return .Err("OpenRouter response missing 'key': $text")
+    }
+    .Ok(AuthProfile {
+        name: ocfg.name.clone(),
+        provider: .OpenAiCompat,
+        auth_kind: .ApiKey,
+        access_token: key,
+        base_url: ocfg.base_url.clone(),
+        model: ocfg.model.clone(),
+        account_label: "OpenRouter OAuth",
+    })
+}
+
+priv fn exchange_standard_oauth_code(
+    ocfg: OAuthProviderConfig,
+    code: str,
+    verifier: str,
+    redirect_uri: str,
+    now_s: i64,
+) -> Result<AuthProfile, str> needs { http.Client } {
+    let form = std.bytes.Bytes.new()
+    form.push_str("grant_type=authorization_code")
+    form.push_str("&code="); form.push_str(url_encode_form_val(code))
+    form.push_str("&code_verifier="); form.push_str(url_encode_form_val(verifier))
+    form.push_str("&redirect_uri="); form.push_str(url_encode_form_val(redirect_uri))
+    form.push_str("&client_id="); form.push_str(url_encode_form_val(ocfg.client_id))
+    if !ocfg.client_secret.is_empty() {
+        form.push_str("&client_secret="); form.push_str(url_encode_form_val(ocfg.client_secret))
+    }
+    let body_str = form.to_str() ?? ""
+
+    let req = http.ClientRequest.post(ocfg.token_url).with_text_body(body_str)
+    req = try {
+        req.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    } catch {
+        _ => return .Err("Invalid Content-Type header")
+    }
+    req = try {
+        req.with_header("Accept", "application/json")?
+    } catch {
+        _ => return .Err("Invalid Accept header")
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Err("OAuth token exchange failed: ${err.describe()}")
+    }
+    let text = resp.text() ?? ""
+    if !resp.is_ok() {
+        return .Err("OAuth token endpoint returned HTTP ${resp.status}: $text")
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    let access = root.str_or("access_token", "") ?? ""
+    if access.is_empty() {
+        return .Err("OAuth response missing 'access_token': $text")
+    }
+    let refresh = root.str_or("refresh_token", "") ?? ""
+    let expires_in = root.i64_or("expires_in", 3600) ?? 3600
+    .Ok(AuthProfile {
+        name: ocfg.name.clone(),
+        provider: ocfg.provider,
+        auth_kind: .OAuthBearer,
+        access_token: access,
+        refresh_token: refresh,
+        expires_at_s: if expires_in > 0 { now_s + expires_in } else { 0 },
+        token_url: ocfg.token_url.clone(),
+        client_id: ocfg.client_id.clone(),
+        client_secret: ocfg.client_secret.clone(),
+        base_url: ocfg.base_url.clone(),
+        model: ocfg.model.clone(),
+        account_label: "${ocfg.name} OAuth",
+    })
+}
+
+/// Runs RFC 8628 Device Authorization Flow when `ocfg.device_auth_url` is configured.
+pub fn run_device_oauth_flow(
+    ocfg: OAuthProviderConfig,
+    on_prompt: OAuthPromptInfo -> (),
+    should_cancel: () -> bool,
+) -> Result<AuthProfile, str> needs { http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Process } {
+    let form = std.bytes.Bytes.new()
+    form.push_str("client_id="); form.push_str(url_encode_form_val(ocfg.client_id))
+    if !ocfg.scope.is_empty() {
+        form.push_str("&scope="); form.push_str(url_encode_form_val(ocfg.scope))
+    }
+    let req = http.ClientRequest.post(ocfg.device_auth_url).with_text_body(form.to_str() ?? "")
+    req = try {
+        req.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    } catch {
+        _ => return .Err("Invalid Content-Type header")
+    }
+    req = try {
+        req.with_header("Accept", "application/json")?
+    } catch {
+        _ => return .Err("Invalid Accept header")
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Err("Device authorization request failed: ${err.describe()}")
+    }
+    let text = resp.text() ?? ""
+    if !resp.is_ok() {
+        return .Err("Device endpoint returned HTTP ${resp.status}: $text")
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    let device_code = root.str_or("device_code", "") ?? ""
+    let user_code = root.str_or("user_code", "") ?? ""
+    let verify_uri = root.str_or("verification_uri_complete", "") ?? ""
+    let verify_base = if verify_uri.is_empty() { root.str_or("verification_uri", "") ?? "" } else { verify_uri }
+    let interval_s = root.u64_or("interval", 5) ?? 5
+    let expires_in = root.u64_or("expires_in", 300) ?? 300
+    if device_code.is_empty() || verify_base.is_empty() {
+        return .Err("Device endpoint returned incomplete payload: $text")
+    }
+
+    on_prompt(OAuthPromptInfo {
+        provider_name: ocfg.name.clone(),
+        auth_url: verify_base.clone(),
+        user_code: user_code.clone(),
+        message: "Open ${verify_base} and enter code: ${user_code}",
+    })
+    let _ = open_system_browser(verify_base)
+
+    let poll_ms: u64 = (if interval_s < 2 { 2 } else { interval_s }) * 1000
+    let deadline_ns = std.sys.Clock.now() + expires_in * 1_000_000_000
+    loop {
+        if should_cancel() { return .Err("Device OAuth login cancelled.") }
+        if std.sys.Clock.now() >= deadline_ns { return .Err("Device code expired.") }
+        if !sleep_poll_ms(poll_ms.to_i64()) { return .Err("Device OAuth login cancelled.") }
+        if should_cancel() { return .Err("Device OAuth login cancelled.") }
+
+        let pf = std.bytes.Bytes.new()
+        pf.push_str("grant_type=urn:ietf:params:oauth:grant-type:device_code")
+        pf.push_str("&device_code="); pf.push_str(url_encode_form_val(device_code))
+        pf.push_str("&client_id="); pf.push_str(url_encode_form_val(ocfg.client_id))
+        if !ocfg.client_secret.is_empty() {
+            pf.push_str("&client_secret="); pf.push_str(url_encode_form_val(ocfg.client_secret))
+        }
+        let preq = http.ClientRequest.post(ocfg.token_url).with_text_body(pf.to_str() ?? "")
+        preq = try {
+            preq.with_header("Content-Type", "application/x-www-form-urlencoded")?
+        } catch {
+            _ => return .Err("Invalid Content-Type header")
+        }
+        preq = try {
+            preq.with_header("Accept", "application/json")?
+        } catch {
+            _ => return .Err("Invalid Accept header")
+        }
+        let presp = try {
+            http.Client.execute(preq)?
+        } catch {
+            err => return .Err("Device poll failed: ${err.describe()}")
+        }
+        let ptxt = presp.text() ?? ""
+        let pb = std.bytes.Bytes.new()
+        pb.push_str(ptxt)
+        let proot = std.json.Cursor.new(pb.view_of())
+        let tok = proot.str_or("access_token", "") ?? ""
+        if !tok.is_empty() {
+            let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+            let rtok = proot.str_or("refresh_token", "") ?? ""
+            let exp = proot.i64_or("expires_in", 0) ?? 0
+            return .Ok(AuthProfile {
+                name: ocfg.name.clone(),
+                provider: ocfg.provider,
+                auth_kind: .OAuthBearer,
+                access_token: tok,
+                refresh_token: rtok,
+                expires_at_s: if exp > 0 { now_s + exp } else { 0 },
+                token_url: ocfg.token_url.clone(),
+                client_id: ocfg.client_id.clone(),
+                client_secret: ocfg.client_secret.clone(),
+                base_url: ocfg.base_url.clone(),
+                model: ocfg.model.clone(),
+                account_label: "${ocfg.name} Device OAuth",
+            })
+        }
+        let err_code = proot.str_or("error", "") ?? ""
+        if err_code == "authorization_pending" {
+            continue
+        } else if err_code == "slow_down" {
+            poll_ms += 5000
+            continue
+        } else if !err_code.is_empty() {
+            return .Err("Device OAuth error: $err_code")
+        }
+    }
+}
+
+/// Runs the full pure-Blood OAuth 2.0 PKCE browser login flow (or Device Flow if `auth_url` is empty).
+pub fn run_oauth_login(
+    ocfg: OAuthProviderConfig,
+    on_prompt: OAuthPromptInfo -> (),
+    should_cancel: () -> bool,
+) -> Result<AuthProfile, str> needs {
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    if ocfg.auth_url.is_empty() && !ocfg.device_auth_url.is_empty() {
+        return run_device_oauth_flow(ocfg, on_prompt, should_cancel)
+    }
+
+    let verifier = match generate_random_token(32) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let state = match generate_random_token(16) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let challenge = pkce_challenge_s256(verifier)
+
+    // Bind ephemeral localhost callback server (127.0.0.1:0)
+    let bind_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: 0u16,
+    }
+    let listener = try {
+        std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to bind OAuth loopback listener ('$path'): $kind")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to read loopback port ('$path'): $kind")
+    }
+    let callback_url = "http://127.0.0.1:${port}/callback"
+
+    let full_auth_url = if ocfg.is_openrouter {
+        "${ocfg.auth_url}?callback_url=${url_encode_comp(callback_url)}&code_challenge=${url_encode_comp(challenge)}&code_challenge_method=S256"
+    } else {
+        let extra_google = if ocfg.name == "google" { "&access_type=offline&prompt=consent" } else { "" }
+        "${ocfg.auth_url}?response_type=code&client_id=${url_encode_comp(ocfg.client_id)}&redirect_uri=${url_encode_comp(callback_url)}&scope=${url_encode_comp(ocfg.scope)}&state=${url_encode_comp(state)}&code_challenge=${url_encode_comp(challenge)}&code_challenge_method=S256${extra_google}"
+    }
+
+    on_prompt(OAuthPromptInfo {
+        provider_name: ocfg.name.clone(),
+        auth_url: full_auth_url.clone(),
+        user_code: "",
+        message: "Waiting for browser OAuth callback on ${callback_url}...",
+    })
+    let _ = open_system_browser(full_auth_url)
+
+    let code = match wait_for_loopback_callback(listener, state, !ocfg.is_openrouter, 180, should_cancel) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+
+    let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+    if ocfg.is_openrouter {
+        exchange_openrouter_code(ocfg, code, verifier)
+    } else {
+        exchange_standard_oauth_code(ocfg, code, verifier, callback_url, now_s)
+    }
+}
+
+/// Refreshes an expired or near-expiring OAuth Bearer profile using `refresh_token`.
+pub fn refresh_oauth_profile(profile: AuthProfile, now_s: i64) -> Result<AuthProfile, str> needs { http.Client } {
+    if profile.refresh_token.is_empty() || profile.token_url.is_empty() {
+        return .Err("Profile '${profile.name}' has no refresh_token or token_url.")
+    }
+    let form = std.bytes.Bytes.new()
+    form.push_str("grant_type=refresh_token")
+    form.push_str("&refresh_token="); form.push_str(url_encode_form_val(profile.refresh_token))
+    form.push_str("&client_id="); form.push_str(url_encode_form_val(profile.client_id))
+    if !profile.client_secret.is_empty() {
+        form.push_str("&client_secret="); form.push_str(url_encode_form_val(profile.client_secret))
+    }
+    let req = http.ClientRequest.post(profile.token_url).with_text_body(form.to_str() ?? "")
+    req = try {
+        req.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    } catch {
+        _ => return .Err("Invalid Content-Type header")
+    }
+    req = try {
+        req.with_header("Accept", "application/json")?
+    } catch {
+        _ => return .Err("Invalid Accept header")
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Err("OAuth refresh failed: ${err.describe()}")
+    }
+    let text = resp.text() ?? ""
+    if !resp.is_ok() {
+        return .Err("OAuth refresh returned HTTP ${resp.status}: $text")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    let new_access = root.str_or("access_token", "") ?? ""
+    if new_access.is_empty() {
+        return .Err("OAuth refresh response missing 'access_token'.")
+    }
+    let new_refresh = root.str_or("refresh_token", "") ?? ""
+    let expires_in = root.i64_or("expires_in", 3600) ?? 3600
+
+    .Ok(AuthProfile {
+        name: profile.name.clone(),
+        provider: profile.provider,
+        auth_kind: .OAuthBearer,
+        access_token: new_access,
+        refresh_token: if new_refresh.is_empty() { profile.refresh_token.clone() } else { new_refresh },
+        expires_at_s: if expires_in > 0 { now_s + expires_in } else { 0 },
+        token_url: profile.token_url.clone(),
+        client_id: profile.client_id.clone(),
+        client_secret: profile.client_secret.clone(),
+        base_url: profile.base_url.clone(),
+        model: profile.model.clone(),
+        account_label: profile.account_label.clone(),
+    })
+}
+
+/// Automatically refreshes the active OAuth token if it is expired or expiring within 60 seconds.
+pub fn ensure_fresh_config_auth(mut cfg: Config) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    if cfg.auth_kind != .OAuthBearer || cfg.auth_profile.is_empty() {
+        return .Ok(false)
+    }
+    let profiles = load_auth_store(cfg.auth_path)
+    let .Some(prof) = find_auth_profile(profiles, cfg.auth_profile) else {
+        return .Ok(false)
+    }
+    let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+    if prof.expires_at_s == 0 || now_s + 60 < prof.expires_at_s {
+        cfg.api_key = prof.access_token.clone()
+        return .Ok(false)
+    }
+    let refreshed = match refresh_oauth_profile(prof, now_s) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    cfg.api_key = refreshed.access_token.clone()
+    upsert_auth_profile(mut profiles, refreshed)
+    let _ = save_auth_store(cfg.auth_path, profiles)
+    .Ok(true)
+}

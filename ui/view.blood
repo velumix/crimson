@@ -1,0 +1,515 @@
+namespace crimson
+
+/// Top-level declarative Blood TUI render function for Crimson v0.3.
+pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock } {
+    let vw = v.width()
+    let vh = v.height()
+    if vw > 0u16 { s.term_cols = vw }
+    if vh > 0u16 { s.term_rows = vh }
+    s.width_method = v.width_method
+    clamp_scroll_states(mut s)
+    let pal = s.palette
+    let now_ns = std.sys.Clock.now()
+    let tick = now_ns / 80_000_000u64
+    let crimson_theme = pal == builtin_theme_palette("crimson")
+    let spin = tui_braille_spinner(tick)
+    let wave = tui_pulse_wave(tick)
+    let elapsed = if s.streaming { format_elapsed_tenths(now_ns, s.stream_start_ns) } else { "" }
+    let elapsed_pad = if elapsed.is_empty() { "" } else { " ${elapsed}" }
+
+    let mode_color = match s.cfg.mode {
+        .Build => pal.crimson
+        .Plan => pal.warn
+    }
+    let appr_color = if s.cfg.auto_approve { pal.ok } else { pal.orange }
+    let status_dot = if s.streaming {
+        "${spin} ${s.status_activity}${elapsed_pad} (Esc stop)"
+    } else {
+        "○ ready"
+    }
+    let status_color = if s.streaming {
+        tui_ember_color(tick, 3u64, crimson_theme, pal.ok)
+    } else {
+        pal.muted
+    }
+
+    v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill }) { mut v =>
+        // 1. Header bar
+        v.row(tui.Box {
+            background: pal.sidebar,
+            padding: .x(1),
+            gap: 2,
+            width: .Fill,
+            height: .Fixed(1),
+            align: .Center,
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.row(tui.Box { gap: 2, align: .Center }) { mut v =>
+                if !s.cfg.desktop_hosted {
+                    v.text("◆", .{ foreground: fx_pack(fx_gem_color(tick)), bold: true })
+                    fx_shimmer_ascii(mut v, "CRIMSON", tick, pal.sidebar, true)
+                }
+                v.text(s.active_title, .{ foreground: pal.text, bold: true })
+                if !s.git_branch.is_empty() {
+                    v.text("⎇ ${s.git_branch}", .{ foreground: pal.info })
+                }
+            }
+            v.row(tui.Box { gap: 1, align: .Center }) { mut v =>
+                v.badge(mode_label(s.cfg.mode), .{ foreground: pal.bg, background: mode_color, bold: true })
+                v.badge(approval_label(s.cfg.auto_approve), .{ foreground: pal.bg, background: appr_color, bold: true })
+                v.badge(code_mode_label(s.cfg.code_mode), .{ foreground: pal.bg, background: if s.cfg.code_mode { pal.purple } else { pal.muted }, bold: true })
+                v.badge(shell_engine_label(s.cfg.use_host_shell), .{ foreground: pal.bg, background: pal.info, bold: true })
+                v.button("model_chip_side", "${provider_label(s.cfg.provider)}/${s.cfg.model} ▾", .OpenModelPicker, .{
+                    foreground: pal.muted,
+                    background: pal.sidebar,
+                    bold: true,
+                })
+                let cost_lbl = if s.session_cost_micro_usd > 0u64 { " ${format_cost_micro_usd(s.session_cost_micro_usd)}" } else { "" }
+                v.text("${format_tokens(s.session_tokens)}${cost_lbl}", .{ foreground: pal.muted, dim: true })
+                v.text(status_dot, .{ foreground: status_color, bold: s.streaming })
+            }
+        }
+
+        v.divider(.{ foreground: pal.border })
+
+        // 2. Main split: Sidebar + Transcript/Composer
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            if s.show_sidebar {
+                v.col(tui.Box {
+                    background: pal.sidebar,
+                    border: .SplitThick,
+                    border_color: pal.border,
+                    padding: .xy(1, 1),
+                    gap: 1,
+                    width: .Fixed(28),
+                    height: .Fill,
+                }) { mut v =>
+                    v.button("new_sess", "+ New Session", .NewSession, .{
+                        foreground: pal.text,
+                        background: pal.crimson_dim,
+                        width: .Fill,
+                        bold: true,
+                    })
+                    v.text("SESSIONS (${s.sessions.len()})", .{ foreground: pal.muted, bold: true })
+                    v.scroll("sessions_list", tui.Scroll { width: .Fill, height: .Fill, gap: 0, offset_y: s.sidebar_scroll_y }) { mut v =>
+                        if s.sessions.is_empty() {
+                            v.text("(no saved sessions)", .{ foreground: pal.muted, dim: true })
+                        } else {
+                            let now_s = now_unix_s()
+                            let crimson_theme = pal == builtin_theme_palette("crimson")
+                            for item in s.sessions {
+                                v.indexed(item.id.to_u64()) { mut v =>
+                                    draw_session_pill(mut v, item, item.id == s.active_session_id, now_s, pal, crimson_theme)
+                                }
+                            }
+                        }
+                    }
+                    v.divider(.{ foreground: pal.border })
+                    let auth_state = if cli_provider_id(s.cfg.provider) is .Some(cid) {
+                        if cid == "opencode" && !s.opencode_warm_status.is_empty() {
+                            if s.opencode_warm_status == "warming..." {
+                                "cli: opencode (${spin} warming)"
+                            } else if s.opencode_warm_status == "warm" {
+                                "cli: opencode (● warm)"
+                            } else {
+                                "cli: opencode (${s.opencode_warm_status})"
+                            }
+                        } else {
+                            "cli: $cid (ready)"
+                        }
+                    } else if !s.cfg.auth_profile.is_empty() {
+                        "auth: ${s.cfg.auth_profile} (oauth)"
+                    } else if !s.cfg.api_key.is_empty() {
+                        "auth: api key"
+                    } else {
+                        "setup: /setup or /cli"
+                    }
+                    let auth_ok = is_cli_provider(s.cfg.provider) || !s.cfg.auth_profile.is_empty() || !s.cfg.api_key.is_empty()
+                    v.text("dir: ${s.shell.display_cwd()}", .{ foreground: pal.muted, dim: true })
+                    v.text("files: ${s.workspace_files.len()}  shell: ${shell_engine_label(s.cfg.use_host_shell)}", .{ foreground: pal.muted, dim: true })
+                    v.text("skills:${s.skills.len()} tpls:${s.templates.len()} th:${s.cfg.theme_name}", .{ foreground: pal.muted, dim: true })
+                    v.text(auth_state, .{ foreground: if auth_ok { pal.ok } else { pal.muted }, dim: !auth_ok })
+                }
+            }
+
+            // Right side: Transcript + Notice + Multi-line Composer
+            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                let t_metrics = compute_transcript_metrics(s)
+                let scroll_offset = if s.follow_tail {
+                    t_metrics.max_scroll
+                } else {
+                    std.num.min<u32>(s.scroll_y, t_metrics.max_scroll)
+                }
+                v.scroll("transcript", tui.Scroll {
+                    background: pal.bg,
+                    padding: .xy(1, 1),
+                    offset_y: scroll_offset,
+                    width: .Fill,
+                    height: .Fill,
+                    gap: 1,
+                }) { mut v =>
+                    if s.messages.is_empty() && !s.streaming {
+                        draw_welcome(mut v, s, pal, tick)
+                    } else {
+                        for i in 0..s.messages.len() {
+                            draw_message_card(mut v, i, s.messages[i], s, pal)
+                        }
+                        if s.streaming {
+                            let stream_hdr_col = tui_ember_color(tick, 0u64, crimson_theme, pal.crimson)
+                            if !s.streaming_thinking.is_empty() && s.cfg.show_thinking {
+                                v.col(tui.Box {
+                                    background: pal.think_bg,
+                                    border: .LeftThin,
+                                    border_color: pal.purple,
+                                    padding: .xy(2, 0),
+                                    width: .Fill,
+                                }) { mut v =>
+                                    v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+                                        v.text("${tui_ember_diamond(tick)}", .{ foreground: fx_pack(fx_gem_color(tick)), bold: true })
+                                        fx_shimmer_ascii(mut v, "THINKING", tick, pal.think_bg, true)
+                                        v.text(wave, .{ foreground: stream_hdr_col })
+                                        if !elapsed.is_empty() {
+                                            v.text(elapsed, .{ foreground: pal.muted, dim: true })
+                                        }
+                                    }
+                                    v.text(s.streaming_thinking, .{ foreground: pal.muted, italic: true, wrap: true })
+                                }
+                            }
+                            v.col(tui.Box {
+                                border: .LeftThin,
+                                border_color: stream_hdr_col,
+                                padding: .xy(2, 0),
+                                width: .Fill,
+                            }) { mut v =>
+                                v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+                                    fx_shimmer_ascii(mut v, "CRIMSON", tick, pal.bg, true)
+                                    v.text(spin, .{ foreground: fx_pack(fx_brand_ramp(tick * 60u64)), bold: true })
+                                    if !s.streaming_text.is_empty() && !s.status_activity.is_empty() {
+                                        v.text(s.status_activity, .{ foreground: stream_hdr_col, bold: true })
+                                    }
+                                    if !elapsed.is_empty() {
+                                        v.text(elapsed, .{ foreground: pal.muted, dim: true })
+                                    }
+                                }
+                                if s.streaming_text.is_empty() {
+                                    v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+                                        v.text(wave, .{ foreground: stream_hdr_col })
+                                        v.text("${s.status_activity}", .{ foreground: pal.muted, italic: true })
+                                    }
+                                } else {
+                                    let cursor_ch = if (tick % 6u64) < 3u64 { "▍" } else { "▌" }
+                                    draw_markdown_lines(mut v, "${s.streaming_text}${cursor_ch}", pal)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !s.notice.is_empty() {
+                    v.row(tui.Box {
+                        background: pal.card,
+                        padding: .x(2),
+                        width: .Fill,
+                        height: .Fixed(1),
+                    }) { mut v =>
+                        v.text(s.notice, .{ foreground: pal.warn })
+                    }
+                }
+
+                if !s.follow_tail && (s.streaming || !s.messages.is_empty()) && t_metrics.max_scroll > 0u32 {
+                    let lines_below = t_metrics.max_scroll.saturating_sub(scroll_offset)
+                    let pct = ((scroll_offset.to_u64() * 100u64) / t_metrics.max_scroll.to_u64()).to_u32()
+                    let hist_label = if s.streaming {
+                        "↑ Viewing history (${pct}% · ${lines_below} lines below · live output)"
+                    } else {
+                        "↑ Viewing history (${pct}% · ${lines_below} lines below)"
+                    }
+                    v.row(tui.Box {
+                        background: pal.sidebar,
+                        padding: .x(2),
+                        gap: 2,
+                        width: .Fill,
+                        height: .Fixed(1),
+                        align: .Center,
+                        justify: .SpaceBetween,
+                    }) { mut v =>
+                        v.text(hist_label, .{ foreground: pal.muted, dim: true })
+                        v.row(tui.Box { gap: 1, height: .Fixed(1), align: .Center }) { mut v =>
+                            v.button("jump_latest", " ↓ Jump to latest ", .JumpToBottom, .{
+                                foreground: pal.bg,
+                                background: pal.crimson,
+                                bold: true,
+                            })
+                            v.text("Ctrl+End", .{ foreground: pal.muted, dim: true })
+                        }
+                    }
+                }
+
+                // Multi-line prompt composer (auto-grows 3..8 rows)
+                let box_h = s.editor.line_count() + 2u16
+                let (crow, ccol) = s.editor.cursor_pos()
+                let composer_border = tui_pulse_border_color(tick, s.streaming, crimson_theme, pal)
+                v.col(tui.Box {
+                    background: pal.input_bg,
+                    border: .Rounded,
+                    border_color: composer_border,
+                    padding: .x(1),
+                    width: .Fill,
+                    height: .Fixed(box_h),
+                }) { mut v =>
+                    let is_empty = s.editor.text.is_empty()
+                    let shown = if is_empty {
+                        "Ask Crimson... (!cmd for shell, @file to attach, Shift+Enter newline, /help)"
+                    } else {
+                        s.editor.text.clone()
+                    }
+                    v.input_box("prompt", shown, .{
+                        foreground: if is_empty { pal.muted } else { pal.text },
+                        background: pal.input_bg,
+                        placeholder_color: pal.muted,
+                        cursor_col: if is_empty { 0 } else { ccol },
+                        cursor_row: if is_empty { 0 } else { crow },
+                        width: .Fill,
+                        multiline: true,
+                        is_placeholder: is_empty,
+                    })
+                }
+            }
+        }
+
+        // 3. Footer status bar
+        tui.kit.status_bar(
+            mut v,
+            "footer",
+            "Tab Mode  Ctrl+P @File  Ctrl+K Cmds  Ctrl+A Approve  Ctrl+O Think  Ctrl+T Tools  Esc Stop  Ctrl+C Quit",
+            "${s.messages.len()} msgs  |  ${format_tokens(s.session_tokens)}",
+        )
+
+        // 4. Interactive Tool Approval modal (ASK mode)
+        if s.pending_approval is .Some(pa) {
+            tui.kit.modal(mut v, "approval", "Approve Mutating Tool?", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.orange,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(64),
+                anchor: .Center,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                v.text("Tool: ${pa.name}", .{ foreground: pal.crimson, bold: true })
+                v.text(pa.preview, .{ foreground: pal.text, background: pal.code_bg, width: .Fill, wrap: true })
+                v.row(tui.Box { gap: 2, justify: .End, width: .Fill }) { mut v =>
+                    v.button("approve_yes", "[Y] Approve", .ApproveTool { approved: true }, .{
+                        foreground: pal.bg,
+                        background: pal.ok,
+                        bold: true,
+                    })
+                    v.button("approve_no", "[N] Deny", .ApproveTool { approved: false }, .{
+                        foreground: pal.bg,
+                        background: pal.danger,
+                        bold: true,
+                    })
+                }
+            }
+        }
+
+        // 4b. Live OAuth Browser / Device Sign-In modal
+        if s.oauth_prompt is .Some(info) {
+            tui.kit.modal(mut v, "oauth_modal", "OAuth Sign-In: ${info.provider_name} (Esc to cancel)", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.crimson,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(72),
+                anchor: .Center,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                v.text(info.message, .{ foreground: pal.text, bold: true, wrap: true })
+                if !info.user_code.is_empty() {
+                    v.text("Verification code: ${info.user_code}", .{ foreground: pal.warn, bold: true })
+                }
+                if !info.auth_url.is_empty() {
+                    v.text("Browser opened automatically (or open this URL manually):", .{ foreground: pal.muted })
+                    v.text(info.auth_url, .{ foreground: pal.info, background: pal.code_bg, width: .Fill, wrap: true })
+                }
+                v.text("Waiting for browser sign-in... Press Esc to skip (use local Ollama or /login later).", .{ foreground: pal.muted, italic: true })
+            }
+        }
+
+        // 4c. Guided OpenCode-First Setup & Onboarding modal (/setup)
+        if s.show_onboarding {
+            draw_onboarding_modal(s, mut v, pal)
+        }
+
+        // 5. Fuzzy File Picker modal (Ctrl+P)
+        if s.show_file_picker {
+            let matches = filtered_file_indices(s.workspace_files, s.file_query)
+            tui.kit.modal(mut v, "file_picker", "Attach Workspace File (@file) — Esc to close", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.info,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(64),
+                anchor: .TopCenter,
+                offset_y: 3,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                let q_empty = s.file_query.is_empty()
+                v.input_box("file_input", if q_empty { "Type filename to fuzzy-search..." } else { s.file_query.clone() }, .{
+                    foreground: if q_empty { pal.muted } else { pal.text },
+                    background: pal.input_bg,
+                    border: .Single,
+                    border_color: pal.border,
+                    padding: .x(1),
+                    width: .Fill,
+                    is_placeholder: q_empty,
+                })
+                if matches.is_empty() {
+                    v.text("No matching files in workspace.", .{ foreground: pal.muted, dim: true })
+                } else {
+                    for i in 0..matches.len() {
+                        let path = s.workspace_files[matches[i]]
+                        let sel = i == s.file_selected
+                        let mark = if sel { "▸ @" } else { "  @" }
+                        v.indexed(i) { mut v =>
+                            v.row(tui.Box {
+                                background: if sel { pal.crimson_dim } else { pal.card },
+                                padding: .x(1),
+                                width: .Fill,
+                            }) { mut v =>
+                                v.text("${mark}${path}", .{ foreground: pal.text, bold: sel })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5c. Clickable Model Picker (live `opencode models` + bundled catalog)
+        if s.show_model_picker {
+            let rows = model_picker_filtered(s.opencode_models, s.model_catalog, s.model_query)
+            let total = rows.len()
+            let max_rows: u64 = 14
+            let sel = if s.model_selected < total { s.model_selected } else { 0u64 }
+            let win_start = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
+            let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
+            tui.kit.modal(mut v, "model_picker", "Select Model — click a row, or ↑/↓ + Enter (Esc closes)", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.crimson,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(80),
+                anchor: .TopCenter,
+                offset_y: 2,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                let q_empty = s.model_query.is_empty()
+                v.input_box("model_input", if q_empty { "Filter models…  e.g. claude, gpt, opencode/" } else { s.model_query.clone() }, .{
+                    foreground: if q_empty { pal.muted } else { pal.text },
+                    background: pal.input_bg,
+                    border: .Single,
+                    border_color: pal.border,
+                    padding: .x(1),
+                    width: .Fill,
+                    is_placeholder: q_empty,
+                })
+                if s.models_loading {
+                    v.text("Querying `opencode models` for this workspace…", .{ foreground: pal.info })
+                }
+                if total == 0 {
+                    v.text("No models match yet. Ensure OpenCode is installed (/cli list), or clear the filter.", .{ foreground: pal.muted, dim: true, wrap: true })
+                } else {
+                    v.text("${total} model(s)  •  live OpenCode list first, then built-in catalog", .{ foreground: pal.muted, dim: true })
+                    for vi in win_start..win_end {
+                        let e = rows[vi]
+                        let is_sel = vi == sel
+                        let row_key = "${e.provider}/${e.id}"
+                        let current_key = "${provider_label(s.cfg.provider)}/${s.cfg.model}"
+                        let same_prov = provider_label(s.cfg.provider) == e.provider || (!e.base_url.is_empty() && e.base_url == s.cfg.base_url)
+                        let is_cur = row_key == current_key || (s.cfg.model == e.id && same_prov)
+                        let mark = if is_cur { "●" } else if is_sel { "▸" } else { " " }
+                        let label = "${mark}  ${e.provider}/${e.id}"
+                        v.indexed(vi) { mut v =>
+                            v.button("model_row", label, .SelectModelEntry {
+                                provider: e.provider.clone(),
+                                model: e.id.clone(),
+                                base_url: e.base_url.clone(),
+                            }, .{
+                                foreground: if is_sel { pal.bg } else { pal.text },
+                                background: if is_sel { pal.crimson } else if is_cur { pal.crimson_dim } else { pal.card },
+                                bold: is_sel || is_cur,
+                                width: .Fill,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Command Palette modal (Ctrl+K)
+        if s.show_palette {
+            let entries = default_palette_entries()
+            let matches = filtered_palette_indices(s.palette_query)
+            tui.kit.modal(mut v, "palette", "Command Palette (Esc to close)", tui.Overlay {
+                background: pal.card,
+                border: .Rounded,
+                border_color: pal.crimson,
+                padding: .all(1),
+                gap: 1,
+                width: .Fixed(64),
+                anchor: .TopCenter,
+                offset_y: 3,
+                backdrop: true,
+                trap_focus: true,
+            }) { mut v =>
+                let q_empty = s.palette_query.is_empty()
+                v.input_box("palette_input", if q_empty { "Type to filter commands..." } else { s.palette_query.clone() }, .{
+                    foreground: if q_empty { pal.muted } else { pal.text },
+                    background: pal.input_bg,
+                    border: .Single,
+                    border_color: pal.border,
+                    padding: .x(1),
+                    width: .Fill,
+                    is_placeholder: q_empty,
+                })
+                if matches.is_empty() {
+                    v.text("No matching commands.", .{ foreground: pal.muted, dim: true })
+                } else {
+                    let p_total = matches.len()
+                    let p_max_rows: u64 = 14
+                    let p_sel = if s.palette_selected < p_total { s.palette_selected } else { 0u64 }
+                    let p_start = if p_sel >= p_max_rows { p_sel - p_max_rows + 1u64 } else { 0u64 }
+                    let p_end = if p_start + p_max_rows < p_total { p_start + p_max_rows } else { p_total }
+                    if p_total > p_max_rows {
+                        v.text("${p_sel + 1}/${p_total} commands  •  ↑/↓ or scroll, click or Enter", .{ foreground: pal.muted, dim: true })
+                    }
+                    for i in p_start..p_end {
+                        let e = entries[matches[i]]
+                        let sel = i == p_sel
+                        let mark = if sel { "▸ " } else { "  " }
+                        v.indexed(i) { mut v =>
+                            v.row_keyed("pal_row", tui.Box {
+                                background: if sel { pal.crimson_dim } else { pal.card },
+                                padding: .x(1),
+                                width: .Fill,
+                                justify: .SpaceBetween,
+                            }) { mut v =>
+                                v.text("${mark}${e.label}", .{ foreground: pal.text, bold: sel })
+                                v.text(e.hint, .{ foreground: pal.muted })
+                            }
+                            v.on_click(e.msg.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

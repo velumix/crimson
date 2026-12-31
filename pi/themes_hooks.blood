@@ -1,0 +1,417 @@
+namespace crimson
+
+/// Semantic color palette shared across Crimson TUI themes (crimson, dark, light, midnight, amber, custom JSON).
+@derive(Eq)
+pub struct ThemePalette {
+    pub bg: ui.tokens.PackedColor
+    pub sidebar: ui.tokens.PackedColor
+    pub card: ui.tokens.PackedColor
+    pub code_bg: ui.tokens.PackedColor
+    pub think_bg: ui.tokens.PackedColor
+    pub input_bg: ui.tokens.PackedColor
+    pub border: ui.tokens.PackedColor
+    pub crimson: ui.tokens.PackedColor
+    pub crimson_dim: ui.tokens.PackedColor
+    pub text: ui.tokens.PackedColor
+    pub muted: ui.tokens.PackedColor
+    pub ok: ui.tokens.PackedColor
+    pub warn: ui.tokens.PackedColor
+    pub info: ui.tokens.PackedColor
+    pub danger: ui.tokens.PackedColor
+    pub purple: ui.tokens.PackedColor
+    pub orange: ui.tokens.PackedColor
+    pub diff_add_bg: ui.tokens.PackedColor
+    pub diff_del_bg: ui.tokens.PackedColor
+}
+
+/// Declarative lifecycle hook rule loaded from `.crimson/hooks.json`.
+@derive(Eq)
+pub struct HookRule {
+    pub name: str
+    pub event: str
+    pub tool_pattern: str = "*"
+    pub arg_contains: str = ""
+    pub action: str = "allow"
+    pub reason: str = ""
+    pub text: str = ""
+}
+
+/// Pure-Blood extension command discovered from `.crimson/extensions/*.blood`.
+@derive(Eq)
+pub struct BloodExtensionCmd {
+    pub command: str
+    pub description: str
+    pub script_path: str
+}
+
+/// Combined registry of loaded hooks and Pure-Blood extension scripts.
+@derive(Eq)
+pub struct ExtensionRegistry {
+    pub hooks: Vec<HookRule> = []
+    pub commands: Vec<BloodExtensionCmd> = []
+}
+
+/// Decision returned by `before_tool` hooks.
+@derive(Eq)
+pub enum HookDecision {
+    Allow
+    Block { reason: str }
+}
+
+// ---------------------------------------------------------------------------
+// Themes (Built-in: crimson, dark, light, midnight, amber + Custom JSON)
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_color(raw: str) -> Option<ui.tokens.PackedColor> {
+    let s = raw.trim()
+    let hex = if s.starts_with("#") {
+        let v: view str = s[1..]
+        v.to_owned()
+    } else {
+        s
+    }
+    if hex.len() != 6u64 { return .None }
+    let r1 = hex_nibble(hex.byte(0)) ?? return .None
+    let r2 = hex_nibble(hex.byte(1)) ?? return .None
+    let g1 = hex_nibble(hex.byte(2)) ?? return .None
+    let g2 = hex_nibble(hex.byte(3)) ?? return .None
+    let b1 = hex_nibble(hex.byte(4)) ?? return .None
+    let b2 = hex_nibble(hex.byte(5)) ?? return .None
+    .Some(ui.tokens.PackedColor.rgb((r1 << 4u8) | r2, (g1 << 4u8) | g2, (b1 << 4u8) | b2))
+}
+
+pub fn builtin_theme_palette(name: str) -> ThemePalette {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "light" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(248, 250, 252),
+            sidebar: ui.tokens.PackedColor.rgb(241, 245, 249),
+            card: ui.tokens.PackedColor.rgb(255, 255, 255),
+            code_bg: ui.tokens.PackedColor.rgb(238, 242, 247),
+            think_bg: ui.tokens.PackedColor.rgb(243, 238, 252),
+            input_bg: ui.tokens.PackedColor.rgb(255, 255, 255),
+            border: ui.tokens.PackedColor.rgb(203, 213, 225),
+            crimson: ui.tokens.PackedColor.rgb(190, 18, 60),
+            crimson_dim: ui.tokens.PackedColor.rgb(253, 224, 230),
+            text: ui.tokens.PackedColor.rgb(15, 23, 42),
+            muted: ui.tokens.PackedColor.rgb(100, 116, 139),
+            ok: ui.tokens.PackedColor.rgb(5, 150, 105),
+            warn: ui.tokens.PackedColor.rgb(180, 83, 9),
+            info: ui.tokens.PackedColor.rgb(2, 132, 199),
+            danger: ui.tokens.PackedColor.rgb(220, 38, 38),
+            purple: ui.tokens.PackedColor.rgb(126, 34, 206),
+            orange: ui.tokens.PackedColor.rgb(194, 65, 12),
+            diff_add_bg: ui.tokens.PackedColor.rgb(220, 252, 231),
+            diff_del_bg: ui.tokens.PackedColor.rgb(254, 226, 226),
+        }
+    }
+    if low == "dark" || low == "pi" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(15, 18, 24),
+            sidebar: ui.tokens.PackedColor.rgb(21, 26, 35),
+            card: ui.tokens.PackedColor.rgb(28, 34, 46),
+            code_bg: ui.tokens.PackedColor.rgb(18, 22, 30),
+            think_bg: ui.tokens.PackedColor.rgb(26, 22, 38),
+            input_bg: ui.tokens.PackedColor.rgb(24, 30, 41),
+            border: ui.tokens.PackedColor.rgb(54, 65, 86),
+            crimson: ui.tokens.PackedColor.rgb(56, 189, 248),
+            crimson_dim: ui.tokens.PackedColor.rgb(14, 74, 110),
+            text: ui.tokens.PackedColor.rgb(236, 242, 248),
+            muted: ui.tokens.PackedColor.rgb(148, 163, 184),
+            ok: ui.tokens.PackedColor.rgb(52, 211, 153),
+            warn: ui.tokens.PackedColor.rgb(251, 191, 36),
+            info: ui.tokens.PackedColor.rgb(96, 165, 250),
+            danger: ui.tokens.PackedColor.rgb(248, 113, 113),
+            purple: ui.tokens.PackedColor.rgb(192, 132, 252),
+            orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+            diff_add_bg: ui.tokens.PackedColor.rgb(14, 38, 30),
+            diff_del_bg: ui.tokens.PackedColor.rgb(48, 18, 24),
+        }
+    }
+    if low == "midnight" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(6, 6, 10),
+            sidebar: ui.tokens.PackedColor.rgb(12, 12, 18),
+            card: ui.tokens.PackedColor.rgb(18, 18, 28),
+            code_bg: ui.tokens.PackedColor.rgb(10, 10, 16),
+            think_bg: ui.tokens.PackedColor.rgb(20, 14, 30),
+            input_bg: ui.tokens.PackedColor.rgb(16, 16, 24),
+            border: ui.tokens.PackedColor.rgb(44, 40, 68),
+            crimson: ui.tokens.PackedColor.rgb(167, 139, 250),
+            crimson_dim: ui.tokens.PackedColor.rgb(76, 29, 149),
+            text: ui.tokens.PackedColor.rgb(244, 244, 255),
+            muted: ui.tokens.PackedColor.rgb(138, 138, 168),
+            ok: ui.tokens.PackedColor.rgb(52, 211, 153),
+            warn: ui.tokens.PackedColor.rgb(250, 204, 21),
+            info: ui.tokens.PackedColor.rgb(56, 189, 248),
+            danger: ui.tokens.PackedColor.rgb(251, 113, 133),
+            purple: ui.tokens.PackedColor.rgb(196, 181, 253),
+            orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+            diff_add_bg: ui.tokens.PackedColor.rgb(12, 34, 26),
+            diff_del_bg: ui.tokens.PackedColor.rgb(42, 14, 22),
+        }
+    }
+    if low == "amber" {
+        return ThemePalette {
+            bg: ui.tokens.PackedColor.rgb(16, 13, 10),
+            sidebar: ui.tokens.PackedColor.rgb(24, 19, 14),
+            card: ui.tokens.PackedColor.rgb(34, 27, 19),
+            code_bg: ui.tokens.PackedColor.rgb(20, 16, 11),
+            think_bg: ui.tokens.PackedColor.rgb(30, 23, 16),
+            input_bg: ui.tokens.PackedColor.rgb(28, 22, 15),
+            border: ui.tokens.PackedColor.rgb(88, 66, 40),
+            crimson: ui.tokens.PackedColor.rgb(245, 158, 11),
+            crimson_dim: ui.tokens.PackedColor.rgb(120, 53, 15),
+            text: ui.tokens.PackedColor.rgb(254, 243, 199),
+            muted: ui.tokens.PackedColor.rgb(180, 152, 112),
+            ok: ui.tokens.PackedColor.rgb(132, 204, 22),
+            warn: ui.tokens.PackedColor.rgb(251, 191, 36),
+            info: ui.tokens.PackedColor.rgb(253, 186, 116),
+            danger: ui.tokens.PackedColor.rgb(248, 113, 113),
+            purple: ui.tokens.PackedColor.rgb(217, 119, 6),
+            orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+            diff_add_bg: ui.tokens.PackedColor.rgb(28, 38, 14),
+            diff_del_bg: ui.tokens.PackedColor.rgb(48, 18, 14),
+        }
+    }
+    // Default: Crimson dark palette
+    ThemePalette {
+        bg: ui.tokens.PackedColor.rgb(12, 12, 17),
+        sidebar: ui.tokens.PackedColor.rgb(18, 18, 25),
+        card: ui.tokens.PackedColor.rgb(24, 24, 34),
+        code_bg: ui.tokens.PackedColor.rgb(16, 16, 23),
+        think_bg: ui.tokens.PackedColor.rgb(20, 18, 28),
+        input_bg: ui.tokens.PackedColor.rgb(21, 21, 30),
+        border: ui.tokens.PackedColor.rgb(48, 48, 66),
+        crimson: ui.tokens.PackedColor.rgb(225, 29, 72),
+        crimson_dim: ui.tokens.PackedColor.rgb(136, 19, 55),
+        text: ui.tokens.PackedColor.rgb(241, 245, 249),
+        muted: ui.tokens.PackedColor.rgb(148, 163, 184),
+        ok: ui.tokens.PackedColor.rgb(52, 211, 153),
+        warn: ui.tokens.PackedColor.rgb(251, 191, 36),
+        info: ui.tokens.PackedColor.rgb(56, 189, 248),
+        danger: ui.tokens.PackedColor.rgb(248, 113, 113),
+        purple: ui.tokens.PackedColor.rgb(192, 132, 252),
+        orange: ui.tokens.PackedColor.rgb(251, 146, 60),
+        diff_add_bg: ui.tokens.PackedColor.rgb(14, 36, 28),
+        diff_del_bg: ui.tokens.PackedColor.rgb(44, 16, 22),
+    }
+}
+
+/// Resolves a built-in theme OR custom `.crimson/themes/<name>.json` color override palette.
+pub fn resolve_theme_palette(name: str, workspace: str) -> ThemePalette needs { std.sys.Fs } {
+    let base = builtin_theme_palette(name)
+    let clean = name.trim()
+    if clean.is_empty() { return base }
+    let flavor = std.path.host_flavor()
+    let path = if workspace == "." || workspace.is_empty() {
+        ".crimson/themes/${clean}.json"
+    } else {
+        std.path.join_in(flavor, workspace, ".crimson/themes/${clean}.json")
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { return base }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(text)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let p = base
+    if parse_hex_color(cur.str_or("bg", "") ?? "") is .Some(c) { p.bg = c }
+    if parse_hex_color(cur.str_or("sidebar", "") ?? "") is .Some(c) { p.sidebar = c }
+    if parse_hex_color(cur.str_or("card", "") ?? "") is .Some(c) { p.card = c }
+    if parse_hex_color(cur.str_or("accent", "") ?? "") is .Some(c) { p.crimson = c }
+    if parse_hex_color(cur.str_or("accent_dim", "") ?? "") is .Some(c) { p.crimson_dim = c }
+    if parse_hex_color(cur.str_or("text", "") ?? "") is .Some(c) { p.text = c }
+    if parse_hex_color(cur.str_or("muted", "") ?? "") is .Some(c) { p.muted = c }
+    if parse_hex_color(cur.str_or("border", "") ?? "") is .Some(c) { p.border = c }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Extensions & Declarative Lifecycle Hooks
+// ---------------------------------------------------------------------------
+
+/// Project instruction / config files and resource directories that feed the live harness.
+/// The TUI file watcher polls these so edits hot-reload without restarting Crimson.
+pub fn harness_watch_files(workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = if workspace.is_empty() { "." } else { workspace }
+    let paths: Vec<str> = []
+
+    let exact: Vec<str> = [
+        ".crimson/hooks.json",
+        ".crimson/models.json",
+        "AGENTS.md",
+        "CRIMSON.md",
+        "CLAUDE.md",
+    ]
+    for rel in exact {
+        paths.push(std.path.join(root, rel))
+    }
+
+    // Flat resource directories plus one level of `<skill>/SKILL.md` for skill roots.
+    let dirs: Vec<str> = [
+        ".crimson/skills",
+        ".pi/skills",
+        ".crimson/prompts",
+        ".crimson/extensions",
+        ".crimson/themes",
+    ]
+    for rel_dir in dirs {
+        let dir = std.path.join(root, rel_dir)
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            let full = std.path.join(dir, e.name)
+            let is_dir = match e.kind {
+                .Dir => true,
+                _ => false,
+            }
+            if is_dir {
+                let children = std.sys.Fs.list(full) ?? []
+                for c in children {
+                    paths.push(std.path.join(full, c.name))
+                }
+            } else {
+                paths.push(full)
+            }
+        }
+    }
+    paths
+}
+
+/// Cheap content fingerprint (file count + total bytes + additive byte sum) of the
+/// watched harness files. Missing/unreadable files contribute nothing. Polled by the
+/// TUI watcher task; a change triggers the normal `/reload` path.
+pub fn harness_fingerprint(workspace: str) -> u64 needs { std.sys.Fs } {
+    let paths = harness_watch_files(workspace)
+    let count: u64 = 0
+    let total: u64 = 0
+    let sum: u64 = 0
+    for p in paths {
+        let bytes = std.sys.Fs.read(p) ?? []
+        if bytes.is_empty() { continue }
+        count += 1
+        total += bytes.len()
+        for b in bytes {
+            sum += b.to_u64()
+        }
+    }
+    count * 1_000_000_000u64 + total * 257u64 + sum
+}
+
+/// Loads declarative hooks from `.crimson/hooks.json` and Pure-Blood extension commands from `.crimson/extensions/*.blood`.
+pub fn load_extension_registry(workspace: str) -> ExtensionRegistry needs { std.sys.Fs } {
+    let reg = ExtensionRegistry {}
+    let flavor = std.path.host_flavor()
+    let ws = if workspace.is_empty() { "." } else { workspace }
+
+    // 1. Declarative hooks (.crimson/hooks.json)
+    let hooks_path = std.path.join_in(flavor, ws, ".crimson/hooks.json")
+    let htext = std.sys.Fs.read_text(hooks_path) ?? ""
+    if !htext.trim().is_empty() {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(htext)
+        let root = std.json.Cursor.new(buf.view_of())
+        if (try root.field("hooks")) is .Ok(hc_in) {
+            let hc = hc_in
+            while (hc.next_elem() ?? .None) is .Some(item) {
+                let ev = std.text.ascii_lower_str(item.str_or("event", "") ?? "")
+                if ev.is_empty() { continue }
+                reg.hooks.push(HookRule {
+                    name: item.str_or("name", "hook") ?? "hook",
+                    event: ev,
+                    tool_pattern: item.str_or("tool_pattern", "*") ?? "*",
+                    arg_contains: item.str_or("arg_contains", "") ?? "",
+                    action: std.text.ascii_lower_str(item.str_or("action", "allow") ?? "allow"),
+                    reason: item.str_or("reason", "Blocked by workspace hook") ?? "Blocked by workspace hook",
+                    text: item.str_or("text", "") ?? "",
+                })
+            }
+        }
+    }
+
+    // 2. Pure-Blood extension commands (.crimson/extensions/*.blood)
+    let ext_dir = std.path.join_in(flavor, ws, ".crimson/extensions")
+    let entries = std.sys.Fs.list(ext_dir) ?? []
+    for e in entries {
+        if e.kind != .File || !std.text.ascii_lower_str(e.name).ends_with(".blood") { continue }
+        let full = std.path.join_in(flavor, ext_dir, e.name)
+        let src = std.sys.Fs.read_text(full) ?? ""
+        let stem_v: view str = e.name[0..(e.name.len() - 6)]
+        let cmd_name = stem_v.to_owned()
+        let desc = "Pure-Blood extension (${e.name})"
+        for line in src.lines() {
+            let t = line.trim()
+            if t.starts_with("/// @command ") {
+                let rest_v: view str = t[13..]
+                let rest = rest_v.to_owned().trim()
+                if (try rest.find(" ")) is .Ok(sp) {
+                    let cv: view str = rest[0..sp]
+                    cmd_name = cv.to_owned().trim()
+                    let dv: view str = rest[(sp + 1)..]
+                    desc = dv.to_owned().trim()
+                } else if !rest.is_empty() {
+                    cmd_name = rest
+                }
+                break
+            }
+        }
+        reg.commands.push(BloodExtensionCmd {
+            command: cmd_name,
+            description: desc,
+            script_path: full,
+        })
+    }
+    reg
+}
+
+/// Evaluates `before_tool` hooks (e.g. protecting `.env` or blocking destructive commands).
+pub fn evaluate_before_tool_hooks(reg: ExtensionRegistry, tool_name: str, args_json: str) -> HookDecision {
+    let low_args = std.text.ascii_lower_str(args_json)
+    for h in reg.hooks {
+        if h.event != "before_tool" { continue }
+        if !glob_match(h.tool_pattern, tool_name) { continue }
+        if !h.arg_contains.is_empty() && !low_args.contains(std.text.ascii_lower_str(h.arg_contains)) {
+            continue
+        }
+        if h.action == "block" || h.action == "deny" {
+            return .Block { reason: "[hook:${h.name}] ${h.reason}" }
+        }
+    }
+    .Allow
+}
+
+/// Applies `before_prompt` hooks (prepend/append project instructions automatically).
+pub fn apply_before_prompt_hooks(reg: ExtensionRegistry, prompt: str) -> str {
+    let out = prompt.clone()
+    for h in reg.hooks {
+        if h.event != "before_prompt" || h.text.is_empty() { continue }
+        if h.action == "prepend" {
+            out = "${h.text}\n${out}"
+        } else if h.action == "append" {
+            out = "${out}\n${h.text}"
+        }
+    }
+    out
+}
+
+/// Finds a registered Pure-Blood extension command by slash name.
+pub fn find_extension_command(reg: ExtensionRegistry, cmd_name: str) -> Option<BloodExtensionCmd> {
+    let target = std.text.ascii_lower_str(cmd_name.trim())
+    for c in reg.commands {
+        if std.text.ascii_lower_str(c.command) == target {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}

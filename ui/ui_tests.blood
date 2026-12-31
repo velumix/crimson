@@ -1,0 +1,484 @@
+namespace crimson
+
+test "session pill elides by cell width and remains clickable across the age label" {
+    let app = tui.TestApp.new<AppMsg>(24, 3)
+    let pal = builtin_theme_palette("crimson")
+    let item = SessionSummary {
+        id: 42, title: "Crimson Pure Blood Project", updated_at: 1_000,
+        provider: "", model: "", prompt_tokens: 0, completion_tokens: 0,
+    }
+    let _ = app.draw { mut v => draw_session_pill(mut v, item, false, 3_760, pal, true) }
+    assert app.row(0).contains("… 46m")
+    let idx = app.click(22, 0) ?? std.u32.MAX
+    assert app.rt.msg_at(idx) is .Some(.SelectSession { id: 42 })
+    let _ = app.draw { mut v => draw_session_pill(mut v, item, true, 3_760, pal, true) }
+    assert app.row(0).starts_with("◖Crimson Pure Blood…")
+    assert app.row(0).ends_with(" ●◗")
+    let key_idx = app.press(terminal.KEY_ENTER, 0) ?? std.u32.MAX
+    assert app.rt.msg_at(key_idx) is .Some(.SelectSession { id: 42 })
+    assert session_age(100, 110) == "now"
+    assert session_age(3_700, 100) == "1h"
+    assert session_age(86_500, 100) == "1d"
+}
+
+test "crimson tui renders syntax code diffs thinking approval modal oauth and file picker" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.write_text("main.blood", "pub fn main() -> u8 { 0u8 }\n")?
+        let s = AppState.new(Config {})
+        s.git_branch = "main"
+        s.workspace_files = collect_workspace_files(".", 50)
+        init_app_sessions(mut s)
+
+        let app = tui.TestApp.new<AppMsg>(120, 34)
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("CRIMSON")
+        assert app.contains("git:main")
+
+        // When hosted inside Crimson's desktop window, omit the redundant CRIMSON header label
+        s.cfg.desktop_hosted = true
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert !app.contains("◆ CRIMSON")
+        assert app.contains("git:main")
+        s.cfg.desktop_hosted = false
+
+        // Trigger OAuth login via /login openrouter and verify OAuth modal renders
+        let oauth_jobs: u64 = 0
+        s.editor.insert_text("/login openrouter")
+        let _ = submit_prompt(mut s, { move _ => oauth_jobs += 1 }, { _ => () }, { _ => () }, { _ => () })
+        assert oauth_jobs == 1
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("OAuth Sign-In: openrouter")
+        let _ = handle_app_msg(mut s, .OAuthSuccess {
+            request_id: s.oauth_request_id,
+            profile: AuthProfile {
+                name: "openrouter",
+                provider: .OpenAiCompat,
+                auth_kind: .ApiKey,
+                access_token: "sk-or-test",
+                base_url: "https://openrouter.ai/api/v1",
+                model: "anthropic/claude-sonnet-4",
+            },
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.auth_profile == "openrouter"
+
+        // Submit prompt with @main.blood attachment
+        s.editor.insert_text("Check @main.blood")
+        let sent_count: u64 = 0
+        let _ = submit_prompt(mut s, { move _ => sent_count += 1 }, { _ => () }, { _ => () }, { _ => () })
+        assert sent_count == 1
+        assert s.streaming
+
+        // Stream thinking + code block + usage
+        let rid = s.active_request_id
+        let _ = handle_app_msg(mut s, .ThinkingDelta { request_id: rid, text: "Inspecting entry point" }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = handle_app_msg(mut s, .StreamDelta { request_id: rid, text: "```blood\npub fn hi() {}\n```" }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = handle_app_msg(mut s, .UsageUpdate {
+            request_id: rid,
+            session_id: s.active_session_id,
+            usage: TokenUsage { prompt_tokens: 200, completion_tokens: 50, total_tokens: 250 },
+        }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("THINKING")
+        assert app.contains("pub fn hi()")
+        assert app.contains("250 tok")
+
+        // Tool approval modal
+        let approved_val = false
+        let _ = handle_app_msg(mut s, .ApprovalNeeded {
+            request_id: rid,
+            name: "edit_file",
+            preview: "path: main.blood",
+        }, { move _ => () }, { _ => () }, { _ => () })
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("Approve Mutating Tool?")
+        let _ = handle_app_msg(mut s, .ApproveTool { approved: true }, { move _ => () }, { a => approved_val = a }, { _ => () })
+        assert approved_val
+
+        // Finish turn + open Ctrl+P file picker
+        let _ = handle_app_msg(mut s, .TurnDone {
+            request_id: rid,
+            session_id: s.active_session_id,
+            final_text: "",
+            final_thinking: "",
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.streaming
+
+        let _ = handle_app_msg(mut s, .OpenFilePicker, { move _ => () }, { _ => () }, { _ => () })
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("@main.blood")
+
+        // Direct !cmd shell shortcut dispatches ShellExec and renders result card
+        let _ = handle_app_msg(mut s, .CloseFilePicker, { move _ => () }, { _ => () }, { _ => () })
+        let sh_jobs: u64 = 0
+        s.editor.insert_text("!echo hello crsh")
+        let _ = submit_prompt(mut s, { move _ => sh_jobs += 1 }, { _ => () }, { _ => () }, { _ => () })
+        assert sh_jobs == 1
+        assert s.streaming
+        let _ = handle_app_msg(mut s, .ShellFinished {
+            request_id: s.active_request_id,
+            session_id: s.active_session_id,
+            command: "echo hello crsh",
+            ok: true,
+            exit_code: 0,
+            output: "hello crsh\n",
+            elapsed_ms: 1,
+            shell: s.shell.clone(),
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.streaming
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("echo hello crsh")
+    }
+}
+
+test "crimson onboarding wizard guides opencode setup first then cli switching" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        let s = AppState.new(Config {})
+        init_app_sessions(mut s)
+        s.detected_clis = [
+            CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", resolved_path: "opencode.exe", installed: true, role_hint: "Step 1 primary" },
+            CliBackendInfo { id: "antigravity", label: "Antigravity (agy)", binary: "agy", resolved_path: "agy.exe", installed: true, role_hint: "Google CLI" },
+            CliBackendInfo { id: "muse", label: "Muse", binary: "muse", resolved_path: "muse.exe", installed: true, role_hint: "Meta CLI" },
+            CliBackendInfo { id: "chatgpt", label: "ChatGPT (Codex)", binary: "codex", resolved_path: "codex.exe", installed: true, role_hint: "OpenAI CLI" },
+        ]
+        s.show_onboarding = true
+        s.onboarding_step = 0u8
+
+        let app = tui.TestApp.new<AppMsg>(120, 34)
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("Step 1: OpenCode First")
+        assert app.contains("OpenCode")
+        assert app.contains("Antigravity")
+        assert app.contains("Muse")
+        assert app.contains("ChatGPT")
+
+        // Trigger Step 1 OpenCode setup and verify worker job + progress modal
+        let setup_jobs: u64 = 0
+        let _ = handle_app_msg(mut s, .StartOpenCodeSetup { with_ai: false }, { move _ => setup_jobs += 1 }, { _ => () }, { _ => () })
+        assert setup_jobs == 1
+        assert s.onboarding_step == 2u8
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("Running OpenCode Bootstrap")
+
+        // Complete onboarding -> sets onboarded=true, primary=opencode
+        let _ = handle_app_msg(mut s, .OnboardingDone {
+            request_id: s.onboarding_request_id,
+            report: OnboardingReport {
+                ok: true,
+                summary: "Onboarding complete!",
+                details: "OpenCode setup done.",
+                detected_clis: s.detected_clis.clone(),
+                enabled_clis: ["opencode", "antigravity", "muse", "chatgpt"],
+                primary_preset: "opencode",
+            },
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.show_onboarding
+        assert s.cfg.onboarded
+        assert s.cfg.provider == .CliOpenCode
+
+        // Switch seamlessly to Antigravity, Muse, and ChatGPT via /cli
+        s.editor.insert_text("/cli antigravity")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliAntigravity
+
+        s.editor.insert_text("/cli muse")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliMuse
+
+        s.editor.insert_text("/cli chatgpt")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliChatGpt
+
+        // Verify Pi harness slash commands (/theme, /thinking, /model @smart, /tasks add)
+        s.editor.insert_text("/theme amber")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.theme_name == "amber"
+
+        s.editor.insert_text("/thinking xhigh")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.thinking_level == .XHigh
+
+        s.editor.insert_text("/model @smart")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .Anthropic
+        assert s.cfg.model == "claude-opus-4-6"
+
+        // Verify direct in-TUI /blood Code Mode dispatch and tool card rendering
+        let blood_jobs: u64 = 0
+        s.editor.insert_text("/blood println(\"hello blood\")")
+        let _ = submit_prompt(mut s, { move _ => blood_jobs += 1 }, { _ => () }, { _ => () }, { _ => () })
+        assert blood_jobs == 1
+        assert s.streaming
+        let _ = handle_app_msg(mut s, .BloodFinished {
+            request_id: s.active_request_id,
+            session_id: s.active_session_id,
+            ok: true,
+            summary: "run_blood ok (1 calls, 42ms)",
+            output: "hello blood\n",
+            shell: s.shell.clone(),
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.streaming
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("run_blood")
+        assert app.contains("hello blood")
+    }
+}
+
+test "provider picker persists preset cli routing mode and url selections" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        let s = AppState.new(Config {})
+        init_app_sessions(mut s)
+
+        // Cloud/local API preset from the palette or /provider must persist.
+        let _ = handle_app_msg(mut s, .RunPreset { preset: "ollama" }, { move _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .OpenAiCompat
+        assert s.cfg.base_url.contains("11434")
+        let saved_ollama = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_ollama.contains("\"provider\": \"openai-compat\"")
+        assert saved_ollama.contains("11434")
+
+        // /provider <cli> routes through the full CLI backend flow and persists.
+        s.editor.insert_text("/provider opencode")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        assert s.cfg.provider == .CliOpenCode
+        let saved_cli = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_cli.contains("\"provider\": \"opencode\"")
+
+        // /mode and /url slash commands persist their fields.
+        s.editor.insert_text("/mode plan")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        let saved_mode = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_mode.contains("\"mode\": \"plan\"")
+
+        s.editor.insert_text("/url http://127.0.0.1:9999/v1")
+        let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
+        let saved_url = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved_url.contains("127.0.0.1:9999")
+    }
+}
+
+test "clickable model picker merges loads and selects opencode models" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        // Pure merge / de-dup / filter logic.
+        let oc: Vec<ModelEntry> = [
+            ModelEntry { id: "big-pickle", provider: "opencode", base_url: "cli://opencode" },
+        ]
+        let cat: Vec<ModelEntry> = [
+            ModelEntry { id: "big-pickle", provider: "opencode", base_url: "cli://opencode" },
+            ModelEntry { id: "claude-sonnet-4-6", provider: "anthropic", base_url: "https://api.anthropic.com/v1" },
+        ]
+        let all = model_picker_filtered(oc, cat, "")
+        assert all.len() == 2
+        let only_claude = model_picker_filtered(oc, cat, "claude")
+        assert only_claude.len() == 1
+        assert only_claude[0].id == "claude-sonnet-4-6"
+
+        let s = AppState.new(Config {})
+        init_app_sessions(mut s)
+
+        // Opening requests the live OpenCode list exactly once.
+        let jobs: u64 = 0
+        let _ = handle_app_msg(mut s, .OpenModelPicker, { move _ => jobs += 1 }, { _ => () }, { _ => () })
+        assert s.show_model_picker
+        assert s.models_loading
+        assert jobs == 1
+
+        let rid = s.models_request_id
+        let loaded: Vec<ModelEntry> = [
+            ModelEntry { id: "opencode/big-pickle", provider: "opencode", base_url: "cli://opencode" },
+            ModelEntry { id: "opencode/crux-alpha-free", provider: "opencode", base_url: "cli://opencode" },
+        ]
+        let _ = handle_app_msg(mut s, .ModelsLoaded { request_id: rid, entries: loaded }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.models_loading
+        assert s.opencode_models.len() == 2
+
+        // Mouse wheel scrolls inside the open Model Picker instead of the transcript behind it.
+        let _ = handle_app_msg(mut s, .OpenModelPicker, { move _ => () }, { _ => () }, { _ => () })
+        let empty_raw: [u8] = []
+        assert s.model_selected == 0
+        let ms_down = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 40u32, row: 10u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert ms_down == .Redraw
+        assert s.model_selected == 1
+        let ms_up = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 40u32, row: 10u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert ms_up == .Redraw
+        assert s.model_selected == 0
+
+        // Clicking a row selects + persists the full provider/model id.
+        let _ = handle_app_msg(mut s, .SelectModelEntry {
+            provider: "opencode",
+            model: "opencode/crux-alpha-free",
+            base_url: "cli://opencode",
+        }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.show_model_picker
+        assert s.cfg.provider == .CliOpenCode
+        assert s.cfg.model == "opencode/crux-alpha-free"
+        let saved = std.sys.Fs.read_text(".crimson/config.json") ?? ""
+        assert saved.contains("crux-alpha-free")
+    }
+}
+
+test "chat scroll clamps bounds, avoids tail teleport, handles wrapped text, Ctrl+End, scrollbar, and sidebar" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.MemFs, std.sys.SystemEnv } {
+        let s = AppState.new(Config {})
+        s.cfg.desktop_hosted = true
+        s.db_enabled = false
+
+        // Populate 20 messages including a long wrapped paragraph (no newlines) so transcript overflows
+        for i in 0..18 {
+            s.messages.push(ChatMessage {
+                role: if i % 2 == 0 { .User } else { .Assistant },
+                content: "Message number $i line one\nSecond line of message $i",
+            })
+        }
+        s.messages.push(ChatMessage {
+            role: .Assistant,
+            content: "Wrapped paragraph alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty TAIL_MARKER_END",
+        })
+
+        let app = tui.TestApp.new<AppMsg>(100, 30)
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert s.term_cols == 100u16 && s.term_rows == 30u16
+        assert s.follow_tail
+        // Wrapped tail marker must be visible at bottom when pinned to tail
+        assert app.contains("TAIL_MARKER_END")
+        let bottom_y = s.scroll_y
+        assert bottom_y > 10u32
+
+        // 1) Scrolling up from follow_tail backs up cleanly from bottom (must NOT teleport to 0!)
+        let empty_raw: [u8] = []
+        let a1 = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 60u32, row: 12u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert a1 == .Redraw
+        assert !s.follow_tail
+        // desktop_hosted uses 1 row per SGR event (since ui.terminal emits 3 SGR events per wheel notch)
+        assert s.scroll_y == bottom_y - 1u32
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("Jump to latest")
+
+        // 2) Scrolling down 1 step re-engages follow_tail and never overshoots into blank void
+        let a2 = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 60u32, row: 12u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert a2 == .Redraw
+        assert s.follow_tail
+        assert s.scroll_y == bottom_y
+        // Extra scroll down at bottom is clamped (no redraw, no void)
+        let a3 = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 60u32, row: 12u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert a3 == .None
+        assert s.follow_tail && s.scroll_y == bottom_y
+
+        // 3) Ctrl+Home jumps to top (scroll_y == 0) and Ctrl+End jumps back to bottom!
+        let kh = handle_app_event(
+            mut s,
+            terminal.Event.Key { code: terminal.KEY_HOME, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 0u32, us_key: .None },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert kh == .Redraw
+        assert !s.follow_tail && s.scroll_y == 0u32
+        let _ = app.draw { mut v => draw_app(mut s, mut v) }
+        assert app.contains("Message number 0")
+
+        let ke = handle_app_event(
+            mut s,
+            terminal.Event.Key { code: terminal.KEY_END, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 0u32, us_key: .None },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert ke == .Redraw
+        assert s.follow_tail && s.scroll_y == bottom_y
+
+        // 4) Scrollbar click & drag scrubs to top and back to bottom
+        let m = compute_transcript_metrics(s)
+        assert m.has_scrollbar
+        let sp = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: m.bar_col, row: m.top_row, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert sp == .Redraw && s.dragging_scrollbar && !s.follow_tail && s.scroll_y == 0u32
+        let sd = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_DRAG, button: 0u8, col: m.bar_col, row: m.bottom_row - 1u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert sd == .Redraw && s.follow_tail
+        let _ = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0u8, col: m.bar_col, row: m.bottom_row - 1u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert !s.dragging_scrollbar
+
+        // 5) Mouse wheel over sidebar scrolls sessions_list without touching chat scroll
+        for si in 0..30 {
+            s.sessions.push(SessionSummary {
+                id: (si + 1).to_i64(),
+                title: "Session #$si",
+                updated_at: 1000,
+                provider: "", model: "", prompt_tokens: 0, completion_tokens: 0,
+            })
+        }
+        let sb_down = handle_app_event(
+            mut s,
+            terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 10u32, row: 10u32, mods: 0u8, sub_x: 0u8, sub_y: 0u8 },
+            empty_raw,
+            { move _ => () }, { _ => () }, { _ => () }, { _ => () },
+        )
+        assert sb_down == .Redraw
+        assert s.sidebar_scroll_y == 1u32
+        assert s.follow_tail && s.scroll_y == bottom_y
+
+        // 6) Tall window (166x50) with short chat fits with zero scroll offset (never clips top!)
+        let s_tall = AppState.new(Config {})
+        s_tall.db_enabled = false
+        for j in 0..6 {
+            s_tall.messages.push(ChatMessage { role: .User, content: "Tall chat msg $j\nline 2\nline 3" })
+        }
+        let tall_app = tui.TestApp.new<AppMsg>(166, 50)
+        let _ = tall_app.draw { mut v => draw_app(mut s_tall, mut v) }
+        assert s_tall.scroll_y == 0u32 && s_tall.follow_tail
+        assert tall_app.contains("Tall chat msg 0")
+        assert tall_app.contains("Tall chat msg 5")
+    }
+}
+
+test "fx color math and animated ramps stay valid" {
+    let black = fx_rgb(0u64, 0u64, 0u64)
+    let white = fx_rgb(255u64, 255u64, 255u64)
+    assert fx_mix(black, white, 0u64).r == 0u8
+    assert fx_mix(black, white, 1000u64).r == 255u8
+    let mid = fx_mix(black, white, 500u64)
+    assert mid.r > 120u8 && mid.r < 136u8
+    for t in 0..40u64 {
+        let _ = fx_pack(fx_brand_ramp(t * 137u64))
+        for i in 0..24u64 {
+            let _ = fx_pack(fx_title_color(t, i))
+        }
+    }
+    assert fx_hash(7u64) != fx_hash(8u64)
+}

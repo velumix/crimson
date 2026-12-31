@@ -1,0 +1,322 @@
+namespace crimson
+
+priv const DT_TAB_BAR_H: f32 = 40.0
+priv const DT_SPLIT_DIV_W: f32 = 2.0
+priv const DT_MIN_FONT_PT: f32 = 9.0
+priv const DT_MAX_FONT_PT: f32 = 26.0
+priv const DT_DEFAULT_FONT_PT: f32 = 13.5
+priv const DT_POLL_WAIT_MS: u64 = 8u64
+
+@derive(Copy, Eq)
+priv enum DesktopTabKind {
+    Agent
+    Shell
+    Linux
+}
+
+@derive(Copy, Eq)
+priv enum DesktopMsg {
+    SelectTab { idx: u64 }
+    CloseTab { idx: u64 }
+    NewTab { kind: DesktopTabKind }
+    ToggleSplit
+    CycleFx
+    PaneTool { tool: PaneTool }
+    NextTab
+    ZoomIn
+    ZoomOut
+    WinMinimize
+    WinToggleMaximize
+    WinClose
+}
+
+/// Pure UI state for one terminal tab (linear PTY `LocalSession` lives in a parallel `Vec` so
+/// `DesktopState` satisfies `Discard` for `ui.Scene.step_host_with` / `input_with`).
+priv struct DesktopTab {
+    id: u64
+    kind: DesktopTabKind
+    title: str
+    pane: ui.terminal.PaneState
+    tracker: ui.terminal.InputTracker
+    exited: bool
+    last_active_ns: u64 = 0
+}
+
+priv struct DesktopState {
+    tabs: Vec<DesktopTab> = []
+    active_idx: u64 = 0
+    split_view: bool = false
+    split_left_idx: u64 = 0
+    split_right_idx: u64 = 1
+    next_tab_id: u64 = 1
+    win_w: f32 = 1280.0
+    win_h: f32 = 840.0
+    font_size: f32 = DT_DEFAULT_FONT_PT
+    metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    pointer_x: f32 = 0.0
+    pointer_y: f32 = 0.0
+    should_quit: bool = false
+    pending_tab: Option<DesktopTabKind> = .None
+    pending_close_idx: Option<u64> = .None
+    pending_zoom_delta: f32 = 0.0
+    pending_resize_all: bool = false
+    pending_win_action: u8 = 0u8
+    chrome_dirty: bool = true
+    native_chrome: bool = false
+    now_ns: u64 = 0
+    focused: bool = true
+    fx: RetroMode = .Motion
+    shader_pending: bool = false
+    shader_ready: bool = false
+    frame: u32 = 0u32
+    anim_time_s: f32 = 0.0
+    last_anim_ns: u64 = 0
+    pty_activity: f32 = 0.0
+    tab_flash: f32 = 0.0
+    pending_tool: Option<PaneTool> = .None
+    chrome_pointer_down: bool = false
+    pane_pointer_down: bool = false
+    win_maximized: bool = false
+    logo_img: ui.ImageId = ui.ImageId.none()
+    self_exe: str = ""
+    workspace: str = "."
+    tui_args: Vec<str> = []
+    shell_args: Vec<str> = []
+    wsl_exe: str = ""
+    wsl_args: Vec<str> = []
+    shell_only_binary: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Linear PTY Session Helpers (provably zero leaked ConPTY/PTY handles)
+// ---------------------------------------------------------------------------
+
+priv fn close_opt_session(move opt: Option<ui.terminal.LocalSession>) needs { pty.PtySys, std.os.Libc } {
+    match move opt {
+        .Some(sess) => { let _ = sess.kill_and_close() }
+        .None => ()
+    }
+}
+
+priv fn put_session(
+    mut sessions: Vec<Option<ui.terminal.LocalSession>>,
+    idx: u64,
+    move next: Option<ui.terminal.LocalSession>,
+) needs { pty.PtySys, std.os.Libc } {
+    let prev = std.mem.replace(mut sessions[idx], move next)
+    close_opt_session(move prev)
+}
+
+priv fn session_send_bytes(
+    mut sessions: Vec<Option<ui.terminal.LocalSession>>,
+    idx: u64,
+    bytes: [u8],
+    mut exited: bool,
+) needs { pty.PtySys, std.os.Libc } {
+    if idx >= sessions.len() { return }
+    let opt = std.mem.replace(mut sessions[idx], .None)
+    match move opt {
+        .Some(sess) => {
+            try {
+                let _ = sess.send(bytes)?
+            } catch {
+                std.sys.IoError { .. } => { exited = true }
+            }
+            put_session(mut sessions, idx, .Some(move sess))
+        }
+        .None => ()
+    }
+}
+
+priv fn session_resize(
+    sessions: Vec<Option<ui.terminal.LocalSession>>,
+    idx: u64,
+    size: vt.GridSize,
+    pixels: Option<vt.PixelSize>,
+    mut exited: bool,
+) needs { pty.PtySys } {
+    if idx >= sessions.len() { return }
+    if sessions[idx] is .Some(sess) {
+        try {
+            sess.resize(size, pixels)?
+        } catch {
+            std.sys.IoError { .. } => { exited = true }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monospace font metrics & pane geometry
+// ---------------------------------------------------------------------------
+
+priv fn measure_mono_metrics(sh: ui.Window, font_size: f32) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let sample_w = sh.measure_text("MMMMMMMMMM", font_size, ui.FACE_MONO, "")
+    let cell_w = if std.f32.is_finite(sample_w) && sample_w > 10.0 {
+        sample_w / 10.0
+    } else {
+        font_size * 0.61
+    }
+    let scale = sh.ui_scale()
+    let safe_scale = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    match sh.font_metrics(font_size, ui.FACE_MONO) {
+        .Some(fm) => {
+            let line_h = fm.ascent + fm.descent + fm.leading
+            let min_h = font_size * 1.32
+            let cell_h = if std.f32.is_finite(line_h) && line_h > min_h { line_h } else { min_h }
+            ui.terminal.CellMetrics {
+                cell_w,
+                cell_h,
+                ascent: fm.ascent,
+                descent: fm.descent,
+                pad_x: 10.0,
+                pad_y: 8.0,
+                scale_factor: safe_scale,
+            }
+        }
+        .None => ui.terminal.CellMetrics {
+            cell_w,
+            cell_h: font_size * 1.38,
+            ascent: font_size * 1.02,
+            descent: font_size * 0.36,
+            pad_x: base.pad_x,
+            pad_y: base.pad_y,
+            scale_factor: safe_scale,
+        }
+    }
+}
+
+priv fn pane_viewport_dims(s: DesktopState, for_split_side: bool) -> (f32, f32) {
+    let available = s.win_h - DT_TAB_BAR_H - DT_TOOLS_H
+    let h = if available > 40.0 { available } else { 40.0 }
+    let w = if for_split_side && s.split_view && s.tabs.len() >= 2 {
+        let half = (s.win_w - DT_SPLIT_DIV_W) * 0.5
+        if half > 80.0 { half } else { 80.0 }
+    } else {
+        if s.win_w > 80.0 { s.win_w } else { 80.0 }
+    }
+    (w, h)
+}
+
+priv fn split_is_active(s: DesktopState) -> bool {
+    s.split_view && s.tabs.len() >= 2 && s.split_left_idx < s.tabs.len() && s.split_right_idx < s.tabs.len() && s.split_left_idx != s.split_right_idx
+}
+
+priv fn sync_split_indices(mut s: DesktopState) {
+    let n = s.tabs.len()
+    if n < 2 {
+        s.split_view = false
+        s.split_left_idx = 0
+        s.split_right_idx = 0
+        return
+    }
+    if s.split_left_idx >= n { s.split_left_idx = 0 }
+    if s.split_right_idx >= n || s.split_right_idx == s.split_left_idx {
+        s.split_right_idx = if s.split_left_idx == 0 { 1 } else { 0 }
+    }
+    // New tabs and keyboard cycling must never send input to a hidden pane.
+    if s.split_view && s.active_idx != s.split_left_idx {
+        s.split_right_idx = s.active_idx
+    }
+}
+
+priv fn sync_pane_dim_alphas(mut s: DesktopState) {
+    if s.fx == .Motion { return }
+    let split = split_is_active(s)
+    for i in 0..s.tabs.len() {
+        let target: f32 = if split && i != s.active_idx { 0.22 } else { 0.0 }
+        if s.tabs[i].pane.dim_alpha != target {
+            s.tabs[i].pane.dim_alpha = target
+            s.tabs[i].pane.dirty = true
+        }
+    }
+}
+
+priv fn step_desktop_animations(mut s: DesktopState, now_ns: u64) -> bool {
+    let dt_ns = if s.last_anim_ns > 0 && now_ns > s.last_anim_ns {
+        let raw = now_ns - s.last_anim_ns
+        if raw > 100_000_000u64 { 100_000_000u64 } else { raw }
+    } else {
+        16_666_667u64
+    }
+    s.last_anim_ns = now_ns
+    let dt_s = dt_ns.to_f32() / 1_000_000_000.0
+    let changed = false
+
+    // Smoothly advance GPU shader clock at 60 Hz when Motion FX is active and window is focused
+    if s.focused && s.shader_ready && s.fx == .Motion {
+        s.anim_time_s += dt_s
+        if s.anim_time_s >= 512.0 {
+            s.anim_time_s -= 512.0
+        }
+        let next_frame = ((s.anim_time_s * 60.0).to_u64() % 65536u64).to_u32()
+        if next_frame != s.frame {
+            s.frame = next_frame
+            changed = true
+        }
+    }
+
+    // Smoothly decay reactive PTY/streaming energy pulse (~0.85s decay)
+    if s.pty_activity > 0.0 {
+        let next_act = s.pty_activity - dt_s * 1.15
+        s.pty_activity = if next_act <= 0.002 { 0.0 } else { next_act }
+        if s.shader_ready && s.fx != .Off { changed = true }
+    }
+
+    // Smoothly decay tab-switch specular sweep (~0.36s sweep)
+    if s.tab_flash > 0.0 {
+        let next_fl = s.tab_flash - dt_s * 2.75
+        s.tab_flash = if next_fl <= 0.002 { 0.0 } else { next_fl }
+        if s.shader_ready && s.fx != .Off { changed = true }
+    }
+
+    // Smoothly interpolate split-pane dim alpha instead of hard snapping
+    let split = split_is_active(s)
+    let rate = dt_s * 8.5
+    let alpha_step = if rate > 1.0 { 1.0 } else { rate }
+    for i in 0..s.tabs.len() {
+        let target: f32 = if split && i != s.active_idx { 0.22 } else { 0.0 }
+        let cur = s.tabs[i].pane.dim_alpha
+        let diff = target - cur
+        let abs_diff = if diff < 0.0 { -diff } else { diff }
+        if abs_diff > 0.002 {
+            s.tabs[i].pane.dim_alpha = if s.fx == .Motion {
+                cur + diff * alpha_step
+            } else {
+                target
+            }
+            s.tabs[i].pane.dirty = true
+            changed = true
+        } else if cur != target {
+            s.tabs[i].pane.dim_alpha = target
+            s.tabs[i].pane.dirty = true
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn resize_all_tabs(
+    mut s: DesktopState,
+    mut sessions: Vec<Option<ui.terminal.LocalSession>>,
+    now_ns: u64,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process } {
+    sync_split_indices(mut s)
+    let split = split_is_active(s)
+    let (pw, ph) = pane_viewport_dims(s, split)
+    let grid = s.metrics.grid_for(pw, ph)
+    for i in 0..s.tabs.len() {
+        s.tabs[i].pane.set_metrics(s.metrics, s.font_size)
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.tabs[i].pane.handle_input(
+            ui.terminal.PaneInput.Resize { width_pt: pw, height_pt: ph },
+            now_ns,
+            mut actions,
+        )
+        let dead = s.tabs[i].exited
+        session_resize(sessions, i, grid, .None, mut dead)
+        s.tabs[i].exited = dead
+        drain_pane_actions(mut s.tabs[i], mut sessions, i, move actions, now_ns, mut sh)
+    }
+}

@@ -1,0 +1,575 @@
+namespace crimson
+
+/// Applies an `AppMsg` (UI click, background agent event, or OAuth event) to `AppState`.
+pub fn handle_app_msg(
+    mut s: AppState,
+    move msg: AppMsg,
+    dispatch: (move WorkerJob) -> (),
+    on_approve: bool -> (),
+    on_cancel: u64 -> (),
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match msg {
+        .QuitApp => .Quit
+        .NewSession => {
+            s.show_palette = false
+            start_new_session(mut s)
+            .Redraw
+        }
+        .SelectSession { id } => {
+            select_session_by_id(mut s, id)
+            .Redraw
+        }
+        .DeleteActiveSession => {
+            s.show_palette = false
+            if s.db_enabled && s.active_session_id > 0 {
+                try {
+                    delete_session(s.active_session_id)?
+                    let remaining = list_sessions() ?? []
+                    if remaining.is_empty() {
+                        start_new_session(mut s)
+                    } else {
+                        s.sessions = remaining
+                        select_session_by_id(mut s, s.sessions[0].id)
+                    }
+                    s.notice = "Deleted session."
+                } catch {
+                    err => s.notice = "Delete failed: $err"
+                }
+            }
+            .Redraw
+        }
+        .ToggleMode => {
+            s.show_palette = false
+            s.cfg.mode = toggle_mode(s.cfg.mode)
+            let _ = save_config_file(s.cfg)
+            s.notice = "Switched to ${mode_label(s.cfg.mode)} mode (saved)."
+            .Redraw
+        }
+        .ToggleApproval => {
+            s.show_palette = false
+            s.cfg.auto_approve = !s.cfg.auto_approve
+            let _ = save_config_file(s.cfg)
+            s.notice = "Tool approval set to ${approval_label(s.cfg.auto_approve)} (saved)."
+            .Redraw
+        }
+        .ToggleShellEngine => {
+            s.show_palette = false
+            s.cfg.use_host_shell = !s.cfg.use_host_shell
+            let _ = save_config_file(s.cfg)
+            s.notice = "Shell engine set to ${shell_engine_label(s.cfg.use_host_shell)} (saved)."
+            .Redraw
+        }
+        .ToggleCodeMode => {
+            s.show_palette = false
+            s.cfg.code_mode = !s.cfg.code_mode
+            let _ = save_config_file(s.cfg)
+            s.notice = if s.cfg.code_mode {
+                "Blood Code Mode ON (run_blood + sdk_docs; zero MCP schema bloat, saved)."
+            } else {
+                "Classic 10-Tool Mode active (/codemode on to re-enable Blood Code Mode, saved)."
+            }
+            .Redraw
+        }
+        .SyncCodeMode => {
+            s.show_palette = false
+            if s.streaming {
+                s.notice = "Request already running — press Esc to cancel first."
+                return .Redraw
+            }
+            let rid = s.next_request_id
+            s.next_request_id += 1
+            s.active_request_id = rid
+            s.streaming = true
+            s.stream_start_ns = std.sys.Clock.now()
+            s.status_activity = "syncing mcp->blood..."
+            s.notice = "Introspecting MCP servers and generating typed Blood SDK..."
+            dispatch(.SyncMcp {
+                request_id: rid,
+                workspace: s.cfg.workspace.clone(),
+                mcp_config_path: s.cfg.mcp_config_path.clone(),
+                codemode_dir: s.cfg.codemode_dir.clone(),
+                base_env: s.shell.base_env.clone(),
+            })
+            .Redraw
+        }
+        .ShowSdkDocs { filter } => {
+            s.show_palette = false
+            let flavor = std.path.host_flavor()
+            let mcp_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                s.cfg.mcp_config_path.clone()
+            } else {
+                std.path.join_in(flavor, s.cfg.workspace, s.cfg.mcp_config_path)
+            }
+            let cat_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                std.path.join_in(flavor, s.cfg.codemode_dir, "catalog.json")
+            } else {
+                std.path.join_in(flavor, std.path.join_in(flavor, s.cfg.workspace, s.cfg.codemode_dir), "catalog.json")
+            }
+            let servers = load_mcp_config(mcp_path)
+            let tools = load_mcp_catalog(cat_path)
+            let docs = format_sdk_docs(tools, servers, filter)
+            persist_message(mut s, ChatMessage { role: .System, content: docs })
+            s.notice = "Displayed Blood Code Mode SDK docs."
+            .Redraw
+        }
+        .OpenSetupWizard => {
+            s.show_palette = false
+            s.show_file_picker = false
+            s.show_model_picker = false
+            s.detected_clis = detect_installed_clis(s.shell.base_env)
+            s.show_onboarding = true
+            s.onboarding_step = 0u8
+            s.onboarding_status = ""
+            .Redraw
+        }
+        .CloseSetupWizard => {
+            s.show_onboarding = false
+            s.onboarding_step = 0u8
+            s.notice = "Setup skipped — run /setup or /cli anytime."
+            .Redraw
+        }
+        .SetupSelectStep { step } => {
+            s.show_onboarding = true
+            s.onboarding_step = step
+            .Redraw
+        }
+        .StartOpenCodeSetup { with_ai } => {
+            if s.onboarding_request_id > 0 {
+                s.notice = "Setup already in progress (press Esc to cancel)."
+                return .Redraw
+            }
+            let rid = s.next_request_id
+            s.next_request_id += 1
+            s.onboarding_request_id = rid
+            s.show_onboarding = true
+            s.onboarding_step = 2u8
+            s.onboarding_status = if with_ai {
+                "Starting OpenCode-first workspace setup..."
+            } else {
+                "Quick-starting OpenCode & Blood Code Mode..."
+            }
+            s.status_activity = "opencode setup..."
+            dispatch(.RunOnboarding {
+                request_id: rid,
+                opts: OnboardingOptions {
+                    workspace: s.cfg.workspace.clone(),
+                    codemode_dir: s.cfg.codemode_dir.clone(),
+                    mcp_config_path: s.cfg.mcp_config_path.clone(),
+                    run_opencode_ai: with_ai,
+                    timeout_sec: 90,
+                },
+                base_env: s.shell.base_env.clone(),
+            })
+            .Redraw
+        }
+        .SelectCliBackend { preset } => {
+            s.show_palette = false
+            s.show_onboarding = false
+            s.onboarding_step = 0u8
+            if apply_provider_preset(mut s.cfg, preset) {
+                s.cfg.onboarded = true
+                if s.detected_clis.is_empty() {
+                    s.detected_clis = detect_installed_clis(s.shell.base_env)
+                }
+                if s.cfg.enabled_clis.is_empty() {
+                    let ids: Vec<str> = []
+                    for c in s.detected_clis {
+                        if c.installed { ids.push(c.id.clone()) }
+                    }
+                    s.cfg.enabled_clis = ids
+                }
+                let flavor = std.path.host_flavor()
+                let cm_dir = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                    s.cfg.codemode_dir.clone()
+                } else {
+                    std.path.join_in(flavor, s.cfg.workspace, s.cfg.codemode_dir)
+                }
+                let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+                let _ = ensure_codemode_sdk_files(cm_dir, load_mcp_catalog(cat_path))
+                let _ = save_config_file(s.cfg)
+                if s.cfg.provider == .CliOpenCode {
+                    s.opencode_warm_status = "warming..."
+                    dispatch(.WarmupOpenCode {
+                        workspace: s.cfg.workspace.clone(),
+                        base_env: s.shell.base_env.clone(),
+                    })
+                }
+                let lbl = cli_display_name(provider_label(s.cfg.provider))
+                let cli_ready = cli_is_installed_in_list(s.detected_clis, preset)
+                s.notice = if cli_ready {
+                    "Active CLI set to $lbl (saved to ${s.cfg.config_path}). Switch anytime via /cli."
+                } else {
+                    "Active CLI set to $lbl and saved, but '$preset' was not found on PATH — install it, then run /cli list to verify."
+                }
+            } else {
+                s.notice = "Unknown CLI backend '$preset'. Use: opencode, antigravity, muse, or chatgpt."
+            }
+            .Redraw
+        }
+        .ShowTree => {
+            s.show_palette = false
+            let entries = load_session_entries(s.active_session_id) ?? []
+            let ascii = render_session_tree_ascii(entries, s.active_leaf_id)
+            persist_message(mut s, ChatMessage { role: .System, content: ascii })
+            s.notice = "Displayed branching session tree (use /tree <id> to jump)."
+            .Redraw
+        }
+        .ForkSession { entry_id } => {
+            s.show_palette = false
+            if s.db_enabled && s.active_session_id > 0 {
+                let target = if entry_id > 0i64 { entry_id } else { s.active_leaf_id }
+                let now_s = now_unix_s()
+                let fork_title = "Fork: ${s.active_title}"
+                match try fork_session_branch(s.active_session_id, target, fork_title, provider_label(s.cfg.provider), s.cfg.model, now_s) {
+                    .Ok((new_sid, _)) => {
+                        s.sessions = list_sessions() ?? s.sessions.clone()
+                        select_session_by_id(mut s, new_sid)
+                        s.notice = "Forked branch into new session #$new_sid."
+                    }
+                    .Err(e) => s.notice = "Fork failed: $e"
+                }
+            }
+            .Redraw
+        }
+        .ShowSkills => {
+            s.show_palette = false
+            persist_message(mut s, ChatMessage { role: .System, content: format_skills_list(s.skills) })
+            s.notice = "Listed ${s.skills.len()} discovered skill(s)."
+            .Redraw
+        }
+        .ShowTemplates => {
+            s.show_palette = false
+            persist_message(mut s, ChatMessage { role: .System, content: format_templates_list(s.templates) })
+            s.notice = "Listed ${s.templates.len()} prompt template(s)."
+            .Redraw
+        }
+        .ShowModels { filter } => {
+            s.show_palette = false
+            persist_message(mut s, ChatMessage { role: .System, content: format_model_catalog(s.model_catalog, filter) })
+            s.notice = "Displayed unified model catalog."
+            .Redraw
+        }
+        .OpenModelPicker => {
+            s.show_palette = false
+            s.show_file_picker = false
+            s.show_onboarding = false
+            s.show_model_picker = true
+            s.model_query = ""
+            s.model_selected = 0
+            // Lazily fetch OpenCode's full model list once per picker session.
+            if s.opencode_models.is_empty() && !s.models_loading {
+                s.models_loading = true
+                s.models_request_id = s.next_request_id
+                s.next_request_id += 1
+                dispatch(.RefreshModels {
+                    request_id: s.models_request_id,
+                    workspace: s.cfg.workspace.clone(),
+                    base_env: s.shell.base_env.clone(),
+                })
+            }
+            .Redraw
+        }
+        .CloseModelPicker => {
+            s.show_model_picker = false
+            .Redraw
+        }
+        .SelectModelEntry { provider, model, base_url } => {
+            s.show_model_picker = false
+            if apply_provider_preset(mut s.cfg, provider) {
+                s.cfg.model = model.clone()
+                if !base_url.is_empty() {
+                    s.cfg.base_url = base_url.clone()
+                }
+                resolve_credentials(mut s.cfg)
+                let _ = save_config_file(s.cfg)
+                if s.cfg.provider == .CliOpenCode && s.opencode_warm_status.is_empty() {
+                    s.opencode_warm_status = "warming..."
+                    dispatch(.WarmupOpenCode {
+                        workspace: s.cfg.workspace.clone(),
+                        base_env: s.shell.base_env.clone(),
+                    })
+                }
+                let needs_key = !is_cli_provider(s.cfg.provider)
+                    && !s.cfg.explicit_local
+                    && !s.cfg.base_url.contains("localhost")
+                    && !s.cfg.base_url.contains("127.0.0.1")
+                let key_hint = if needs_key && s.cfg.api_key.is_empty() {
+                    "  No API key found — use /key <secret>, /login, or set the provider env var."
+                } else {
+                    ""
+                }
+                s.notice = "Model set to ${provider}/${model} and saved.$key_hint"
+            } else {
+                s.notice = "Unknown model provider '${provider}'."
+            }
+            .Redraw
+        }
+        .ShowTasks => {
+            s.show_palette = false
+            let tasks = durable_list_tasks() ?? []
+            persist_message(mut s, ChatMessage { role: .System, content: format_durable_tasks(tasks) })
+            s.notice = "Displayed durable task graph (${tasks.len()} tasks)."
+            .Redraw
+        }
+        .CycleTheme => {
+            s.show_palette = false
+            let cur = std.text.ascii_lower_str(s.cfg.theme_name)
+            let next_th = if cur == "crimson" {
+                "dark"
+            } else if cur == "dark" {
+                "light"
+            } else if cur == "light" {
+                "midnight"
+            } else if cur == "midnight" {
+                "amber"
+            } else {
+                "crimson"
+            }
+            s.cfg.theme_name = next_th.clone()
+            s.palette = resolve_theme_palette(next_th, s.cfg.workspace)
+            let _ = save_config_file(s.cfg)
+            s.notice = "Theme set to '${s.cfg.theme_name}'."
+            .Redraw
+        }
+        .CycleThinking => {
+            s.show_palette = false
+            s.cfg.thinking_level = match s.cfg.thinking_level {
+                .Off => .Minimal
+                .Minimal => .Low
+                .Low => .Medium
+                .Medium => .High
+                .High => .XHigh
+                .XHigh => .Off
+            }
+            let _ = save_config_file(s.cfg)
+            s.notice = "Thinking level set to ${thinking_level_label(s.cfg.thinking_level)}."
+            .Redraw
+        }
+        .ReloadHarness => {
+            s.show_palette = false
+            reload_pi_harness(mut s)
+            s.notice = "Reloaded: ${s.skills.len()} skills, ${s.templates.len()} templates, ${s.ext_reg.hooks.len()} hooks, ${s.ext_reg.commands.len()} Blood extensions, theme '${s.cfg.theme_name}'."
+            .Redraw
+        }
+        .ToggleThinking => {
+            s.show_palette = false
+            s.cfg.show_thinking = !s.cfg.show_thinking
+            let _ = save_config_file(s.cfg)
+            s.notice = if s.cfg.show_thinking { "Thinking blocks visible (saved)." } else { "Thinking blocks collapsed (saved)." }
+            .Redraw
+        }
+        .ToggleExpandTools => {
+            s.show_palette = false
+            s.cfg.expand_tools = !s.cfg.expand_tools
+            let _ = save_config_file(s.cfg)
+            s.notice = if s.cfg.expand_tools { "Tool outputs expanded (saved)." } else { "Tool outputs compact (saved)." }
+            .Redraw
+        }
+        .ToggleSidebar => {
+            s.show_palette = false
+            s.show_sidebar = !s.show_sidebar
+            clamp_scroll_states(mut s)
+            .Redraw
+        }
+        .JumpToBottom => {
+            let tail_m = compute_transcript_metrics_for(s, false)
+            s.follow_tail = true
+            s.scroll_y = tail_m.max_scroll
+            s.dragging_scrollbar = false
+            .Redraw
+        }
+        .OpenPalette => {
+            s.show_file_picker = false
+            s.show_model_picker = false
+            s.show_onboarding = false
+            s.show_palette = true
+            s.palette_query = ""
+            s.palette_selected = 0
+            .Redraw
+        }
+        .ClosePalette => {
+            s.show_palette = false
+            .Redraw
+        }
+        .OpenFilePicker => {
+            s.show_palette = false
+            s.show_model_picker = false
+            s.show_onboarding = false
+            s.workspace_files = collect_workspace_files(s.cfg.workspace, 500)
+            s.show_file_picker = true
+            s.file_query = ""
+            s.file_selected = 0
+            .Redraw
+        }
+        .CloseFilePicker => {
+            s.show_file_picker = false
+            .Redraw
+        }
+        .CompactSession => {
+            s.show_palette = false
+            let before = s.messages.len()
+            let compacted = compact_history(s.messages, 6)
+            if s.db_enabled && s.active_session_id > 0 && !compacted.is_empty() {
+                let now_s = now_unix_s()
+                let sum_txt = compacted[0].content.clone()
+                if (try append_compaction_entry(s.active_session_id, s.active_leaf_id, sum_txt, now_s)) is .Ok(cid) {
+                    s.active_leaf_id = cid
+                }
+            }
+            s.messages = compacted
+            s.notice = "Compacted conversation (${before} -> ${s.messages.len()} messages; original entries preserved in /tree)."
+            .Redraw
+        }
+        .ExportSession => {
+            s.show_palette = false
+            let md = export_session_markdown(s.active_title, s.messages)
+            let out_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                "crimson-session.md"
+            } else {
+                std.path.join(s.cfg.workspace, "crimson-session.md")
+            }
+            try {
+                std.sys.write_text(out_path, md)?
+                s.notice = "Exported session to $out_path"
+            } catch {
+                std.sys.IoError { path, kind } => s.notice = "Export failed ('$path'): $kind"
+            }
+            .Redraw
+        }
+        .SaveConfig => {
+            s.show_palette = false
+            match save_config_file(s.cfg) {
+                .Ok(_) => s.notice = "Saved config to ${s.cfg.config_path}"
+                .Err(e) => s.notice = "Config save failed: $e"
+            }
+            .Redraw
+        }
+        .StartOAuthLogin { provider } => {
+            s.show_palette = false
+            if s.oauth_prompt is .Some(_) {
+                s.notice = "OAuth sign-in already in progress (press Esc to cancel)."
+                return .Redraw
+            }
+            match resolve_oauth_provider(OAuthLookup { provider, clients_path: s.cfg.oauth_clients_path.clone() }) {
+                .Err(err) => {
+                    persist_message(mut s, ChatMessage { role: .System, content: "OAuth setup: $err" })
+                    s.notice = "OAuth provider setup needed (see transcript)."
+                    return .Redraw
+                }
+                .Ok(ocfg) => {
+                    let rid = s.next_request_id
+                    s.next_request_id += 1
+                    s.oauth_request_id = rid
+                    s.oauth_prompt = .Some(OAuthPromptInfo {
+                        provider_name: ocfg.name.clone(),
+                        auth_url: "",
+                        user_code: "",
+                        message: "Starting OAuth PKCE flow for ${ocfg.name}...",
+                    })
+                    s.status_activity = "oauth login..."
+                    dispatch(.OAuthLogin {
+                        request_id: rid,
+                        ocfg,
+                        auth_path: s.cfg.auth_path.clone(),
+                    })
+                    return .Redraw
+                }
+            }
+        }
+        .ShowAuthStatus => {
+            s.show_palette = false
+            let profiles = load_auth_store(s.cfg.auth_path)
+            let summary = format_auth_status(profiles, now_unix_s())
+            persist_message(mut s, ChatMessage { role: .System, content: summary })
+            s.notice = "Listed saved OAuth accounts."
+            .Redraw
+        }
+        .LogoutOAuth { provider } => {
+            s.show_palette = false
+            let profiles = load_auth_store(s.cfg.auth_path)
+            let removed = remove_auth_profile(mut profiles, provider)
+            if removed {
+                let _ = save_auth_store(s.cfg.auth_path, profiles)
+                let target = std.text.ascii_lower_str(provider.trim())
+                if target == "all" || target == std.text.ascii_lower_str(s.cfg.auth_profile) {
+                    s.cfg.api_key = ""
+                    s.cfg.auth_profile = ""
+                    s.cfg.auth_kind = .ApiKey
+                }
+                s.notice = "Signed out of '$provider'."
+            } else {
+                s.notice = "No stored OAuth account matched '$provider'."
+            }
+            .Redraw
+        }
+        .ClearChat => {
+            s.show_palette = false
+            s.messages = []
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.scroll_y = 0
+            s.follow_tail = true
+            s.dragging_scrollbar = false
+            s.notice = "Cleared transcript view."
+            .Redraw
+        }
+        .RunPreset { preset } => {
+            s.show_palette = false
+            if apply_provider_preset(mut s.cfg, preset) {
+                // Re-resolve credentials for the new endpoint (drops the old provider's
+                // key) and persist the choice so the picker survives a restart.
+                resolve_credentials(mut s.cfg)
+                let _ = save_config_file(s.cfg)
+                let needs_key = !is_cli_provider(s.cfg.provider)
+                    && !s.cfg.explicit_local
+                    && !s.cfg.base_url.contains("localhost")
+                    && !s.cfg.base_url.contains("127.0.0.1")
+                let key_hint = if needs_key && s.cfg.api_key.is_empty() {
+                    "  No API key found — use /key <secret>, /login, or set the provider env var."
+                } else {
+                    ""
+                }
+                s.notice = "Switched to ${provider_label(s.cfg.provider)} (${s.cfg.model} @ ${s.cfg.base_url}) and saved.$key_hint"
+            } else {
+                s.notice = "Unknown provider preset: $preset"
+            }
+            .Redraw
+        }
+        .ApproveTool { approved } => {
+            if s.pending_approval is .Some(_) {
+                s.pending_approval = .None
+                on_approve(approved)
+                s.status_activity = if approved { "running tool..." } else { "denied tool" }
+                return .Redraw
+            }
+            .None
+        }
+        .CancelRequest => {
+            if s.onboarding_request_id > 0 {
+                on_cancel(s.onboarding_request_id)
+                s.onboarding_status = "Cancelling setup..."
+                s.notice = "Cancelling OpenCode setup..."
+                return .Redraw
+            }
+            if s.oauth_prompt is .Some(_) {
+                on_cancel(s.oauth_request_id)
+                s.oauth_prompt = .None
+                s.status_activity = "ready"
+                s.notice = "Cancelled OAuth login."
+                return .Redraw
+            }
+            if s.streaming {
+                on_cancel(s.active_request_id)
+                if s.pending_approval is .Some(_) {
+                    s.pending_approval = .None
+                    on_approve(false)
+                }
+                s.status_activity = "cancelling..."
+                s.notice = "Cancelling active request..."
+                return .Redraw
+            }
+            .None
+        }
+        other => handle_worker_msg(mut s, move other, dispatch)
+    }
+}

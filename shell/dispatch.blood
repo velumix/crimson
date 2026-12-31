@@ -1,0 +1,589 @@
+namespace crimson
+
+pub fn is_shell_builtin(name: str) -> bool {
+    if is_platform_command(name) { return true }
+    name == "pwd" || name == "cd" || name == "echo" || name == "printf" || name == "true" || name == "false" || name == "exit" || name == "quit" || name == "export" || name == "unset" || name == "env" || name == "set" || name == "which" || name == "type" || name == "help" || name == "history" || name == "clear" || name == "ls" || name == "cat" || name == "head" || name == "tail" || name == "wc" || name == "grep" || name == "find" || name == "sort" || name == "uniq" || name == "cut" || name == "tr" || name == "tee" || name == "touch" || name == "mkdir" || name == "rm" || name == "cp" || name == "mv" || name == "stat" || name == "basename" || name == "dirname" || name == "realpath" || name == "test" || name == "[" || name == "host" || is_power_shell_builtin(name)
+}
+
+priv fn run_host_shell_passthrough(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    script: str,
+    timeout_ns: u64,
+) -> StageResult needs { std.sys.Process } {
+    if s.read_only {
+        return StageResult { code: 1, stdout: "", stderr: "host: blocked in read-only mode\n" }
+    }
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("powershell.exe")
+        c.args = ["-NoProfile", "-Command", script.clone()]
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", script.clone()]
+        c
+    }
+    cmd.cwd = s.host_cwd()
+    cmd.env = shell_build_child_env(s, extra)
+    cmd.timeout_ns = timeout_ns
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let code = match out.status {
+                .Code { code } => code.to_u64()
+                _ => 1
+            }
+            StageResult { code, stdout: out.stdout, stderr: out.stderr }
+        }
+        .Err(std.sys.IoError { path, kind }) => StageResult {
+            code: 127,
+            stdout: "",
+            stderr: "host: failed to execute '$path': $kind\n",
+        }
+    }
+}
+
+priv fn builtin_help_text() -> str {
+    r#"Crimson Shell (crsh) 1.0 - 100% Pure-Blood PowerShell Replacement
+
+Syntax & Scripting:
+  cmd1 | cmd2               Pipelines (built-ins and external binaries)
+  cmd1 && cmd2 || cmd3      Short-circuit boolean lists & ';' sequencing
+  > file, >> file           Redirections (<, >, >>, 2>, 2>>, 2>&1, &>)
+  VAR=val, $VAR, $((1+2))   Env vars, arithmetic $((...)), $(cmd), globs *.ext
+  if / for / while / fn     Control flow blocks & user functions ($1..$9, $@, $#)
+  ~/.crshrc & ~/.crsh_history  Startup profile, persistent history, Tab, Ctrl+R
+
+Built-ins (100% Pure Blood, zero PowerShell):
+  Navigation:    pwd (gl), cd [dir|-], history, clear (cls), exit [code]
+  Env & Profile: export, unset, env, set, path [add <dir>], alias, unalias, source / .
+  Files:         ls (dir/gci), cat (gc), head, tail, wc, tree [-L N], du, stat
+  Search/Pipe:   grep (sls), find, sort, uniq, cut, tr, tee, replace, cols, xargs
+  HTTP & JSON:   fetch / irm / iwr / curl (native TLS HTTP), json [.path|--keys|--len]
+  Crypto/Time:   sha256 / hash (Get-FileHash), sha1, date, sleep, seq, time
+  System/Win:    ps (gps), kill (spps), open / start, which (gcm/where), sysinfo, uname
+  Mutating:      touch, mkdir (md), rm (del/ri), cp (copy), mv (move)
+  Setup:         install-shell (set crsh as Windows Terminal default), uninstall-shell
+
+Windows + Linux (unrestricted crsh):
+  win <program> [args]      Run an external Windows tool, bypassing crsh built-ins
+  linux <program> [args]    Run a Linux tool via WSL or directly on Linux
+  linux                     Enter WSL interactively, then exit to return to crsh
+  linuxpath / winpath [p]   Convert a path via WSL (default: current directory)
+  CRSH_WSL_DISTRO / CRSH_WSL_USER select a WSL distribution and account
+"#
+}
+
+priv fn run_shell_builtin(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    stdin_data: str,
+    timeout_ns: u64,
+) -> StageResult needs { std.sys.Fs, std.sys.Process } {
+    let name = args[0]
+
+    if name == "true" {
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "false" {
+        return StageResult { code: 1, stdout: "", stderr: "" }
+    }
+    if name == "help" {
+        return StageResult { code: 0, stdout: builtin_help_text(), stderr: "" }
+    }
+    if name == "clear" {
+        return StageResult { code: 0, stdout: "\x1b[2J\x1b[H", stderr: "" }
+    }
+    if name == "pwd" {
+        return StageResult { code: 0, stdout: "${s.display_cwd()}\n", stderr: "" }
+    }
+    if name == "exit" || name == "quit" {
+        let code: u64 = if args.len() >= 2 { parse_u64_digits(args[1]) ?? s.last_status } else { s.last_status }
+        s.exit_requested = true
+        s.exit_code = (code % 256u64).to_u8()
+        return StageResult { code, stdout: "", stderr: "" }
+    }
+    if name == "history" {
+        let out = std.bytes.Bytes.new()
+        for i in 0..s.history.len() {
+            out.push_str("  ${i + 1}  ${s.history[i]}\n")
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "cd" {
+        let target_arg = if args.len() < 2 {
+            if s.sandbox { "." } else { s.home_dir.clone() }
+        } else if args[1] == "-" {
+            if s.old_cwd.is_empty() { "." } else { s.old_cwd.clone() }
+        } else {
+            args[1].clone()
+        }
+
+        let resolved: Result<(str, str), str> = if args.len() >= 2 && args[1] == "-" && s.sandbox {
+            let old = s.old_cwd.clone()
+            let host = if old.is_empty() {
+                s.workspace_root.clone()
+            } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+                old.clone()
+            } else {
+                std.path.join_in(std.path.host_flavor(), s.workspace_root, old)
+            }
+            .Ok((host, old))
+        } else {
+            shell_resolve_path(s, target_arg)
+        }
+
+        match resolved {
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cd: $e\n" }
+            .Ok((host, next_cwd)) => {
+                match try std.sys.Fs.stat(host) {
+                    .Ok(st) => {
+                        if st.kind != .Dir {
+                            return StageResult { code: 1, stdout: "", stderr: "cd: '$target_arg' is not a directory\n" }
+                        }
+                        s.old_cwd = s.cwd.clone()
+                        s.cwd = next_cwd
+                        return StageResult { code: 0, stdout: "", stderr: "" }
+                    }
+                    .Err(_) => return StageResult { code: 1, stdout: "", stderr: "cd: '$target_arg': no such directory\n" }
+                }
+            }
+        }
+    }
+    if name == "echo" {
+        let no_nl = false
+        let interpret_escapes = false
+        let start: u64 = 1
+        while start < args.len() {
+            let a = args[start]
+            if a == "-n" {
+                no_nl = true
+                start += 1
+            } else if a == "-e" {
+                interpret_escapes = true
+                start += 1
+            } else if a == "-E" {
+                interpret_escapes = false
+                start += 1
+            } else if a == "-ne" || a == "-en" {
+                no_nl = true
+                interpret_escapes = true
+                start += 1
+            } else {
+                break
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        for i in start..args.len() {
+            if i > start { out.push_byte(' ') }
+            if interpret_escapes {
+                out.push_str(unescape_c_escapes(args[i]))
+            } else {
+                out.push_str(args[i])
+            }
+        }
+        if !no_nl { out.push_byte('\n') }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "printf" {
+        if args.len() < 2 {
+            return StageResult { code: 0, stdout: "", stderr: "" }
+        }
+        let fmt = unescape_c_escapes(args[1])
+        let out = std.bytes.Bytes.new()
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(fmt)
+        let d = raw.view_of()
+        let arg_i: u64 = 2
+        let i: u64 = 0
+        while i < d.len() {
+            if d[i] == '%' && i + 1 < d.len() {
+                let sp = d[i + 1]
+                if sp == '%' {
+                    out.push_byte('%')
+                    i += 2
+                    continue
+                } else if sp == 's' || sp == 'd' {
+                    if arg_i < args.len() {
+                        out.push_str(args[arg_i])
+                        arg_i += 1
+                    }
+                    i += 2
+                    continue
+                }
+            }
+            out.push_byte(d[i])
+            i += 1
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "export" {
+        if args.len() < 2 {
+            let out = std.bytes.Bytes.new()
+            for kv in s.env {
+                out.push_str("export ${kv.key}=${kv.value}\n")
+            }
+            return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+        }
+        for i in 1..args.len() {
+            let a = args[i]
+            if (try a.find("=")) is .Ok(eq) {
+                let kv: view str = a[0..eq]
+                let kname = kv.to_owned()
+                let vv: view str = a[(eq + 1)..]
+                let vstr = vv.to_owned()
+                shell_set_var(mut s, kname, vstr)
+            }
+        }
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "unset" {
+        for i in 1..args.len() {
+            shell_unset_var(mut s, args[i])
+        }
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "env" || name == "set" {
+        let out = std.bytes.Bytes.new()
+        let env_list = shell_build_child_env(s, extra)
+        match env_list {
+            .Some(items) => {
+                for line in items {
+                    out.push_str(line)
+                    out.push_byte('\n')
+                }
+            }
+            .None => {
+                for entry in s.base_env {
+                    if !entry.key.is_empty() && !shell_is_unset(s, entry.key) {
+                        out.push_str("${entry.key}=${entry.value}\n")
+                    }
+                }
+            }
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+    if name == "which" || name == "type" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "$name: missing command name\n" }
+        }
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            let q = args[i]
+            if is_shell_builtin(q) {
+                if name == "type" {
+                    out.push_str("$q is a crsh shell builtin\n")
+                } else {
+                    out.push_str("$q: crsh builtin\n")
+                }
+            } else if shell_which(s, extra, q, true) is .Some(found) {
+                if name == "type" {
+                    out.push_str("$q is $found\n")
+                } else {
+                    out.push_str("$found\n")
+                }
+            } else {
+                err.push_str("$name: '$q' not found\n")
+                code = 1
+            }
+        }
+        return StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+    }
+    if name == "ls" { return builtin_ls(s, args) }
+    if name == "cat" { return builtin_cat(s, args, stdin_data) }
+    if name == "head" { return builtin_head_tail(s, args, stdin_data, false) }
+    if name == "tail" { return builtin_head_tail(s, args, stdin_data, true) }
+    if name == "wc" { return builtin_wc(s, args, stdin_data) }
+    if name == "grep" { return builtin_grep(s, args, stdin_data) }
+    if name == "find" { return builtin_find(s, args) }
+    if name == "sort" { return builtin_sort(s, args, stdin_data) }
+    if name == "uniq" { return builtin_uniq(s, args, stdin_data) }
+    if name == "cut" { return builtin_cut(s, args, stdin_data) }
+    if name == "tr" { return builtin_tr(args, stdin_data) }
+    if name == "test" || name == "[" { return builtin_test(s, args) }
+    if name == "tee" {
+        let append = false
+        let files: Vec<str> = []
+        for i in 1..args.len() {
+            if args[i] == "-a" { append = true }
+            else { files.push(args[i].clone()) }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for f in files {
+            if write_file_mode(s, f, stdin_data, append) is .Err(e) {
+                err.push_str("tee: $e\n")
+                code = 1
+            }
+        }
+        return StageResult { code, stdout: stdin_data.clone(), stderr: err.to_str() ?? "" }
+    }
+    if name == "touch" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "touch: blocked in read-only mode\n" }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            match shell_resolve_path(s, args[i]) {
+                .Err(e) => { err.push_str("touch: $e\n"); code = 1 }
+                .Ok((host, _)) => {
+                    let exists = std.sys.Fs.exists(host) ?? false
+                    if !exists {
+                        if write_file_mode(s, args[i], "", false) is .Err(e) {
+                            err.push_str("touch: $e\n")
+                            code = 1
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: "", stderr: err.to_str() ?? "" }
+    }
+    if name == "mkdir" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "mkdir: blocked in read-only mode\n" }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            if args[i] == "-p" { continue }
+            match shell_resolve_path(s, args[i]) {
+                .Err(e) => { err.push_str("mkdir: $e\n"); code = 1 }
+                .Ok((host, _)) => {
+                    try {
+                        std.sys.Fs.make_dir_all(host)?
+                    } catch {
+                        std.sys.IoError { path, kind } => {
+                            err.push_str("mkdir: '$path': $kind\n")
+                            code = 1
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: "", stderr: err.to_str() ?? "" }
+    }
+    if name == "rm" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "rm: blocked in read-only mode\n" }
+        }
+        let recursive = false
+        let force = false
+        let targets: Vec<str> = []
+        for i in 1..args.len() {
+            let a = args[i]
+            if a.starts_with("-") && a.len() > 1 {
+                for k in 1..a.len() {
+                    let c = a.byte(k)
+                    if c == 'r' || c == 'R' { recursive = true }
+                    else if c == 'f' { force = true }
+                }
+            } else {
+                targets.push(a.clone())
+            }
+        }
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for t in targets {
+            match shell_resolve_path(s, t) {
+                .Err(e) => { err.push_str("rm: $e\n"); code = 1 }
+                .Ok((host, rel)) => {
+                    if s.sandbox && (rel.is_empty() || rel == ".") {
+                        err.push_str("rm: refusing to remove workspace root\n")
+                        code = 1
+                        continue
+                    }
+                    let st_res = try std.sys.Fs.stat(host)
+                    match st_res {
+                        .Err(_) => {
+                            if !force {
+                                err.push_str("rm: '$t': no such file or directory\n")
+                                code = 1
+                            }
+                        }
+                        .Ok(st) => {
+                            if st.kind == .Dir {
+                                if !recursive {
+                                    err.push_str("rm: '$t' is a directory (use -r)\n")
+                                    code = 1
+                                } else {
+                                    try {
+                                        std.sys.Fs.remove_tree(host)?
+                                    } catch {
+                                        std.sys.IoError { path, kind } => {
+                                            err.push_str("rm: '$path': $kind\n")
+                                            code = 1
+                                        }
+                                    }
+                                }
+                            } else {
+                                try {
+                                    std.sys.Fs.remove(host)?
+                                } catch {
+                                    std.sys.IoError { path, kind } => {
+                                        err.push_str("rm: '$path': $kind\n")
+                                        code = 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: "", stderr: err.to_str() ?? "" }
+    }
+    if name == "cp" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "cp: blocked in read-only mode\n" }
+        }
+        let recursive = false
+        let pos: Vec<str> = []
+        for i in 1..args.len() {
+            if args[i] == "-r" || args[i] == "-R" || args[i] == "-a" { recursive = true }
+            else { pos.push(args[i].clone()) }
+        }
+        if pos.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "cp: usage: cp [-r] <src> <dst>\n" }
+        }
+        let (src_host, _) = match shell_resolve_path(s, pos[0]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cp: $e\n" }
+        }
+        let (dst_host, _) = match shell_resolve_path(s, pos[1]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cp: $e\n" }
+        }
+        if !recursive {
+            if (try std.sys.Fs.stat(src_host)) is .Ok(st) {
+                if st.kind == .Dir {
+                    return StageResult { code: 1, stdout: "", stderr: "cp: '${pos[0]}' is a directory (use -r)\n" }
+                }
+            }
+        }
+        let final_dst = if (try std.sys.Fs.stat(dst_host)) is .Ok(dst_st) {
+            if dst_st.kind == .Dir {
+                let leaf = std.path.file_name_in(std.path.host_flavor(), src_host) ?? pos[0].clone()
+                std.path.join_in(std.path.host_flavor(), dst_host, leaf)
+            } else {
+                dst_host
+            }
+        } else {
+            dst_host
+        }
+        return match builtin_cp_recursive(src_host, final_dst, 0) {
+            .Ok(_) => StageResult { code: 0, stdout: "", stderr: "" }
+            .Err(e) => StageResult { code: 1, stdout: "", stderr: "$e\n" }
+        }
+    }
+    if name == "mv" {
+        if s.read_only {
+            return StageResult { code: 1, stdout: "", stderr: "mv: blocked in read-only mode\n" }
+        }
+        if args.len() < 3 {
+            return StageResult { code: 1, stdout: "", stderr: "mv: usage: mv <src> <dst>\n" }
+        }
+        let (src_host, _) = match shell_resolve_path(s, args[1]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "mv: $e\n" }
+        }
+        let (dst_host, _) = match shell_resolve_path(s, args[2]) {
+            .Ok(p) => p
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "mv: $e\n" }
+        }
+        let final_dst = if (try std.sys.Fs.stat(dst_host)) is .Ok(dst_st) {
+            if dst_st.kind == .Dir {
+                let leaf = std.path.file_name_in(std.path.host_flavor(), src_host) ?? args[1].clone()
+                std.path.join_in(std.path.host_flavor(), dst_host, leaf)
+            } else {
+                dst_host
+            }
+        } else {
+            dst_host
+        }
+        try {
+            std.sys.Fs.rename(src_host, final_dst)?
+        } catch {
+            std.sys.IoError { path, kind } => return StageResult { code: 1, stdout: "", stderr: "mv: '$path': $kind\n" }
+        }
+        return StageResult { code: 0, stdout: "", stderr: "" }
+    }
+    if name == "stat" {
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let code: u64 = 0
+        for i in 1..args.len() {
+            match shell_resolve_path(s, args[i]) {
+                .Err(e) => { err.push_str("stat: $e\n"); code = 1 }
+                .Ok((host, _)) => {
+                    match try std.sys.Fs.stat(host) {
+                        .Ok(st) => {
+                            let kstr = match st.kind {
+                                .File => "file"
+                                .Dir => "directory"
+                                .Symlink => "symlink"
+                                .Other => "other"
+                            }
+                            out.push_str("${args[i]}: $kstr, ${st.len} bytes\n")
+                        }
+                        .Err(_) => {
+                            err.push_str("stat: '${args[i]}': not found\n")
+                            code = 1
+                        }
+                    }
+                }
+            }
+        }
+        return StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+    }
+    if name == "basename" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "basename: missing operand\n" }
+        }
+        let leaf = std.path.file_name_in(std.path.host_flavor(), args[1]) ?? args[1].clone()
+        let final_name = if args.len() >= 3 && leaf.ends_with(args[2]) && leaf.len() > args[2].len() {
+            let cut = leaf.len() - args[2].len()
+            let head: view str = leaf[0..cut]
+            head.to_owned()
+        } else {
+            leaf
+        }
+        return StageResult { code: 0, stdout: "$final_name\n", stderr: "" }
+    }
+    if name == "dirname" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "dirname: missing operand\n" }
+        }
+        let p = std.path.parent_in(std.path.host_flavor(), args[1]) ?? "."
+        let shown = if p.is_empty() { "." } else { p }
+        return StageResult { code: 0, stdout: "$shown\n", stderr: "" }
+    }
+    if name == "realpath" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "realpath: missing operand\n" }
+        }
+        match shell_resolve_path(s, args[1]) {
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "realpath: $e\n" }
+            .Ok((host, _)) => {
+                let res = std.sys.Fs.resolve(host) ?? host
+                return StageResult { code: 0, stdout: "$res\n", stderr: "" }
+            }
+        }
+    }
+    if name == "host" {
+        if args.len() < 2 {
+            return StageResult { code: 1, stdout: "", stderr: "host: usage: host <command...>\n" }
+        }
+        let sb = std.bytes.Bytes.new()
+        for i in 1..args.len() {
+            if i > 1 { sb.push_byte(' ') }
+            sb.push_str(args[i])
+        }
+        return run_host_shell_passthrough(s, extra, sb.to_str() ?? "", timeout_ns)
+    }
+
+    StageResult { code: 127, stdout: "", stderr: "crsh: unknown builtin '$name'\n" }
+}

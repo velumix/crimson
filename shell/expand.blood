@@ -1,0 +1,437 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Variable, Command-Substitution, and Glob Expansion
+// ---------------------------------------------------------------------------
+
+priv fn expand_text_vars(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    text: str,
+    depth: u64,
+    timeout_ns: u64,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let data = raw.view_of()
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+
+    while i < n {
+        // Handle escaped \$ from double quotes
+        if data[i] == '\\' && i + 1 < n && data[i + 1] == '$' {
+            out.push_byte('$')
+            i += 2
+            continue
+        }
+        if data[i] != '$' {
+            out.push_byte(data[i])
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            out.push_byte('$')
+            break
+        }
+        let next = data[i + 1]
+
+        // Arithmetic expansion $(( expr ))
+        if next == '(' && i + 2 < n && data[i + 2] == '(' {
+            let start = i + 3
+            let j = start
+            let adepth: u64 = 0
+            let found_end: Option<u64> = .None
+            while j + 1 < n {
+                if data[j] == '(' {
+                    adepth += 1
+                    j += 1
+                } else if data[j] == ')' && data[j + 1] == ')' && adepth == 0u64 {
+                    found_end = .Some(j)
+                    break
+                } else if data[j] == ')' && adepth > 0u64 {
+                    adepth -= 1
+                    j += 1
+                } else {
+                    j += 1
+                }
+            }
+            if found_end is .Some(end_j) {
+                let abuf = std.bytes.Bytes.new()
+                if end_j > start { abuf.push_bytes(data[start..end_j]) }
+                let aval = eval_shell_arith(abuf.to_str() ?? "", s, extra)
+                out.push_str("$aval")
+                i = end_j + 2u64
+                continue
+            }
+        }
+
+        // Command substitution $(...)
+        if next == '(' {
+            let start = i + 2
+            let j = start
+            let pdepth: u64 = 1
+            while j < n && pdepth > 0 {
+                if data[j] == '(' { pdepth += 1 }
+                else if data[j] == ')' { pdepth -= 1 }
+                if pdepth > 0 { j += 1 }
+            }
+            if pdepth == 0 {
+                let sub_buf = std.bytes.Bytes.new()
+                if j > start {
+                    sub_buf.push_bytes(data[start..j])
+                }
+                let sub_cmd = sub_buf.to_str() ?? ""
+                if depth < 6 && !sub_cmd.trim().is_empty() {
+                    let sub_state = s.clone()
+                    sub_state.interactive_inherit = false
+                    let res = shell_eval_depth(mut sub_state, sub_cmd, timeout_ns, depth + 1)
+                    // Strip trailing newlines per POSIX $(...) semantics
+                    let val = res.stdout.clone()
+                    while val.ends_with("\n") || val.ends_with("\r") {
+                        let cut = val.len() - 1
+                        let head: view str = val[0..cut]
+                        val = head.to_owned()
+                    }
+                    out.push_str(val)
+                }
+                i = j + 1
+                continue
+            }
+            out.push_byte('$')
+            i += 1
+            continue
+        }
+
+        // Braced variable ${VAR} or ${VAR:-default}
+        if next == '{' {
+            let j = i + 2
+            while j < n && data[j] != '}' {
+                j += 1
+            }
+            if j < n && data[j] == '}' {
+                let inner_buf = std.bytes.Bytes.new()
+                if j > i + 2 {
+                    inner_buf.push_bytes(data[(i + 2)..j])
+                }
+                let inner = inner_buf.to_str() ?? ""
+                if (try inner.find(":-")) is .Ok(sep) {
+                    let kv: view str = inner[0..sep]
+                    let kname = kv.to_owned()
+                    let dv: view str = inner[(sep + 2)..]
+                    let def_val = dv.to_owned()
+                    let val = shell_get_var(s, extra, kname) ?? ""
+                    if val.is_empty() {
+                        out.push_str(def_val)
+                    } else {
+                        out.push_str(val)
+                    }
+                } else {
+                    let val = shell_get_var(s, extra, inner) ?? ""
+                    out.push_str(val)
+                }
+                i = j + 1
+                continue
+            }
+            out.push_byte('$')
+            i += 1
+            continue
+        }
+
+        // Special $?, $@, $#, $1..$9
+        if next == '?' {
+            out.push_str("${s.last_status}")
+            i += 2
+            continue
+        }
+        if next == '#' {
+            out.push_str("${s.pos_args.len()}")
+            i += 2
+            continue
+        }
+        if next == '@' || next == '*' {
+            out.push_str(shell_get_var(s, extra, "@") ?? "")
+            i += 2
+            continue
+        }
+        if next >= '1' && next <= '9' {
+            let pos = (next - '1').to_u64()
+            if pos < s.pos_args.len() { out.push_str(s.pos_args[pos]) }
+            i += 2
+            continue
+        }
+
+        // Simple $IDENT
+        if is_ident_start(next) {
+            let start = i + 1
+            let j = start + 1
+            while j < n && is_ident_cont(data[j]) {
+                j += 1
+            }
+            let name_buf = std.bytes.Bytes.new()
+            name_buf.push_bytes(data[start..j])
+            let name = name_buf.to_str() ?? ""
+            let val = shell_get_var(s, extra, name) ?? ""
+            out.push_str(val)
+            i = j
+            continue
+        }
+
+        out.push_byte('$')
+        i += 1
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn expand_word_single(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    w: LexWord,
+    depth: u64,
+    timeout_ns: u64,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let out = std.bytes.Bytes.new()
+    let can_glob = false
+    for part in w.parts {
+        match part {
+            .Single { text } => out.push_str(text)
+            .Double { text } => out.push_str(expand_text_vars(mut s, extra, text, depth, timeout_ns))
+            .Plain { text } => {
+                let expanded = expand_text_vars(mut s, extra, text, depth, timeout_ns)
+                if expanded.contains("*") || expanded.contains("?") {
+                    can_glob = true
+                }
+                out.push_str(expanded)
+            }
+        }
+    }
+    let val = out.to_str() ?? ""
+    if !s.sandbox && w.parts.len() == 1 && (w.parts[0] is .Plain { .. }) {
+        (expand_tilde(s, val), can_glob)
+    } else {
+        (val, can_glob)
+    }
+}
+
+priv fn sort_strings_asc(mut items: Vec<str>) {
+    let n = items.len()
+    if n <= 1 { return }
+    // Insertion sort (small directory/glob lists, zero recursion)
+    for i in 1..n {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0 && items[j - 1] > cur {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = cur
+    }
+}
+
+priv fn expand_glob_arg(s: ShellState, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let norm = pattern.replace("\\", "/")
+    let dir_part: str = ""
+    let file_pat: str = norm.clone()
+
+    // Find last '/'
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(pos) {
+        let d: view str = norm[0..pos]
+        dir_part = d.to_owned()
+        let f: view str = norm[(pos + 1)..]
+        file_pat = f.to_owned()
+    }
+
+    let search_dir = match shell_resolve_path(s, if dir_part.is_empty() { "." } else { dir_part }) {
+        .Ok((host, _)) => host
+        .Err(_) => return [pattern.clone()]
+    }
+
+    let entries = std.sys.Fs.list(search_dir) ?? []
+    let matches: Vec<str> = []
+    let show_dot = file_pat.starts_with(".")
+    for e in entries {
+        if !show_dot && e.name.starts_with(".") { continue }
+        if glob_match(file_pat, e.name) {
+            if dir_part.is_empty() {
+                matches.push(e.name.clone())
+            } else {
+                matches.push("${dir_part}/${e.name}")
+            }
+        }
+    }
+    if matches.is_empty() {
+        [pattern.clone()]
+    } else {
+        sort_strings_asc(mut matches)
+        matches
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic Expansion Evaluator: $(( expr ))
+// ---------------------------------------------------------------------------
+
+priv struct ArithParser {
+    src: str
+    pos: u64 = 0
+}
+
+priv fn arith_skip_ws(mut p: ArithParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn arith_parse_cmp(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let lhs = arith_parse_add(mut p, s, extra)
+    loop {
+        arith_skip_ws(mut p)
+        if p.pos + 1 < p.src.len() {
+            let b0 = p.src.byte(p.pos)
+            let b1 = p.src.byte(p.pos + 1)
+            if b0 == '=' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs == rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '!' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs != rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '<' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs <= rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '>' && b1 == '=' {
+                p.pos += 2
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs >= rhs { 1i64 } else { 0i64 }
+                continue
+            }
+        }
+        if p.pos < p.src.len() {
+            let b0 = p.src.byte(p.pos)
+            if b0 == '<' {
+                p.pos += 1
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs < rhs { 1i64 } else { 0i64 }
+                continue
+            } else if b0 == '>' {
+                p.pos += 1
+                let rhs = arith_parse_add(mut p, s, extra)
+                lhs = if lhs > rhs { 1i64 } else { 0i64 }
+                continue
+            }
+        }
+        break
+    }
+    lhs
+}
+
+priv fn arith_parse_add(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let lhs = arith_parse_mul(mut p, s, extra)
+    loop {
+        arith_skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == '+' {
+            p.pos += 1
+            lhs = lhs + arith_parse_mul(mut p, s, extra)
+        } else if b == '-' {
+            p.pos += 1
+            lhs = lhs - arith_parse_mul(mut p, s, extra)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn arith_parse_mul(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let lhs = arith_parse_unary(mut p, s, extra)
+    loop {
+        arith_skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == '*' {
+            p.pos += 1
+            lhs = lhs * arith_parse_unary(mut p, s, extra)
+        } else if b == '/' {
+            p.pos += 1
+            let rhs = arith_parse_unary(mut p, s, extra)
+            lhs = if rhs == 0i64 { 0i64 } else { lhs / rhs }
+        } else if b == '%' {
+            p.pos += 1
+            let rhs = arith_parse_unary(mut p, s, extra)
+            lhs = if rhs == 0i64 { 0i64 } else { lhs % rhs }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn arith_parse_unary(mut p: ArithParser, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    arith_skip_ws(mut p)
+    if p.pos >= p.src.len() { return 0i64 }
+    let b = p.src.byte(p.pos)
+    if b == '-' {
+        p.pos += 1
+        return 0i64 - arith_parse_unary(mut p, s, extra)
+    }
+    if b == '+' {
+        p.pos += 1
+        return arith_parse_unary(mut p, s, extra)
+    }
+    if b == '(' {
+        p.pos += 1
+        let val = arith_parse_cmp(mut p, s, extra)
+        arith_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == ')' {
+            p.pos += 1
+        }
+        return val
+    }
+    if b >= '0' && b <= '9' {
+        let start = p.pos
+        while p.pos < p.src.len() && p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9' {
+            p.pos += 1
+        }
+        let v: view str = p.src[start..p.pos]
+        return parse_i64_digits(v.to_owned()) ?? 0i64
+    }
+    if b == '$' {
+        p.pos += 1
+    }
+    if p.pos < p.src.len() && is_ident_start(p.src.byte(p.pos)) {
+        let start = p.pos
+        p.pos += 1
+        while p.pos < p.src.len() && is_ident_cont(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let v: view str = p.src[start..p.pos]
+        let val_s = shell_get_var(s, extra, v.to_owned()) ?? "0"
+        return parse_i64_digits(val_s) ?? 0i64
+    }
+    0i64
+}
+
+/// Evaluates an integer shell arithmetic expression inside `$(( ... ))`.
+pub fn eval_shell_arith(expr: str, s: ShellState, extra: Vec<ShellEnvVar>) -> i64 {
+    let p = ArithParser { src: expr.trim(), pos: 0 }
+    arith_parse_cmp(mut p, s, extra)
+}

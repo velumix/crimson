@@ -1,0 +1,493 @@
+namespace crimson
+
+/// A tool invocation requested by an LLM.
+@derive(Eq)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args_json: str
+}
+
+/// Result returned to the LLM and displayed in the TUI tool card.
+@derive(Eq)
+pub struct ToolOutput {
+    pub ok: bool
+    pub summary: str
+    pub body: str
+}
+
+/// Returns `true` for tools that modify workspace state or execute arbitrary commands/scripts.
+pub fn is_mutating_tool(name: str) -> bool {
+    name == "write_file" || name == "edit_file" || name == "delete_file" || name == "move_file" || name == "copy_file" || name == "run_command" || name == "run_blood"
+}
+
+/// Encodes a list of `ToolCall`s to compact JSON for SQLite persistence and multi-turn replay.
+pub fn encode_tool_calls_json(calls: Vec<ToolCall>) -> str {
+    if calls.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..calls.len() {
+        if i > 0 { out.push_byte(',') }
+        let tc = calls[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, tc.id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, tc.name)
+        out.push_str(",\"args_json\":")
+        std.json.push_str(mut out, if tc.args_json.is_empty() { "{}" } else { tc.args_json })
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+/// Decodes persisted `tool_calls_json` back into `Vec<ToolCall>`.
+pub fn decode_tool_calls_json(raw: str) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    if raw.trim().is_empty() { return out }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(raw)
+    let cur = std.json.Cursor.new(buf.view_of())
+    while (cur.next_elem() ?? .None) is .Some(item) {
+        let id = item.str_or("id", "") ?? ""
+        let name = item.str_or("name", "") ?? ""
+        let args_json = item.str_or("args_json", "{}") ?? "{}"
+        if !name.is_empty() {
+            out.push(ToolCall { id, name, args_json })
+        }
+    }
+    out
+}
+
+/// True when a path produced by `std.path.relative*` escapes its base: a leading parent
+/// component (`..`, `../`, `..\`), or an absolute result (which means a different Windows
+/// drive / root could not be relativized). A file merely named `..foo` is not an escape.
+pub fn relative_path_escapes(rel: str) -> bool {
+    let t = rel.trim()
+    if t.is_empty() || t == "." {
+        return false
+    }
+    if t.starts_with("/") || t.starts_with("\\") {
+        return true
+    }
+    if t.len() >= 2 && t.byte(1) == ':' {
+        return true
+    }
+    t == ".." || t.starts_with("../") || t.starts_with("..\\")
+}
+
+/// True when `candidate` is exactly `root` or located inside it. Works with both absolute
+/// host paths and the relative paths the in-memory test FS produces. Comparison is
+/// case-insensitive on Windows, where drive letters and paths are not case-sensitive.
+pub fn path_is_within_root(root: str, candidate: str) -> bool {
+    let windows = std.os.target() is .Windows
+    let flavor = std.path.host_flavor()
+    let r_norm = std.path.normalize_in(flavor, root)
+    let c_norm = std.path.normalize_in(flavor, candidate)
+    let r = if windows { std.text.ascii_lower_str(r_norm) } else { r_norm }
+    let c = if windows { std.text.ascii_lower_str(c_norm) } else { c_norm }
+    !relative_path_escapes(std.path.relative_in(flavor, r, c))
+}
+
+/// Symlink/junction-aware containment. The lexical checks in `resolve_workspace_path`
+/// stop `..` traversal; this additionally resolves links so an in-workspace symlink that
+/// points outside cannot be used to escape the root.
+///
+/// Best-effort by design: when the FS service cannot canonicalize (notably the in-memory
+/// test FS), the already-validated lexical path is retained. On the real host
+/// `std.path.resolve` follows existing symlink/junction prefixes even when the final file
+/// does not exist yet, so new-file writes through a linked directory are still checked.
+priv fn ensure_canonical_within(workspace: str, candidate: str) -> Result<(), str> needs { std.sys.Fs } {
+    let root_real = match try std.path.resolve(workspace) {
+        .Ok(p) => p,
+        .Err(_) => return .Ok(()),
+    }
+    let cand_real = match try std.path.resolve(candidate) {
+        .Ok(p) => p,
+        .Err(_) => return .Ok(()),
+    }
+    if path_is_within_root(root_real, cand_real) {
+        .Ok(())
+    } else {
+        .Err("Resolved path lies outside the workspace (a symlink/junction may point outside): $candidate")
+    }
+}
+
+/// Normalizes a user/agent-supplied path inside `workspace` and rejects `..` and
+/// symlink/junction escapes.
+pub fn resolve_workspace_path(workspace: str, rel_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = rel_path.trim()
+    if raw.is_empty() || raw == "." {
+        return .Ok(std.path.normalize(workspace))
+    }
+    if raw.starts_with("/") || raw.starts_with("\\") {
+        return .Err("Absolute paths are not allowed; pass a path relative to the workspace.")
+    }
+    if raw.len() >= 2 && raw.byte(1) == ':' {
+        return .Err("Drive-qualified paths are not allowed; pass a path relative to the workspace.")
+    }
+    let norm_rel = std.path.normalize(raw)
+    if norm_rel == ".." || norm_rel.starts_with("../") || norm_rel.starts_with("..\\") {
+        return .Err("Path escapes workspace root: $rel_path")
+    }
+    let candidate = if workspace == "." || workspace.is_empty() {
+        norm_rel
+    } else {
+        std.path.join(workspace, norm_rel)
+    }
+    match ensure_canonical_within(workspace, candidate) {
+        .Ok(()) => .Ok(candidate),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".crimson" || name == "target" || name == "node_modules" || name == ".blood" || name == "dist" || name == ".venv"
+}
+
+priv fn is_likely_binary_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".pdb") || low.ends_with(".obj")
+        || low.ends_with(".lib") || low.ends_with(".so") || low.ends_with(".dylib") || low.ends_with(".a")
+        || low.ends_with(".o") || low.ends_with(".ico") || low.ends_with(".png") || low.ends_with(".jpg")
+        || low.ends_with(".jpeg") || low.ends_with(".gif") || low.ends_with(".bmp") || low.ends_with(".webp")
+        || low.ends_with(".pdf") || low.ends_with(".zip") || low.ends_with(".gz") || low.ends_with(".tar")
+        || low.ends_with(".7z") || low.ends_with(".wasm") || low.ends_with(".db") || low.ends_with(".sqlite")
+        || low.ends_with(".sqlite3") || low.ends_with(".ttf") || low.ends_with(".otf") || low.ends_with(".woff")
+        || low.ends_with(".woff2")
+}
+
+priv fn trunc_output(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_bytes)
+    let head: view str = text[0..cut]
+    "${head}\n... [truncated, ${text.len()} total bytes]"
+}
+
+/// Simple wildcard matcher (`*`, `?`) for glob_files and file_pattern filtering.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p_bytes = std.bytes.Bytes.new()
+    p_bytes.push_str(std.text.ascii_lower_str(pattern))
+    let t_bytes = std.bytes.Bytes.new()
+    t_bytes.push_str(std.text.ascii_lower_str(text))
+    let p = p_bytes.view_of()
+    let t = t_bytes.view_of()
+
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+/// Counts non-overlapping occurrences of `needle` in `haystack`.
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        if (try haystack.find_from(needle, pos)) is .Ok(found) {
+            count += 1
+            pos = found + needle.len()
+        } else {
+            break
+        }
+    }
+    count
+}
+
+/// Builds a compact colorizable unified diff preview between `old_text` and `new_text`.
+pub fn format_inline_diff(rel_path: str, old_text: str, new_text: str) -> str {
+    let old_lines = old_text.lines()
+    let new_lines = new_text.lines()
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- a/")
+    out.push_str(rel_path)
+    out.push_str("\n+++ b/")
+    out.push_str(rel_path)
+    out.push_byte('\n')
+
+    // Find first and last differing line bounds
+    let prefix: u64 = 0
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let old_end = old_lines.len()
+    let new_end = new_lines.len()
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+
+    if prefix == old_end && prefix == new_end {
+        out.push_str("(no textual changes)\n")
+        return out.to_str() ?? ""
+    }
+
+    let ctx_start = if prefix >= 2 { prefix - 2 } else { 0 }
+    let old_ctx_end = if old_end + 2 <= old_lines.len() { old_end + 2 } else { old_lines.len() }
+    let new_ctx_end = if new_end + 2 <= new_lines.len() { new_end + 2 } else { new_lines.len() }
+
+    out.push_str("@@ -")
+    out.push_u64(ctx_start + 1)
+    out.push_byte(',')
+    out.push_u64(old_ctx_end - ctx_start)
+    out.push_str(" +")
+    out.push_u64(ctx_start + 1)
+    out.push_byte(',')
+    out.push_u64(new_ctx_end - ctx_start)
+    out.push_str(" @@\n")
+
+    let emitted: u64 = 0
+    for i in ctx_start..prefix {
+        out.push_str(" ")
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    for i in prefix..old_end {
+        if emitted >= 40 {
+            out.push_str("... [diff truncated]\n")
+            return out.to_str() ?? ""
+        }
+        out.push_str("-")
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    for i in prefix..new_end {
+        if emitted >= 40 {
+            out.push_str("... [diff truncated]\n")
+            return out.to_str() ?? ""
+        }
+        out.push_str("+")
+        out.push_str(new_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    for i in old_end..old_ctx_end {
+        if emitted >= 44 { break }
+        out.push_str(" ")
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+        emitted += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn collect_files_rec(
+    dir: str,
+    prefix: str,
+    depth: u64,
+    max_files: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 7 || out.len() >= max_files { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if out.len() >= max_files { return }
+        if should_skip_dir(e.name) { continue }
+        let full = std.path.join(dir, e.name)
+        let shown = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => collect_files_rec(full, shown, depth + 1, max_files, mut out)
+            .File => out.push(shown)
+            _ => ()
+        }
+    }
+}
+
+/// Collects up to `max_files` workspace-relative file paths for Ctrl+P picker and glob_files.
+pub fn collect_workspace_files(workspace: str, max_files: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    collect_files_rec(workspace, "", 0, max_files, mut out)
+    out
+}
+
+priv fn trim_at_mention_ref(raw_ref: str) -> str {
+    let cleaned = raw_ref.trim()
+    while !cleaned.is_empty() {
+        let last = cleaned.byte(cleaned.len() - 1u64)
+        if last == ',' || last == ';' || last == ')' || last == ']' || last == '>' || last == '.' || last == ':' || last == '?' || last == '!' || last == '"' || last == '\'' || last == '`' {
+            let cut = cleaned.len() - 1u64
+            let hv: view str = cleaned[0..cut]
+            cleaned = hv.to_owned()
+        } else {
+            break
+        }
+    }
+    cleaned
+}
+
+/// Expands `@relative/path` mentions in a user prompt by appending referenced file contents.
+pub fn expand_at_file_mentions(workspace: str, prompt: str) -> (str, u64) needs { std.sys.Fs } {
+    let attached = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    let count: u64 = 0
+    let flat = prompt.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let words = flat.split(" ")
+    for w in words {
+        let token = w.trim()
+        if !token.starts_with("@") || token.len() <= 1 { continue }
+        let raw_ref: view str = token[1..]
+        let cleaned = trim_at_mention_ref(raw_ref.to_owned())
+        if cleaned.is_empty() || cleaned.contains("://") { continue }
+        let dup = for s in seen {
+            if s == cleaned { break true }
+        } else {
+            false
+        }
+        if dup { continue }
+        let target = match resolve_workspace_path(workspace, cleaned) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        let text = std.sys.Fs.read_text(target) ?? ""
+        if !text.is_empty() {
+            seen.push(cleaned.clone())
+            attached.push_str("\n\n--- Referenced file: @")
+            attached.push_str(cleaned)
+            attached.push_str(" ---\n")
+            attached.push_str(trunc_output(text, 12_000))
+            count += 1
+            if count >= 4 { break }
+        }
+    }
+    if count == 0 {
+        (prompt.clone(), 0)
+    } else {
+        let extra = attached.to_str() ?? ""
+        ("${prompt}${extra}", count)
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn bytes_starts_ci(data: [u8], pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > data.len() { return false }
+    for k in 0..nlen {
+        if ascii_lower_byte(data[pos + k]) != needle_lower.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_tag_delim(b: u8) -> bool {
+    b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/'
+}
+
+priv fn find_bytes_ci(data: [u8], from: u64, needle_lower: str) -> Option<u64> {
+    let nlen = needle_lower.len()
+    if nlen == 0u64 || from + nlen > data.len() { return .None }
+    let lim = data.len() - nlen + 1u64
+    let i = from
+    while i < lim {
+        if bytes_starts_ci(data, i, needle_lower) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Strips HTML tags, comments, `<script>`, `<style>`, and `<noscript>` blocks into clean readable plain text for `web_fetch`.
+priv fn html_to_readable_text(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(raw)
+    let data = bytes.view_of()
+    let n = data.len()
+    let i: u64 = 0
+    let prev_space = true
+
+    while i < n {
+        let b = data[i]
+        if b == '<' {
+            if bytes_starts_ci(data, i, "<!--") {
+                i = match find_bytes_ci(data, i + 4u64, "-->") {
+                    .Some(end_p) => end_p + 3u64
+                    .None => n
+                }
+                continue
+            }
+            if bytes_starts_ci(data, i, "<script") && (i + 7u64 >= n || is_tag_delim(data[i + 7u64])) {
+                i = match find_bytes_ci(data, i + 7u64, "</script>") {
+                    .Some(end_p) => end_p + 9u64
+                    .None => n
+                }
+                continue
+            }
+            if bytes_starts_ci(data, i, "<style") && (i + 6u64 >= n || is_tag_delim(data[i + 6u64])) {
+                i = match find_bytes_ci(data, i + 6u64, "</style>") {
+                    .Some(end_p) => end_p + 8u64
+                    .None => n
+                }
+                continue
+            }
+            if bytes_starts_ci(data, i, "<noscript") && (i + 9u64 >= n || is_tag_delim(data[i + 9u64])) {
+                i = match find_bytes_ci(data, i + 9u64, "</noscript>") {
+                    .Some(end_p) => end_p + 11u64
+                    .None => n
+                }
+                continue
+            }
+            let is_block = bytes_starts_ci(data, i, "<br") || bytes_starts_ci(data, i, "<p") || bytes_starts_ci(data, i, "</p")
+                || bytes_starts_ci(data, i, "<div") || bytes_starts_ci(data, i, "</div") || bytes_starts_ci(data, i, "<li")
+                || bytes_starts_ci(data, i, "<tr") || bytes_starts_ci(data, i, "<h1") || bytes_starts_ci(data, i, "<h2")
+                || bytes_starts_ci(data, i, "<h3") || bytes_starts_ci(data, i, "</h")
+            while i < n && data[i] != '>' { i += 1 }
+            if i < n { i += 1 }
+            if !prev_space {
+                out.push_byte(if is_block { '\n' } else { ' ' })
+                prev_space = true
+            }
+            continue
+        }
+
+        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+            if !prev_space {
+                out.push_byte(if b == '\n' { '\n' } else { ' ' })
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1
+    }
+    (out.to_str() ?? "")
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .trim()
+}

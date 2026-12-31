@@ -1,0 +1,95 @@
+namespace crimson
+
+test "openai sse parser extracts reasoning text tool calls and usage" {
+    let text: str = ""
+    let thinking: str = ""
+    let pending: Vec<PendingToolCall> = []
+    let usage = TokenUsage {}
+    let deltas: Vec<str> = []
+    let thoughts: Vec<str> = []
+
+    parse_openai_sse_payload(
+        "{\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me inspect main.blood\"}}]}",
+        mut text,
+        mut thinking,
+        mut pending,
+        mut usage,
+        { s => deltas.push(s.clone()) },
+        { t => thoughts.push(t.clone()) },
+    )
+    parse_openai_sse_payload(
+        "{\"choices\":[{\"delta\":{\"content\":\"Hello Blood!\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"main.blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"total_tokens\":125}}",
+        mut text,
+        mut thinking,
+        mut pending,
+        mut usage,
+        { s => deltas.push(s.clone()) },
+        { t => thoughts.push(t.clone()) },
+    )
+
+    assert thinking == "Let me inspect main.blood"
+    assert thoughts.len() == 1
+    assert text == "Hello Blood!"
+    assert deltas.len() == 1
+    assert pending.len() == 1
+    assert pending[0].name == "read_file"
+    assert usage.total_tokens == 125
+}
+
+test "gemini sse parser extracts thoughts text function calls usage and native request body" {
+    let text: str = ""
+    let thinking: str = ""
+    let tools: Vec<ToolCall> = []
+    let usage = TokenUsage {}
+
+    parse_gemini_sse_payload(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Planning...\"},{\"text\":\"Listing files\"},{\"functionCall\":{\"name\":\"glob_files\",\"args\":{\"pattern\":\"*.blood\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":80,\"candidatesTokenCount\":15,\"totalTokenCount\":95}}",
+        mut text,
+        mut thinking,
+        mut tools,
+        mut usage,
+        { _ => () },
+        { _ => () },
+    )
+
+    assert thinking == "Planning..."
+    assert text == "Listing files"
+    assert tools.len() == 1
+    assert tools[0].name == "glob_files"
+    assert usage.total_tokens == 95
+
+    let hist: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "find blood files" },
+        ChatMessage { role: .Assistant, content: "", tool_calls_json: encode_tool_calls_json(tools) },
+        ChatMessage { role: .Tool, content: "main.blood", tool_name: "glob_files", tool_call_id: "gemini_1" },
+    ]
+    let gem_body = build_gemini_request_body(Config { provider: .Gemini }, hist, "", "main")
+    assert gem_body.contains("\"functionCall\"")
+    assert gem_body.contains("\"functionResponse\"")
+    assert gem_body.contains("\"run_blood\"")
+
+    let oai_body = build_openai_request_body(Config {}, hist, "", "main")
+    assert oai_body.contains("\"tool_calls\"")
+    assert oai_body.contains("\"role\":\"tool\"")
+    assert oai_body.contains("\"sdk_docs\"")
+
+    let classic_body = build_openai_request_body(Config { code_mode: false }, hist, "", "main")
+    assert classic_body.contains("\"read_file\"")
+
+    // Parallel Gemini functionResponse parts merge into one user turn; models/ prefix normalized; SSE errors detected
+    let par_hist: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "check two tools" },
+        ChatMessage { role: .Assistant, content: "", tool_calls_json: encode_tool_calls_json([
+            ToolCall { id: "g1", name: "glob_files", args_json: "{}" },
+            ToolCall { id: "g2", name: "git_status", args_json: "{}" },
+        ]) },
+        ChatMessage { role: .Tool, content: "main.blood", tool_name: "glob_files", tool_call_id: "g1" },
+        ChatMessage { role: .Tool, content: "clean", tool_name: "git_status", tool_call_id: "g2" },
+    ]
+    let par_gem = build_gemini_request_body(Config { provider: .Gemini }, par_hist, "", "main")
+    assert count_occurrences(par_gem, "\"role\":\"user\"") == 2u64
+    assert count_occurrences(par_gem, "\"functionResponse\"") == 2u64
+    assert gemini_endpoint_model_name("models/gemini-2.5-flash") == "gemini-2.5-flash"
+    assert gemini_endpoint_model_name("gemini-2.5-pro") == "gemini-2.5-pro"
+    assert extract_sse_stream_error("data: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}") == .Some("overloaded")
+}

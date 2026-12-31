@@ -1,0 +1,527 @@
+namespace crimson
+
+/// Extracts `<run_blood>...</run_blood>` and `<sdk_docs>...</sdk_docs>` (or `<sdk_docs/>`) tool calls
+/// emitted by local AI CLI backends during multi-turn Blood Code Mode, returning `(clean_text, calls)`.
+pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
+    let calls: Vec<ToolCall> = []
+    if !raw_text.contains("<run_blood") && !raw_text.contains("<sdk_docs") {
+        return (raw_text.clone(), calls)
+    }
+
+    let clean = std.bytes.Bytes.with_capacity(raw_text.len())
+    let n = raw_text.len()
+    let pos: u64 = 0
+    let call_seq: u64 = 1
+
+    while pos < n {
+        let next_rb = try raw_text.find_from("<run_blood", pos)
+        let next_sd = try raw_text.find_from("<sdk_docs", pos)
+        let best_pos: Option<u64> = .None
+        let is_rb = false
+        match (next_rb, next_sd) {
+            (.Ok(a), .Ok(b)) => {
+                if a <= b {
+                    best_pos = .Some(a)
+                    is_rb = true
+                } else {
+                    best_pos = .Some(b)
+                    is_rb = false
+                }
+            }
+            (.Ok(a), .Err(_)) => {
+                best_pos = .Some(a)
+                is_rb = true
+            }
+            (.Err(_), .Ok(b)) => {
+                best_pos = .Some(b)
+                is_rb = false
+            }
+            (.Err(_), .Err(_)) => {
+                best_pos = .None
+            }
+        }
+
+        let .Some(tag_start) = best_pos else {
+            let tail: view str = raw_text[pos..]
+            clean.push_str(tail.to_owned())
+            break
+        }
+
+        // Ignore inline quoted/backticked mentions like `<run_blood>` in prose
+        let quoted_prev = if tag_start > 0u64 {
+            let prev_b = raw_text.byte(tag_start - 1u64)
+            prev_b == '`' || prev_b == '"' || prev_b == '\''
+        } else {
+            false
+        }
+        let open_end = match try raw_text.find_from(">", tag_start) {
+            .Ok(gt) => gt
+            .Err(_) => {
+                let tail: view str = raw_text[pos..]
+                clean.push_str(tail.to_owned())
+                break
+            }
+        }
+
+        // Validate boundary after tag name ('>', ' ', '\t', '\r', '\n', or '/')
+        let tag_len: u64 = if is_rb { 10u64 } else { 9u64 }
+        let after_name = tag_start + tag_len
+        let valid_delim = if after_name < n {
+            let nb = raw_text.byte(after_name)
+            nb == '>' || nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' || nb == '/'
+        } else {
+            false
+        }
+
+        if quoted_prev || !valid_delim {
+            let adv = tag_start + 1u64
+            let seg: view str = raw_text[pos..adv]
+            clean.push_str(seg.to_owned())
+            pos = adv
+            continue
+        }
+
+        let open_tag_v: view str = raw_text[tag_start..(open_end + 1u64)]
+        let open_tag = open_tag_v.to_owned()
+        let self_closing = open_tag.ends_with("/>")
+
+        if is_rb {
+            if self_closing {
+                let adv = open_end + 1u64
+                let seg: view str = raw_text[pos..adv]
+                clean.push_str(seg.to_owned())
+                pos = adv
+                continue
+            }
+            let close_start = match try raw_text.find_from("</run_blood>", open_end + 1u64) {
+                .Ok(cs) => cs
+                .Err(_) => {
+                    let adv = open_end + 1u64
+                    let seg: view str = raw_text[pos..adv]
+                    clean.push_str(seg.to_owned())
+                    pos = adv
+                    continue
+                }
+            }
+            let before_v: view str = raw_text[pos..tag_start]
+            clean.push_str(before_v.to_owned())
+            let inner_v: view str = raw_text[(open_end + 1u64)..close_start]
+            let code = inner_v.to_owned().trim()
+            if !code.is_empty() {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"code\":")
+                std.json.push_str(mut jb, code)
+                if (try open_tag.find("timeout_sec=")) is .Ok(tp) {
+                    let rest_v: view str = open_tag[(tp + 12u64)..]
+                    let rest_s = rest_v.to_owned().replace("\"", "").replace("'", "")
+                    let digits = std.bytes.Bytes.new()
+                    for ci in 0..rest_s.len() {
+                        let ch = rest_s.byte(ci)
+                        if ch >= '0' && ch <= '9' { digits.push_byte(ch) } else { break }
+                    }
+                    if parse_u64_digits(digits.to_str() ?? "") is .Some(tsec) {
+                        jb.push_str(",\"timeout_sec\":")
+                        jb.push_u64(tsec)
+                    }
+                }
+                jb.push_byte('}')
+                let args_json = jb.to_str() ?? "{}"
+                let dup = for existing in calls {
+                    if existing.name == "run_blood" && existing.args_json == args_json { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    calls.push(ToolCall {
+                        id: "cli_cm_${call_seq}",
+                        name: "run_blood",
+                        args_json,
+                    })
+                    call_seq += 1u64
+                }
+            }
+            pos = close_start + 12u64
+        } else {
+            let block_end: u64 = open_end + 1u64
+            let flt = ""
+            if self_closing {
+                if (try open_tag.find("filter=")) is .Ok(fp) {
+                    let fv: view str = open_tag[(fp + 7u64)..]
+                    let fs = fv.to_owned().replace("/>", "").replace(">", "").replace("\"", "").replace("'", "").trim()
+                    flt = fs
+                }
+            } else {
+                let close_start = match try raw_text.find_from("</sdk_docs>", open_end + 1u64) {
+                    .Ok(cs) => cs
+                    .Err(_) => {
+                        let adv = open_end + 1u64
+                        let seg: view str = raw_text[pos..adv]
+                        clean.push_str(seg.to_owned())
+                        pos = adv
+                        continue
+                    }
+                }
+                let inner_v: view str = raw_text[(open_end + 1u64)..close_start]
+                flt = inner_v.to_owned().trim()
+                block_end = close_start + 11u64
+            }
+            let before_v: view str = raw_text[pos..tag_start]
+            clean.push_str(before_v.to_owned())
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"filter\":")
+            std.json.push_str(mut jb, flt)
+            jb.push_byte('}')
+            let args_json = jb.to_str() ?? "{}"
+            let dup = for existing in calls {
+                if existing.name == "sdk_docs" && existing.args_json == args_json { break true }
+            } else {
+                false
+            }
+            if !dup {
+                calls.push(ToolCall {
+                    id: "cli_cm_${call_seq}",
+                    name: "sdk_docs",
+                    args_json,
+                })
+                call_seq += 1u64
+            }
+            pos = block_end
+        }
+    }
+
+    ((clean.to_str() ?? "").trim(), calls)
+}
+
+/// Builds a concise prompt carrying Blood Code Mode contract, recent conversation history,
+/// and executed Code Mode tool results for stateless CLI turns (OpenCode, Antigravity, Muse, ChatGPT).
+pub fn build_cli_chat_prompt(
+    cfg: Config,
+    history: Vec<ChatMessage>,
+    workspace_ctx: str,
+    git_branch: str,
+) -> str {
+    let conv: Vec<ChatMessage> = []
+    for m in history {
+        if m.role == .User || m.role == .Assistant || m.role == .Tool {
+            if !m.content.trim().is_empty() || !m.tool_calls_json.is_empty() {
+                conv.push(m.clone())
+            }
+        }
+    }
+    if conv.is_empty() { return "" }
+
+    let last_msg = conv[conv.len() - 1]
+    if !cfg.code_mode && conv.len() == 1 && cfg.mode == .Build && last_msg.role == .User {
+        return last_msg.content.clone()
+    }
+
+    let out = std.bytes.Bytes.new()
+    if !git_branch.is_empty() {
+        out.push_str("[Crimson Host | Workspace: ${cfg.workspace} | branch: ${git_branch} | mode: ${mode_label(cfg.mode)} | code_mode: ${code_mode_label(cfg.code_mode)}]\n")
+    } else {
+        out.push_str("[Crimson Host | Workspace: ${cfg.workspace} | mode: ${mode_label(cfg.mode)} | code_mode: ${code_mode_label(cfg.code_mode)}]\n")
+    }
+
+    if cfg.code_mode {
+        out.push_str("Crimson Blood Code Mode is ACTIVE (capability-sandboxed Blood SDK, caps: [.Net, .Stdio, .Env]).\n")
+        out.push_str("Available Blood Code Mode SDK (`namespace codemode`, each returns `ToolResp { ok, summary, body }`):\n")
+        out.push_str("  fs_list(path, recursive), fs_glob(pattern, path), fs_read(path, start_line, end_line), fs_search(query, is_regex, file_pattern, path), fs_write(path, content), fs_edit(path, target, replacement, replace_all), fs_delete(path), shell(command, timeout_sec), git_status(show_diff), web_fetch(url), cli_list(), cli_run(cli, prompt, model, timeout_sec), search_tools(query, limit), task_list(), task_create(title, prompt, depends_on, assigned_cli), task_update(task_id, status, summary), mcp_call(server, tool, args_json), println(s).\n")
+        out.push_str("To execute Blood Code Mode directly via Crimson's bridge, emit a block in your reply and stop after the closing tag:\n")
+        out.push_str(r#"<run_blood>
+let g = fs_glob("*.blood", ".")
+println("Found: ${g.summary}")
+</run_blood>
+Blood syntax reminder: NO semicolons; use string interpolation "${x}" (NEVER + for strings); `let` is mutable; `.len()` method; `if x is .Some(v)`.
+"#)
+        out.push_str("To query BM25-ranked SDK & synced MCP wrappers, emit:\n")
+        out.push_str("<sdk_docs>optional filter</sdk_docs>\n")
+        out.push_str("Crimson will execute your block in its sandboxed Blood Code Mode bridge and return the result on the next turn. (CLI also provides `crimson codemode run -` and `crimson codemode sdk [filter]`.)\n")
+    }
+
+    if !workspace_ctx.is_empty() && conv.len() <= 3 {
+        let brief = if workspace_ctx.len() > 900 {
+            let cut = workspace_ctx.floor_char_boundary(900)
+            let hv: view str = workspace_ctx[0..cut]
+            "${hv}..."
+        } else {
+            workspace_ctx.clone()
+        }
+        out.push_str("$brief\n")
+    }
+
+    if last_msg.role == .Tool {
+        out.push_str("\nConversation & Blood Code Mode tool execution trace:\n")
+        let start = if conv.len() > 10 { conv.len() - 10 } else { 0 }
+        for i in start..conv.len() {
+            let cm = conv[i]
+            let body = cm.content.trim()
+            if cm.role == .Tool {
+                let lim: u64 = 6000
+                let snippet = if body.len() > lim {
+                    let cut = body.floor_char_boundary(lim)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                let tname = if cm.tool_name.is_empty() { "run_blood" } else { cm.tool_name.clone() }
+                out.push_str("[Crimson Blood Code Mode Result (${tname})]:\n${snippet}\n")
+            } else {
+                let role_s = if cm.role == .User { "User" } else { "Assistant" }
+                let shown = if body.is_empty() && !cm.tool_calls_json.is_empty() {
+                    "(invoked Crimson Blood Code Mode)"
+                } else if body.len() > 900 {
+                    let cut = body.floor_char_boundary(900)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                out.push_str("${role_s}: ${shown}\n")
+            }
+        }
+        out.push_str("\nContinue using the Crimson Blood Code Mode result(s) above. Emit another <run_blood> or <sdk_docs> block if more work is needed, or provide your final answer.\n")
+        return out.to_str() ?? ""
+    }
+
+    if conv.len() > 1 {
+        out.push_str("\nRecent conversation context:\n")
+        let prior_end = conv.len() - 1
+        let start = if prior_end > 8 { prior_end - 8 } else { 0 }
+        for i in start..prior_end {
+            let cm = conv[i]
+            let body = cm.content.trim()
+            if cm.role == .Tool {
+                let snippet = if body.len() > 1800 {
+                    let cut = body.floor_char_boundary(1800)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                let tname = if cm.tool_name.is_empty() { "tool" } else { cm.tool_name.clone() }
+                out.push_str("[Tool ${tname}]: ${snippet}\n")
+            } else {
+                let role_s = if cm.role == .User { "User" } else { "Assistant" }
+                let snippet = if body.len() > 900 {
+                    let cut = body.floor_char_boundary(900)
+                    let hv: view str = body[0..cut]
+                    "${hv}..."
+                } else {
+                    body
+                }
+                out.push_str("${role_s}: ${snippet}\n")
+            }
+        }
+        out.push_str("\nCurrent request:\n")
+    } else {
+        out.push_str("\nUser request:\n")
+    }
+    out.push_str(last_msg.content)
+    out.to_str() ?? last_msg.content
+}
+
+priv fn looks_like_auth_error(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    low.contains("authentication") || low.contains("api key") || low.contains("unauthorized") || low.contains("401")
+}
+
+priv fn stream_cli_turn_once(
+    spec: CliRunSpec,
+    base_env: Vec<ShellEnvVar>,
+    timeout_sec: u64,
+    on_delta: str -> (),
+    should_cancel: () -> bool,
+) -> Result<LlmTurn, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if should_cancel() {
+        return .Ok(LlmTurn { cancelled: true })
+    }
+    let .Some(cid) = normalize_cli_id(spec.cli_id) else {
+        return .Err("Unsupported CLI backend '${spec.cli_id}'.")
+    }
+    let argv = match build_cli_argv(spec) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    let clamped_s = if timeout_sec == 0 { 180u64 } else if timeout_sec > 600u64 { 600u64 } else { timeout_sec }
+    let timeout_ns = clamped_s * 1_000_000_000u64
+    let cmd = match build_resolved_cli_command(cid, argv, spec.workspace, base_env, timeout_ns) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to spawn ${cli_display_name(cid)} ('$path'): $kind")
+    }
+
+    let full_text = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let exit_code: u64 = 0u64
+
+    loop {
+        if should_cancel() {
+            child.abort()
+            return .Ok(LlmTurn {
+                text: full_text.to_str() ?? "",
+                cancelled: true,
+            })
+        }
+        if std.sys.Clock.now() >= deadline {
+            child.abort()
+            return .Err("${cli_display_name(cid)} timed out after ${clamped_s}s.")
+        }
+
+        let out_chunk = std.bytes.Bytes.new()
+        let got_out = try {
+            child.read_stdout_within(mut out_chunk, 80_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got_out > 0u64 {
+            let clean = strip_ansi_escapes(out_chunk.to_str() ?? "")
+            if !clean.is_empty() {
+                full_text.push_str(clean)
+                on_delta(clean)
+            }
+        }
+
+        // Drain stderr non-blockingly so Windows pipes never stall
+        let err_chunk = std.bytes.Bytes.new()
+        let got_err = try {
+            child.read_stderr_within(mut err_chunk, 1_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got_err > 0u64 && err_buf.len() < 16_000u64 {
+            err_buf.push_bytes(err_chunk.view_of())
+        }
+
+        if got_out == 0u64 {
+            if (try child.try_wait()) is .Ok(.Some(st)) {
+                exit_code = match st {
+                    .Code { code: c } => c.to_u64()
+                    _ => 1u64
+                }
+                break
+            }
+        }
+    }
+
+    // Drain any final buffered stdout/stderr after exit, then release child handle cleanly
+    for _ in 0..8 {
+        let tail_out = std.bytes.Bytes.new()
+        let got = try {
+            child.read_stdout_within(mut tail_out, 20_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 { break }
+        let clean = strip_ansi_escapes(tail_out.to_str() ?? "")
+        if !clean.is_empty() {
+            full_text.push_str(clean)
+            on_delta(clean)
+        }
+    }
+    for _ in 0..4 {
+        let tail_err = std.bytes.Bytes.new()
+        let got = try {
+            child.read_stderr_within(mut tail_err, 10_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 { break }
+        if err_buf.len() < 16_000u64 {
+            err_buf.push_bytes(tail_err.view_of())
+        }
+    }
+    child.abort()
+
+    let code = exit_code
+    let text_out = (full_text.to_str() ?? "").trim()
+    let err_out = strip_ansi_escapes(err_buf.to_str() ?? "").trim()
+
+    if code != 0u64 {
+        if !text_out.is_empty() && err_out.is_empty() {
+            return .Err("${cli_display_name(cid)} exited $code: $text_out")
+        }
+        if !err_out.is_empty() {
+            return .Err("${cli_display_name(cid)} exited $code: $err_out")
+        }
+        return .Err("${cli_display_name(cid)} exited with status $code.")
+    }
+
+    if text_out.is_empty() && !err_out.is_empty() {
+        return .Ok(LlmTurn { text: err_out })
+    }
+    .Ok(LlmTurn { text: text_out })
+}
+
+/// Streams a single non-interactive turn through OpenCode, Antigravity (`agy`), Muse, or ChatGPT (`codex`).
+/// When OpenCode's default model fails with an auth error, automatically falls back to a ready `opencode/*` model.
+pub fn stream_cli_turn(
+    spec: CliRunSpec,
+    base_env: Vec<ShellEnvVar>,
+    timeout_sec: u64,
+    on_delta: str -> (),
+    should_cancel: () -> bool,
+) -> Result<LlmTurn, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let first = stream_cli_turn_once(spec, base_env, timeout_sec, on_delta, should_cancel)
+    match first {
+        .Ok(turn) => .Ok(turn)
+        .Err(err) => {
+            let cid = normalize_cli_id(spec.cli_id) ?? ""
+            if cid == "opencode" && effective_cli_model(spec.model).is_empty() && looks_like_auth_error(err) && !should_cancel() {
+                if pick_opencode_fallback_model(spec.workspace, base_env) is .Some(fb_model) {
+                    let retry_spec = CliRunSpec {
+                        cli_id: spec.cli_id.clone(),
+                        model: fb_model,
+                        mode: spec.mode,
+                        auto_approve: spec.auto_approve,
+                        show_thinking: spec.show_thinking,
+                        workspace: spec.workspace.clone(),
+                        prompt: spec.prompt.clone(),
+                        archived: spec.archived,
+                    }
+                    return stream_cli_turn_once(retry_spec, base_env, timeout_sec, on_delta, should_cancel)
+                }
+            }
+            .Err(err)
+        }
+    }
+}
+
+/// Runs a one-shot AI CLI request (used by Blood Code Mode `cli_run(...)` and `crimson cli run`).
+pub fn run_cli_oneshot(
+    spec: CliRunSpec,
+    base_env: Vec<ShellEnvVar>,
+    timeout_sec: u64,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if spec.prompt.trim().is_empty() {
+        return ToolOutput { ok: false, summary: "cli_run missing prompt", body: "Missing required 'prompt'." }
+    }
+    let t0 = std.perf.now_ns()
+    let res = stream_cli_turn(spec, base_env, timeout_sec, { _ => () }, { => false })
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    let cid = normalize_cli_id(spec.cli_id) ?? spec.cli_id.clone()
+    match res {
+        .Ok(turn) => ToolOutput {
+            ok: true,
+            summary: "cli:$cid ok (${elapsed_ms}ms)",
+            body: if turn.text.is_empty() { "(no output from $cid)" } else { trunc_output(turn.text, 20_000) },
+        }
+        .Err(err) => ToolOutput {
+            ok: false,
+            summary: "cli:$cid failed (${elapsed_ms}ms)",
+            body: trunc_output(err, 20_000),
+        }
+    }
+}

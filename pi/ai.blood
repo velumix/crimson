@@ -1,0 +1,480 @@
+namespace crimson
+
+/// Unified reasoning / extended thinking intensity across Anthropic, OpenAI, Gemini, and CLI backends.
+@derive(Copy, Eq, Show)
+pub enum ThinkingLevel {
+    Off
+    Minimal
+    Low
+    Medium
+    High
+    XHigh
+}
+
+pub fn thinking_level_label(t: ThinkingLevel) -> str {
+    match t {
+        .Off => "off"
+        .Minimal => "minimal"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .XHigh => "xhigh"
+    }
+}
+
+pub fn parse_thinking_level(raw: str) -> Option<ThinkingLevel> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "off" || low == "none" || low == "0" {
+        .Some(.Off)
+    } else if low == "minimal" || low == "min" {
+        .Some(.Minimal)
+    } else if low == "low" {
+        .Some(.Low)
+    } else if low == "medium" || low == "med" {
+        .Some(.Medium)
+    } else if low == "high" {
+        .Some(.High)
+    } else if low == "xhigh" || low == "max" || low == "ultra" {
+        .Some(.XHigh)
+    } else {
+        .None
+    }
+}
+
+pub fn anthropic_thinking_budget(t: ThinkingLevel) -> u64 {
+    match t {
+        .Off => 0u64
+        .Minimal => 1024u64
+        .Low => 2048u64
+        .Medium => 6144u64
+        .High => 12288u64
+        .XHigh => 24576u64
+    }
+}
+
+pub fn openai_reasoning_effort(t: ThinkingLevel) -> str {
+    match t {
+        .Off => ""
+        .Minimal => "low"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .XHigh => "high"
+    }
+}
+
+/// Entry in Crimson's Pi-style unified model catalog (bundled + `.crimson/models.json` overlay).
+@derive(Eq)
+pub struct ModelEntry {
+    pub id: str
+    pub provider: str
+    pub base_url: str
+    pub context_window: u64 = 128_000
+    pub max_output: u64 = 8192
+    pub input_per_mtok_cents: u64 = 0
+    pub output_per_mtok_cents: u64 = 0
+    pub reasoning: bool = false
+    pub alias: str = ""
+}
+
+/// Bundled unified model catalog covering Anthropic, OpenAI, Gemini, OpenRouter, xAI, Groq, local GGUF/Ollama, and CLIs.
+pub fn builtin_model_catalog() -> Vec<ModelEntry> {
+    [
+        // Local AI CLIs (zero extra API keys)
+        ModelEntry { id: "opencode/big-pickle", provider: "opencode", base_url: "cli://opencode", context_window: 200_000, max_output: 16_384, reasoning: true, alias: "@opencode" },
+        ModelEntry { id: "default", provider: "antigravity", base_url: "cli://agy", context_window: 1_000_000, max_output: 65_536, reasoning: true, alias: "@agy" },
+        ModelEntry { id: "default", provider: "muse", base_url: "cli://muse", context_window: 200_000, max_output: 32_768, reasoning: true, alias: "@muse" },
+        ModelEntry { id: "default", provider: "chatgpt", base_url: "cli://codex", context_window: 256_000, max_output: 32_768, reasoning: true, alias: "@codex" },
+        // Native Anthropic Messages API
+        ModelEntry { id: "claude-opus-4-6", provider: "anthropic", base_url: "https://api.anthropic.com/v1", context_window: 200_000, max_output: 32_000, input_per_mtok_cents: 1500, output_per_mtok_cents: 7500, reasoning: true, alias: "@smart" },
+        ModelEntry { id: "claude-sonnet-4-6", provider: "anthropic", base_url: "https://api.anthropic.com/v1", context_window: 200_000, max_output: 16_384, input_per_mtok_cents: 300, output_per_mtok_cents: 1500, reasoning: true, alias: "@code" },
+        ModelEntry { id: "claude-haiku-4-5", provider: "anthropic", base_url: "https://api.anthropic.com/v1", context_window: 200_000, max_output: 8192, input_per_mtok_cents: 80, output_per_mtok_cents: 400, reasoning: true, alias: "@fast" },
+        // OpenAI API
+        ModelEntry { id: "gpt-5.4", provider: "openai", base_url: "https://api.openai.com/v1", context_window: 272_000, max_output: 32_768, input_per_mtok_cents: 250, output_per_mtok_cents: 1500, reasoning: true, alias: "@gpt" },
+        ModelEntry { id: "gpt-4o-mini", provider: "openai", base_url: "https://api.openai.com/v1", context_window: 128_000, max_output: 16_384, input_per_mtok_cents: 15, output_per_mtok_cents: 60, reasoning: false },
+        ModelEntry { id: "o3-mini", provider: "openai", base_url: "https://api.openai.com/v1", context_window: 200_000, max_output: 65_536, input_per_mtok_cents: 110, output_per_mtok_cents: 440, reasoning: true },
+        // Google Gemini API
+        ModelEntry { id: "gemini-2.5-pro", provider: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", context_window: 1_048_576, max_output: 65_536, input_per_mtok_cents: 125, output_per_mtok_cents: 1000, reasoning: true, alias: "@gemini" },
+        ModelEntry { id: "gemini-2.5-flash", provider: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", context_window: 1_048_576, max_output: 65_536, input_per_mtok_cents: 15, output_per_mtok_cents: 60, reasoning: true },
+        // OpenRouter, xAI, Groq
+        ModelEntry { id: "anthropic/claude-sonnet-4", provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 200_000, max_output: 16_384, input_per_mtok_cents: 300, output_per_mtok_cents: 1500, reasoning: true },
+        ModelEntry { id: "deepseek/deepseek-r1", provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 128_000, max_output: 16_384, input_per_mtok_cents: 55, output_per_mtok_cents: 219, reasoning: true },
+        ModelEntry { id: "grok-3", provider: "xai", base_url: "https://api.x.ai/v1", context_window: 131_072, max_output: 16_384, input_per_mtok_cents: 300, output_per_mtok_cents: 1500, reasoning: true, alias: "@grok" },
+        ModelEntry { id: "llama-3.3-70b-versatile", provider: "groq", base_url: "https://api.groq.com/openai/v1", context_window: 128_000, max_output: 32_768, input_per_mtok_cents: 59, output_per_mtok_cents: 79, reasoning: false, alias: "@groq" },
+        // Local Ollama / LM Studio / llama.cpp
+        ModelEntry { id: "qwen2.5-coder:7b", provider: "ollama", base_url: "http://localhost:11434/v1", context_window: 32_768, max_output: 8192, reasoning: false, alias: "@local" },
+        ModelEntry { id: "local-model", provider: "lmstudio", base_url: "http://localhost:1234/v1", context_window: 32_768, max_output: 8192, reasoning: false },
+        ModelEntry { id: "default", provider: "llamacpp", base_url: "http://localhost:8080/v1", context_window: 65_536, max_output: 8192, reasoning: false, alias: "@gguf" },
+    ]
+}
+
+/// Loads bundled models plus any custom entries/virtual aliases from `.crimson/models.json`.
+pub fn load_model_catalog(workspace: str) -> Vec<ModelEntry> needs { std.sys.Fs } {
+    let out = builtin_model_catalog()
+    let flavor = std.path.host_flavor()
+    let custom_path = if workspace == "." || workspace.is_empty() {
+        ".crimson/models.json"
+    } else {
+        std.path.join_in(flavor, workspace, ".crimson/models.json")
+    }
+    let text = std.sys.Fs.read_text(custom_path) ?? ""
+    if text.trim().is_empty() { return out }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(text)
+    let root = std.json.Cursor.new(buf.view_of())
+    let arr = match try root.field("models") {
+        .Ok(c) => c
+        .Err(_) => return out
+    }
+    while (arr.next_elem() ?? .None) is .Some(mc) {
+        let id = (mc.str_or("id", "") ?? "").trim()
+        let prov = (mc.str_or("provider", "openai-compat") ?? "openai-compat").trim()
+        if id.is_empty() { continue }
+        let entry = ModelEntry {
+            id: id.clone(),
+            provider: prov.clone(),
+            base_url: mc.str_or("base_url", "") ?? "",
+            context_window: mc.u64_or("context_window", 128_000u64) ?? 128_000u64,
+            max_output: mc.u64_or("max_output", 8192u64) ?? 8192u64,
+            input_per_mtok_cents: mc.u64_or("input_per_mtok_cents", 0u64) ?? 0u64,
+            output_per_mtok_cents: mc.u64_or("output_per_mtok_cents", 0u64) ?? 0u64,
+            reasoning: mc.bool_or("reasoning", false) ?? false,
+            alias: mc.str_or("alias", "") ?? "",
+        }
+        let replaced = for i in 0..out.len() {
+            if out[i].id == id && out[i].provider == prov {
+                out[i] = entry.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+/// Resolves a model ID or virtual alias (`@smart`, `@fast`, `@code`, `@local`, etc.) in `catalog`.
+pub fn lookup_model_entry(catalog: Vec<ModelEntry>, provider_hint: str, query: str) -> Option<ModelEntry> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let ph = std.text.ascii_lower_str(provider_hint.trim())
+    if q.is_empty() { return .None }
+
+    // 1. Exact virtual alias match (e.g. @smart, @fast)
+    for m in catalog {
+        if !m.alias.is_empty() && std.text.ascii_lower_str(m.alias) == q {
+            return .Some(m.clone())
+        }
+    }
+    // 2. Exact provider + model ID match
+    for m in catalog {
+        if std.text.ascii_lower_str(m.id) == q && (ph.is_empty() || std.text.ascii_lower_str(m.provider) == ph) {
+            return .Some(m.clone())
+        }
+    }
+    // 3. Exact model ID across any provider
+    for m in catalog {
+        if std.text.ascii_lower_str(m.id) == q {
+            return .Some(m.clone())
+        }
+    }
+    // 4. Suffix/contains match
+    for m in catalog {
+        if std.text.ascii_lower_str(m.id).contains(q) {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+/// Computes exact turn cost in micro-USD (1 USD = 1,000,000 micro-USD) from per-1M-token cent rates.
+pub fn compute_usage_cost_micro_usd(entry: ModelEntry, usage: TokenUsage) -> u64 {
+    let in_cost = (usage.prompt_tokens * entry.input_per_mtok_cents) / 100u64
+    let out_cost = (usage.completion_tokens * entry.output_per_mtok_cents) / 100u64
+    in_cost + out_cost
+}
+
+/// Formats micro-USD cleanly (e.g. `$0.0042` or `$1.25`).
+pub fn format_cost_micro_usd(micro_usd: u64) -> str {
+    if micro_usd == 0u64 { return "$$0.00" }
+    let dollars = micro_usd / 1_000_000u64
+    let rem = micro_usd % 1_000_000u64
+    if dollars > 0u64 || rem >= 100_000u64 {
+        let cents = rem / 10_000u64
+        let pad = if cents < 10u64 { "0" } else { "" }
+        "$$${dollars}.${pad}${cents}"
+    } else {
+        let ten_thousandths = rem / 100u64
+        let s = std.bytes.Bytes.new()
+        s.push_str("$$0.")
+        if ten_thousandths < 10u64 {
+            s.push_str("000")
+        } else if ten_thousandths < 100u64 {
+            s.push_str("00")
+        } else if ten_thousandths < 1000u64 {
+            s.push_byte('0')
+        }
+        s.push_u64(ten_thousandths)
+        s.to_str() ?? "$$0.00"
+    }
+}
+
+/// Formats the model catalog cleanly for `/models [filter]` or CLI output.
+pub fn format_model_catalog(catalog: Vec<ModelEntry>, filter: str) -> str {
+    let q = std.text.ascii_lower_str(filter.trim())
+    let out = std.bytes.Bytes.new()
+    out.push_str("Crimson Unified Model Catalog (Pi-AI style — switch with `/model <id|@alias>`):\n")
+    let shown: u64 = 0
+    for m in catalog {
+        let hay = std.text.ascii_lower_str("${m.provider} ${m.id} ${m.alias}")
+        if !q.is_empty() && !hay.contains(q) { continue }
+        let ctx_k = m.context_window / 1000u64
+        let think_tag = if m.reasoning { " [think]" } else { "" }
+        let alias_tag = if !m.alias.is_empty() { " (${m.alias})" } else { "" }
+        let price_tag = if m.input_per_mtok_cents == 0u64 && m.output_per_mtok_cents == 0u64 {
+            "free/cli"
+        } else {
+            let in_d = m.input_per_mtok_cents / 100u64
+            let in_c = m.input_per_mtok_cents % 100u64
+            let out_d = m.output_per_mtok_cents / 100u64
+            let out_c = m.output_per_mtok_cents % 100u64
+            let ip = if in_c < 10u64 { "0" } else { "" }
+            let op = if out_c < 10u64 { "0" } else { "" }
+            "$$${in_d}.${ip}${in_c}/$$${out_d}.${op}${out_c} per 1M"
+        }
+        out.push_str("  ${m.provider}/${m.id}${alias_tag} — ${ctx_k}k ctx${think_tag} • ${price_tag}\n")
+        shown += 1
+    }
+    if shown == 0u64 {
+        out.push_str("  (no models matched '$filter')\n")
+    }
+    out.push_str("\nAdd custom models/providers or @aliases in `.crimson/models.json`.\n")
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Native Anthropic Messages API (/v1/messages) Request & Streaming SSE Parser
+// ---------------------------------------------------------------------------
+
+priv fn codemode_anthropic_tools_schema_json() -> str {
+    """
+[{"name":"run_blood","description":"Compile and run a capability-sandboxed Blood Code Mode script (caps: [.Net, .Stdio, .Env]) against Crimson's typed Blood SDK (fs_list, fs_glob, fs_read, fs_search, fs_write, fs_edit, fs_delete, shell, git_status, web_fetch, cli_list, cli_run, search_tools, task_create, task_list, task_update, mcp_call, and typed mcp_<server>_<tool> wrappers).","input_schema":{"type":"object","properties":{"code":{"type":"string","description":"Pure Blood statements or fn run() using Crimson SDK functions."},"description":{"type":"string"},"timeout_sec":{"type":"integer"}},"required":["code"]}},{"name":"sdk_docs","description":"BM25-ranked search of typed Blood Code Mode SDK signatures and configured MCP server wrappers.","input_schema":{"type":"object","properties":{"filter":{"type":"string","description":"Keyword or MCP server query."}}}}]
+"""
+}
+
+priv fn anthropic_tools_schema_json() -> str {
+    """
+[{"name":"list_files","description":"List files/folders in a workspace directory.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"recursive":{"type":"boolean"},"max_entries":{"type":"integer"}}}},{"name":"glob_files","description":"Find workspace files matching a wildcard pattern.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}},{"name":"read_file","description":"Read a UTF-8 file with line numbers.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}},{"name":"search_files","description":"Search workspace files by literal text or regex.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"is_regex":{"type":"boolean"},"file_pattern":{"type":"string"}},"required":["query"]}},{"name":"write_file","description":"Create or overwrite a workspace file (BUILD mode).","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},{"name":"edit_file","description":"Replace an exact target snippet in a file (BUILD mode).","input_schema":{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","target","replacement"]}},{"name":"delete_file","description":"Delete a file inside the workspace (BUILD mode).","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},{"name":"run_command","description":"Run a command in Crimson crsh shell (BUILD mode).","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_sec":{"type":"integer"},"shell":{"type":"string"}},"required":["command"]}},{"name":"git_status","description":"Check git branch/status and optional git diff.","input_schema":{"type":"object","properties":{"show_diff":{"type":"boolean"}}}},{"name":"web_fetch","description":"Fetch an HTTP/HTTPS URL and return readable text.","input_schema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}]
+"""
+}
+
+/// Builds a native Anthropic `/v1/messages` streaming request body with extended thinking and tool_use/tool_result blocks.
+pub fn build_anthropic_request_body(cfg: Config, history: Vec<ChatMessage>, workspace_ctx: str, git_branch: str) -> str {
+    let budget = anthropic_thinking_budget(cfg.thinking_level)
+    let max_tokens: u64 = if budget > 0u64 { budget + 8192u64 } else { 8192u64 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, cfg.model)
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(max_tokens)
+    out.push_str(",\"stream\":true,\"system\":")
+    std.json.push_str(mut out, system_prompt(cfg, workspace_ctx, git_branch))
+    if budget > 0u64 {
+        out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+        out.push_u64(budget)
+        out.push_byte('}')
+    }
+    out.push_str(",\"tools\":")
+    out.push_str(if cfg.code_mode { codemode_anthropic_tools_schema_json() } else { anthropic_tools_schema_json() })
+    out.push_str(",\"messages\":[")
+
+    let emitted: u64 = 0
+    let hi: u64 = 0
+    while hi < history.len() {
+        let m = history[hi]
+        if m.role == .System {
+            hi += 1
+            continue
+        }
+        if emitted > 0u64 { out.push_byte(',') }
+        match m.role {
+            .User | .Tool => {
+                // Anthropic strictly requires alternating user/assistant roles and all tool_result
+                // blocks for a turn grouped into a single user message.
+                let group_indices: Vec<u64> = []
+                while hi < history.len() {
+                    if history[hi].role == .System {
+                        hi += 1
+                        continue
+                    }
+                    if history[hi].role == .User || history[hi].role == .Tool {
+                        group_indices.push(hi)
+                        hi += 1
+                    } else {
+                        break
+                    }
+                }
+                if group_indices.len() == 1u64 && history[group_indices[0]].role == .User {
+                    out.push_str("{\"role\":\"user\",\"content\":")
+                    std.json.push_str(mut out, history[group_indices[0]].content)
+                    out.push_byte('}')
+                } else {
+                    out.push_str("{\"role\":\"user\",\"content\":[")
+                    for gi in 0..group_indices.len() {
+                        if gi > 0u64 { out.push_byte(',') }
+                        let gm = history[group_indices[gi]]
+                        if gm.role == .Tool {
+                            out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                            std.json.push_str(mut out, if gm.tool_call_id.is_empty() { "toolu_0" } else { gm.tool_call_id })
+                            out.push_str(",\"content\":")
+                            std.json.push_str(mut out, gm.content)
+                            out.push_byte('}')
+                        } else {
+                            out.push_str("{\"type\":\"text\",\"text\":")
+                            std.json.push_str(mut out, gm.content)
+                            out.push_byte('}')
+                        }
+                    }
+                    out.push_str("]}")
+                }
+            }
+            .Assistant => {
+                out.push_str("{\"role\":\"assistant\",\"content\":[")
+                let blocks: u64 = 0
+                while hi < history.len() {
+                    if history[hi].role == .System {
+                        hi += 1
+                        continue
+                    }
+                    if history[hi].role != .Assistant { break }
+                    let am = history[hi]
+                    let calls = decode_tool_calls_json(am.tool_calls_json)
+                    if !am.content.is_empty() || (calls.is_empty() && blocks == 0u64) {
+                        if blocks > 0u64 { out.push_byte(',') }
+                        out.push_str("{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut out, am.content)
+                        out.push_byte('}')
+                        blocks += 1
+                    }
+                    for tc in calls {
+                        if blocks > 0u64 { out.push_byte(',') }
+                        out.push_str("{\"type\":\"tool_use\",\"id\":")
+                        std.json.push_str(mut out, if tc.id.is_empty() { "toolu_${blocks}" } else { tc.id })
+                        out.push_str(",\"name\":")
+                        std.json.push_str(mut out, tc.name)
+                        out.push_str(",\"input\":")
+                        let raw_a = tc.args_json.trim()
+                        if raw_a.starts_with("{") && raw_a.ends_with("}") {
+                            out.push_str(raw_a)
+                        } else {
+                            out.push_str("{}")
+                        }
+                        out.push_byte('}')
+                        blocks += 1
+                    }
+                    hi += 1
+                }
+                out.push_str("]}")
+            }
+            .System => { hi += 1 }
+        }
+        emitted += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+/// Parses one Anthropic Messages SSE `data: {...}` payload (text, extended thinking, tool_use, usage).
+pub fn parse_anthropic_sse_payload(
+    payload: str,
+    mut full_text: str,
+    mut full_thinking: str,
+    mut pending_tools: Vec<PendingToolCall>,
+    mut usage: TokenUsage,
+    on_delta: str -> (),
+    on_thinking: str -> (),
+) {
+    let trimmed = payload.trim()
+    if trimmed.is_empty() || trimmed == "[DONE]" { return }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(trimmed)
+    let root = std.json.Cursor.new(buf.view_of())
+    let ev_type = root.str_or("type", "") ?? ""
+
+    if ev_type == "message_start" {
+        if (root.opt_field("message") ?? .None) is .Some(mc) {
+            if (mc.opt_field("usage") ?? .None) is .Some(uc) {
+                let inp = uc.u64_or("input_tokens", 0u64) ?? 0u64
+                if inp > 0u64 {
+                    usage.prompt_tokens = inp
+                    usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+                }
+            }
+        }
+        return
+    }
+
+    if ev_type == "message_delta" {
+        if (root.opt_field("usage") ?? .None) is .Some(uc) {
+            let outp = uc.u64_or("output_tokens", 0u64) ?? 0u64
+            if outp > 0u64 {
+                usage.completion_tokens = outp
+                usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+            }
+        }
+        return
+    }
+
+    if ev_type == "content_block_start" {
+        let idx = root.u64_or("index", 0u64) ?? 0u64
+        if (root.opt_field("content_block") ?? .None) is .Some(cb) {
+            let btype = cb.str_or("type", "") ?? ""
+            if btype == "tool_use" {
+                let cid = cb.str_or("id", "") ?? ""
+                let cname = cb.str_or("name", "") ?? ""
+                upsert_pending_tool(mut pending_tools, idx, cid, cname, "")
+            } else if btype == "text" {
+                let t = cb.str_or("text", "") ?? ""
+                if !t.is_empty() {
+                    full_text.push(t)
+                    on_delta(t)
+                }
+            } else if btype == "thinking" {
+                let th = cb.str_or("thinking", "") ?? ""
+                if !th.is_empty() {
+                    full_thinking.push(th)
+                    on_thinking(th)
+                }
+            }
+        }
+        return
+    }
+
+    if ev_type == "content_block_delta" {
+        let idx = root.u64_or("index", 0u64) ?? 0u64
+        if (root.opt_field("delta") ?? .None) is .Some(dc) {
+            let dtype = dc.str_or("type", "") ?? ""
+            if dtype == "text_delta" {
+                let chunk = dc.str_or("text", "") ?? ""
+                if !chunk.is_empty() {
+                    full_text.push(chunk)
+                    on_delta(chunk)
+                }
+            } else if dtype == "thinking_delta" {
+                let tchunk = dc.str_or("thinking", "") ?? ""
+                if !tchunk.is_empty() {
+                    full_thinking.push(tchunk)
+                    on_thinking(tchunk)
+                }
+            } else if dtype == "input_json_delta" {
+                let part = dc.str_or("partial_json", "") ?? ""
+                if !part.is_empty() {
+                    upsert_pending_tool(mut pending_tools, idx, "", "", part)
+                }
+            }
+        }
+    }
+}

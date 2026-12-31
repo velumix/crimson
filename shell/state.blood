@@ -1,0 +1,419 @@
+namespace crimson
+
+/// One session-local environment variable binding in Crimson Shell (`crsh`).
+@derive(Eq)
+pub struct ShellEnvVar {
+    pub key: str
+    pub value: str
+}
+
+/// Persistent state for a Crimson Shell (`crsh`) session.
+///
+/// When `sandbox` is `true` (default inside Crimson's `run_command` agent tool and TUI `!cmd`),
+/// `cwd` is stored relative to `workspace_root` (`""` = root) and path built-ins cannot escape
+/// outside `workspace_root`. When `sandbox` is `false` (standalone `crimson sh` / `crsh` REPL),
+/// `cwd` is a host directory path and full filesystem navigation is allowed.
+@derive(Eq)
+pub struct ShellState {
+    pub workspace_root: str = "."
+    pub cwd: str = ""
+    pub old_cwd: str = ""
+    pub env: Vec<ShellEnvVar> = []
+    pub base_env: Vec<ShellEnvVar> = []
+    pub unset_env: Vec<str> = []
+    pub aliases: Vec<ShellEnvVar> = []
+    pub funcs: Vec<ShellEnvVar> = []
+    pub pos_args: Vec<str> = []
+    pub home_dir: str = "."
+    pub last_status: u64 = 0
+    pub sandbox: bool = true
+    pub read_only: bool = false
+    pub exit_requested: bool = false
+    pub exit_code: u8 = 0u8
+    pub history: Vec<str> = []
+    pub interactive_inherit: bool = false
+}
+
+/// Output produced by executing a shell command line in `shell_eval`.
+@derive(Eq)
+pub struct ShellResult {
+    pub ok: bool
+    pub exit_code: u64
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+    pub exit_requested: bool
+}
+
+/// Creates a workspace-sandboxed shell state anchored at `workspace`.
+pub fn ShellState.new_sandboxed(workspace: str) -> ShellState {
+    let root = if workspace.trim().is_empty() { "." } else { workspace.trim() }
+    ShellState {
+        workspace_root: root,
+        cwd: "",
+        old_cwd: "",
+        sandbox: true,
+        read_only: false,
+    }
+}
+
+/// Creates an unsandboxed host shell state for standalone interactive/script `crsh`.
+pub fn ShellState.new_host(start_dir: str) -> ShellState {
+    let dir = if start_dir.trim().is_empty() { "." } else { start_dir.trim() }
+    ShellState {
+        workspace_root: dir.clone(),
+        cwd: dir.clone(),
+        old_cwd: dir,
+        sandbox: false,
+        read_only: false,
+    }
+}
+
+/// Returns the host directory path used for `std.sys.Command.cwd` and `std.sys.Fs`.
+pub fn ShellState.host_cwd(s: ShellState) -> str {
+    if !s.sandbox {
+        return if s.cwd.is_empty() { "." } else { s.cwd.clone() }
+    }
+    if s.cwd.is_empty() || s.cwd == "." {
+        if s.workspace_root.is_empty() { "." } else { s.workspace_root.clone() }
+    } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+        s.cwd.clone()
+    } else {
+        std.path.join_in(std.path.host_flavor(), s.workspace_root, s.cwd)
+    }
+}
+
+/// Returns a clean human-readable current working directory string for prompts and `pwd`.
+pub fn ShellState.display_cwd(s: ShellState) -> str {
+    if !s.sandbox {
+        return if s.cwd.is_empty() { "." } else { s.cwd.clone() }
+    }
+    if s.cwd.is_empty() || s.cwd == "." {
+        s.workspace_root.clone()
+    } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+        s.cwd.clone()
+    } else {
+        "${s.workspace_root}/${s.cwd}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment helpers
+// ---------------------------------------------------------------------------
+
+priv fn shell_is_unset(s: ShellState, key: str) -> bool {
+    for k in s.unset_env {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn shell_set_var(mut s: ShellState, key: str, value: str) {
+    // Remove from unset_env if previously unset
+    let kept_unset: Vec<str> = []
+    for k in s.unset_env {
+        if k != key { kept_unset.push(k.clone()) }
+    }
+    s.unset_env = kept_unset
+
+    for i in 0..s.env.len() {
+        if s.env[i].key == key {
+            s.env[i].value = value.clone()
+            return
+        }
+    }
+    s.env.push(ShellEnvVar { key: key.clone(), value: value.clone() })
+}
+
+priv fn shell_unset_var(mut s: ShellState, key: str) {
+    let kept: Vec<ShellEnvVar> = []
+    for kv in s.env {
+        if kv.key != key { kept.push(kv.clone()) }
+    }
+    s.env = kept
+    if !shell_is_unset(s, key) {
+        s.unset_env.push(key.clone())
+    }
+}
+
+/// Snapshots the host process environment into `s` on the main thread so worker threads
+/// can evaluate `$VAR`, `which`, `env`, and child-process overrides without touching non-shareable `std.sys.Env`.
+pub fn ShellState.load_host_env(mut s: ShellState) needs { std.sys.Env } {
+    let base: Vec<ShellEnvVar> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = entry.key.to_str() ?? ""
+        let v = entry.value.to_str() ?? ""
+        if !k.is_empty() {
+            base.push(ShellEnvVar { key: k, value: v })
+        }
+    }
+    s.base_env = base
+    let h = std.sys.Env.var("HOME") ?? ""
+    if !h.is_empty() {
+        s.home_dir = h
+    } else {
+        let up = std.sys.Env.var("USERPROFILE") ?? ""
+        s.home_dir = if !up.is_empty() { up } else { "." }
+    }
+}
+
+priv fn shell_get_var(s: ShellState, extra: Vec<ShellEnvVar>, key: str) -> Option<str> {
+    if key == "?" {
+        return .Some("${s.last_status}")
+    }
+    if key == "#" {
+        return .Some("${s.pos_args.len()}")
+    }
+    if key == "@" || key == "*" {
+        let b = std.bytes.Bytes.new()
+        for i in 0..s.pos_args.len() {
+            if i > 0u64 { b.push_byte(' ') }
+            b.push_str(s.pos_args[i])
+        }
+        return .Some(b.to_str() ?? "")
+    }
+    if key.len() == 1u64 && key.byte(0) >= '1' && key.byte(0) <= '9' {
+        let idx = (key.byte(0) - '1').to_u64()
+        if idx < s.pos_args.len() {
+            return .Some(s.pos_args[idx].clone())
+        }
+        return .Some("")
+    }
+    if key == "PWD" {
+        return .Some(s.display_cwd())
+    }
+    if key == "OLDPWD" {
+        return .Some(s.old_cwd.clone())
+    }
+    let is_win = std.os.target() is .Windows
+    let key_low = if is_win { std.text.ascii_lower_str(key) } else { "" }
+
+    // Check per-command prefix assignments first (latest wins)
+    let ei = extra.len()
+    while ei > 0 {
+        ei -= 1
+        let same = if is_win { std.text.ascii_lower_str(extra[ei].key) == key_low } else { extra[ei].key == key }
+        if same {
+            return .Some(extra[ei].value.clone())
+        }
+    }
+    for kv in s.env {
+        let same = if is_win { std.text.ascii_lower_str(kv.key) == key_low } else { kv.key == key }
+        if same {
+            return .Some(kv.value.clone())
+        }
+    }
+    if shell_is_unset(s, key) {
+        return .None
+    }
+    for kv in s.base_env {
+        let same = if is_win { std.text.ascii_lower_str(kv.key) == key_low } else { kv.key == key }
+        if same {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn shell_which(s: ShellState, extra: Vec<ShellEnvVar>, prog: str, allow_scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    if prog.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    let is_win = std.os.target() is .Windows
+    if prog.contains("/") || prog.contains("\\") {
+        if (try std.sys.Fs.stat(prog)) is .Ok(st) {
+            if st.kind == .File { return .Some(prog.clone()) }
+        }
+        return .None
+    }
+    let path_str = shell_get_var(s, extra, "PATH") ?? ""
+    if path_str.is_empty() { return .None }
+    let dirs = std.path.split_paths_in(flavor, path_str)
+    let low = std.text.ascii_lower_str(prog)
+    let has_ext = is_win && (low.ends_with(".exe") || low.ends_with(".com") || low.ends_with(".cmd") || low.ends_with(".bat"))
+    let exts: Vec<str> = if !is_win || has_ext {
+        [""]
+    } else if allow_scripts {
+        [".exe", ".com", ".cmd", ".bat"]
+    } else {
+        [".exe", ".com"]
+    }
+    for d in dirs {
+        if d.is_empty() { continue }
+        for ext in exts {
+            let cand = std.path.join_in(flavor, d, "${prog}${ext}")
+            if (try std.sys.Fs.stat(cand)) is .Ok(st) {
+                if st.kind == .File { return .Some(cand) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn shell_build_child_env(s: ShellState, extra: Vec<ShellEnvVar>) -> Option<Vec<str>> {
+    if s.env.is_empty() && s.unset_env.is_empty() && extra.is_empty() {
+        return .None
+    }
+    let merged: Vec<ShellEnvVar> = []
+    let is_win = std.os.target() is .Windows
+    for entry in s.base_env {
+        if entry.key.is_empty() { continue }
+        if shell_is_unset(s, entry.key) { continue }
+        merged.push(entry.clone())
+    }
+    let apply_list: Vec<ShellEnvVar> = []
+    for kv in s.env { apply_list.push(kv.clone()) }
+    for kv in extra { apply_list.push(kv.clone()) }
+
+    for ov in apply_list {
+        let replaced = false
+        let ov_low = if is_win { std.text.ascii_lower_str(ov.key) } else { "" }
+        for i in 0..merged.len() {
+            let same = if is_win {
+                std.text.ascii_lower_str(merged[i].key) == ov_low
+            } else {
+                merged[i].key == ov.key
+            }
+            if same {
+                merged[i].value = ov.value.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            merged.push(ov.clone())
+        }
+    }
+
+    let out: Vec<str> = []
+    for kv in merged {
+        out.push("${kv.key}=${kv.value}")
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Path resolution & sandboxing
+// ---------------------------------------------------------------------------
+
+priv fn is_drive_abs(p: str) -> bool {
+    p.len() >= 2 && p.byte(1) == ':'
+}
+
+priv fn expand_tilde(s: ShellState, raw: str) -> str {
+    if s.sandbox { return raw.clone() }
+    if raw == "~" {
+        return s.home_dir.clone()
+    }
+    if raw.starts_with("~/") || raw.starts_with("~\\") {
+        let rest: view str = raw[2..]
+        return std.path.join_in(std.path.host_flavor(), s.home_dir, rest.to_owned())
+    }
+    raw.clone()
+}
+
+/// Resolves `raw_path` relative to `s.cwd`, enforcing workspace sandboxing (including
+/// symlink/junction canonical containment) when `s.sandbox` is `true`.
+/// Returns `(host_path, new_rel_cwd)` where `new_rel_cwd` is meaningful when `s.sandbox` is `true`.
+pub fn shell_resolve_path(s: ShellState, raw_path: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let trimmed = raw_path.trim()
+    let flavor = std.path.host_flavor()
+
+    if !s.sandbox {
+        let expanded = expand_tilde(s, trimmed)
+        if expanded.is_empty() || expanded == "." {
+            let cur = s.host_cwd()
+            return .Ok((cur.clone(), cur))
+        }
+        let target = if std.path.is_abs_in(flavor, expanded) || is_drive_abs(expanded) {
+            std.path.normalize_in(flavor, expanded)
+        } else {
+            std.path.normalize_in(flavor, std.path.join_in(flavor, s.host_cwd(), expanded))
+        }
+        return .Ok((target.clone(), target))
+    }
+
+    // Sandboxed mode: strictly confine paths inside s.workspace_root
+    if trimmed.is_empty() || trimmed == "." {
+        return .Ok((s.host_cwd(), s.cwd.clone()))
+    }
+    let clean_slashes = trimmed.replace("\\", "/")
+    if clean_slashes.starts_with("/") || is_drive_abs(clean_slashes) {
+        return .Err("Path denied in sandboxed workspace: '$raw_path' (use a relative path)")
+    }
+    let combined = if s.cwd.is_empty() || s.cwd == "." {
+        clean_slashes
+    } else {
+        "${s.cwd}/${clean_slashes}"
+    }
+    let norm_rel = std.path.normalize(combined)
+    if norm_rel == ".." || norm_rel.starts_with("../") {
+        return .Err("Path escapes workspace root: '$raw_path'")
+    }
+    let rel = if norm_rel == "." { "" } else { norm_rel }
+    let host = if rel.is_empty() {
+        if s.workspace_root.is_empty() { "." } else { s.workspace_root.clone() }
+    } else if s.workspace_root == "." || s.workspace_root.is_empty() {
+        rel.clone()
+    } else {
+        std.path.join_in(flavor, s.workspace_root, rel)
+    }
+    let root = if s.workspace_root.is_empty() { "." } else { s.workspace_root.clone() }
+    match ensure_canonical_within(root, host) {
+        .Ok(()) => .Ok((host, rel))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv struct StageResult {
+    code: u64
+    stdout: str
+    stderr: str
+}
+
+pub fn shell_get_alias(s: ShellState, key: str) -> Option<str> {
+    for kv in s.aliases {
+        if kv.key == key { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn shell_set_alias(mut s: ShellState, key: str, value: str) {
+    for i in 0..s.aliases.len() {
+        if s.aliases[i].key == key {
+            s.aliases[i].value = value.clone()
+            return
+        }
+    }
+    s.aliases.push(ShellEnvVar { key: key.clone(), value: value.clone() })
+}
+
+pub fn shell_unset_alias(mut s: ShellState, key: str) -> bool {
+    let kept: Vec<ShellEnvVar> = []
+    let removed = false
+    for kv in s.aliases {
+        if kv.key == key {
+            removed = true
+        } else {
+            kept.push(kv.clone())
+        }
+    }
+    s.aliases = kept
+    removed
+}
+
+pub fn shell_get_func(s: ShellState, name: str) -> Option<str> {
+    for kv in s.funcs {
+        if kv.key == name { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn shell_set_func(mut s: ShellState, name: str, body: str) {
+    for i in 0..s.funcs.len() {
+        if s.funcs[i].key == name {
+            s.funcs[i].value = body.clone()
+            return
+        }
+    }
+    s.funcs.push(ShellEnvVar { key: name.clone(), value: body.clone() })
+}

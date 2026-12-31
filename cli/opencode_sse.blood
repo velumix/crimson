@@ -1,0 +1,250 @@
+namespace crimson
+
+/// Parses a Crimson/OpenCode model string into `(providerID, modelID)`.
+/// Empty / `"default"` / `"auto"` returns `("", "")` so OpenCode uses its default model.
+pub fn parse_opencode_model_spec(model: str) -> (str, str) {
+    let eff = effective_cli_model(model)
+    if eff.is_empty() { return ("", "") }
+    if (try eff.find("/")) is .Ok(idx) {
+        let pv: view str = eff[0..idx]
+        let mv: view str = eff[(idx + 1)..]
+        let prov = pv.to_owned().trim()
+        let mid = mv.to_owned().trim()
+        if !prov.is_empty() && !mid.is_empty() {
+            return (prov, mid)
+        }
+    }
+    ("opencode", eff)
+}
+
+/// Builds the JSON payload for `POST /session/{id}/prompt_async`.
+pub fn build_opencode_prompt_body(prompt: str, model: str, mode: AgentMode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"agent\":")
+    std.json.push_str(mut out, match mode {
+        .Plan => "plan"
+        .Build => "build"
+    })
+    let (prov_id, mod_id) = parse_opencode_model_spec(model)
+    if !prov_id.is_empty() && !mod_id.is_empty() {
+        out.push_str(",\"model\":{\"providerID\":")
+        std.json.push_str(mut out, prov_id)
+        out.push_str(",\"modelID\":")
+        std.json.push_str(mut out, mod_id)
+        out.push_byte('}')
+    }
+    out.push_str(",\"parts\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, prompt)
+    out.push_str("}]}")
+    out.to_str() ?? "{}"
+}
+
+/// Builds a compact delta prompt when reusing a warm OpenCode session on follow-up turns.
+/// Preserves OpenCode's server-side KV prompt cache instead of re-sending full history.
+pub fn build_opencode_delta_prompt(cfg: Config, history: Vec<ChatMessage>) -> str {
+    let conv: Vec<ChatMessage> = []
+    for m in history {
+        if m.role != .System {
+            conv.push(m.clone())
+        }
+    }
+    if conv.is_empty() { return "" }
+    let last_msg = conv[conv.len() - 1]
+    if last_msg.role == .Tool {
+        let first_tool = conv.len() - 1
+        while first_tool > 0 && conv[first_tool - 1].role == .Tool {
+            first_tool -= 1
+        }
+        let out = std.bytes.Bytes.new()
+        for i in first_tool..conv.len() {
+            let cm = conv[i]
+            let body = cm.content.trim()
+            let snippet = if body.len() > 8000 {
+                let cut = body.floor_char_boundary(8000)
+                let hv: view str = body[0..cut]
+                "${hv}..."
+            } else {
+                body
+            }
+            let tname = if cm.tool_name.is_empty() { "run_blood" } else { cm.tool_name.clone() }
+            out.push_str("[Crimson Blood Code Mode Result (${tname})]:\n${snippet}\n")
+        }
+        out.push_str("\nContinue using the Crimson Blood Code Mode result(s) above. Emit another <run_blood> or <sdk_docs> block if more work is needed, or provide your final answer.")
+        return out.to_str() ?? ""
+    }
+    if cfg.mode == .Plan {
+        "[Crimson PLAN mode: analyze only, do not edit files or run destructive commands]\n\n${last_msg.content}"
+    } else {
+        last_msg.content.clone()
+    }
+}
+
+/// Incremental parser state for one turn streamed over OpenCode's `/event` SSE feed.
+pub struct OpenCodeSseState {
+    pub assistant_msg_ids: Vec<str> = []
+    pub reasoning_part_ids: Vec<str> = []
+    pub text_part_ids: Vec<str> = []
+    pub full_text: str = ""
+    pub full_thinking: str = ""
+    pub usage: TokenUsage = TokenUsage {}
+    pub error: str = ""
+    pub pending_perm_id: str = ""
+    pub done: bool = false
+}
+
+priv fn vec_has_str(items: Vec<str>, needle: str) -> bool {
+    if needle.is_empty() { return false }
+    for it in items {
+        if it == needle { return true }
+    }
+    false
+}
+
+priv fn vec_push_unique_str(mut items: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    if !vec_has_str(items, val) {
+        items.push(val.clone())
+    }
+}
+
+priv fn extract_opencode_error_msg(err_cur: std.json.Cursor) -> str {
+    let data_opt = err_cur.opt_field("data") ?? .None
+    if data_opt is .Some(dc) {
+        let dm = dc.str_or("message", "") ?? ""
+        if !dm.is_empty() { return dm }
+    }
+    let direct = err_cur.str_or("message", "") ?? ""
+    if !direct.is_empty() { return direct }
+    err_cur.str_or("name", "OpenCode session error") ?? "OpenCode session error"
+}
+
+priv fn extract_opencode_tokens(tok_cur: std.json.Cursor, mut usage: TokenUsage) {
+    let inp = tok_cur.u64_or("input", 0u64) ?? 0u64
+    let outp = tok_cur.u64_or("output", 0u64) ?? 0u64
+    let reas = tok_cur.u64_or("reasoning", 0u64) ?? 0u64
+    let tot = tok_cur.u64_or("total", inp + outp + reas) ?? (inp + outp + reas)
+    if inp > 0u64 || outp > 0u64 || tot > 0u64 {
+        usage = TokenUsage {
+            prompt_tokens: inp,
+            completion_tokens: outp + reas,
+            total_tokens: tot,
+        }
+    }
+}
+
+/// Processes one OpenCode `/event` SSE JSON payload for `target_sid`.
+pub fn process_opencode_sse_payload(
+    payload: str,
+    target_sid: str,
+    mut st: OpenCodeSseState,
+    on_delta: str -> (),
+    on_thinking: str -> (),
+) {
+    let trimmed = payload.trim()
+    if trimmed.is_empty() { return }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(trimmed)
+    let root = std.json.Cursor.new(buf.view_of())
+
+    let ev_type = root.str_or("type", "") ?? ""
+    if ev_type.is_empty() { return }
+    let props_opt = root.opt_field("properties") ?? .None
+    let .Some(props) = props_opt else { return }
+
+    let sid = props.str_or("sessionID", "") ?? ""
+    if !sid.is_empty() && sid != target_sid {
+        return
+    }
+
+    if ev_type == "session.idle" {
+        if sid == target_sid {
+            st.done = true
+        }
+        return
+    }
+
+    if ev_type == "session.error" {
+        if sid.is_empty() || sid == target_sid {
+            let err_opt = props.opt_field("error") ?? .None
+            if err_opt is .Some(ec) {
+                st.error = extract_opencode_error_msg(ec)
+            } else {
+                st.error = "OpenCode returned a session error."
+            }
+            st.done = true
+        }
+        return
+    }
+
+    if ev_type == "permission.asked" || ev_type == "permission.updated" {
+        if sid == target_sid {
+            let pid = props.str_or("id", "") ?? ""
+            if !pid.is_empty() {
+                st.pending_perm_id = pid
+            }
+        }
+        return
+    }
+
+    if ev_type == "message.updated" {
+        let info_opt = props.opt_field("info") ?? .None
+        let .Some(info) = info_opt else { return }
+        let isid = info.str_or("sessionID", sid) ?? sid
+        if !isid.is_empty() && isid != target_sid { return }
+        let role = info.str_or("role", "") ?? ""
+        if role == "assistant" {
+            let mid = info.str_or("id", "") ?? ""
+            vec_push_unique_str(mut st.assistant_msg_ids, mid)
+            let err_opt = info.opt_field("error") ?? .None
+            if err_opt is .Some(ec) {
+                let em = extract_opencode_error_msg(ec)
+                if !em.is_empty() { st.error = em }
+            }
+            let tok_opt = info.opt_field("tokens") ?? .None
+            if tok_opt is .Some(tc) {
+                extract_opencode_tokens(tc, mut st.usage)
+            }
+        }
+        return
+    }
+
+    if ev_type == "message.part.updated" {
+        let part_opt = props.opt_field("part") ?? .None
+        let .Some(part) = part_opt else { return }
+        let psid = part.str_or("sessionID", sid) ?? sid
+        if !psid.is_empty() && psid != target_sid { return }
+        let ptype = part.str_or("type", "") ?? ""
+        let pid = part.str_or("id", "") ?? ""
+        let mid = part.str_or("messageID", "") ?? ""
+        if ptype == "reasoning" {
+            vec_push_unique_str(mut st.reasoning_part_ids, pid)
+        } else if ptype == "text" {
+            if vec_has_str(st.assistant_msg_ids, mid) {
+                vec_push_unique_str(mut st.text_part_ids, pid)
+            }
+        } else if ptype == "step-finish" {
+            let tok_opt = part.opt_field("tokens") ?? .None
+            if tok_opt is .Some(tc) {
+                extract_opencode_tokens(tc, mut st.usage)
+            }
+        }
+        return
+    }
+
+    if ev_type == "message.part.delta" {
+        if sid != target_sid { return }
+        let field = props.str_or("field", "") ?? ""
+        if field != "text" { return }
+        let delta = props.str_or("delta", "") ?? ""
+        if delta.is_empty() { return }
+        let pid = props.str_or("partID", "") ?? ""
+        let mid = props.str_or("messageID", "") ?? ""
+        if vec_has_str(st.reasoning_part_ids, pid) {
+            st.full_thinking.push(delta)
+            on_thinking(delta)
+        } else if vec_has_str(st.text_part_ids, pid) || vec_has_str(st.assistant_msg_ids, mid) {
+            st.full_text.push(delta)
+            on_delta(delta)
+        }
+    }
+}

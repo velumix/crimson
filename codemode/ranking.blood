@@ -1,0 +1,260 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Pi-CodeMode Okapi BM25 Tool Discovery & Ranking (`k1 = 1.2`, `b = 0.75`)
+// (Pure-Blood rewrite of earendil-works/pi packages/codemode/src/ranking.ts, MIT License)
+// ---------------------------------------------------------------------------
+
+/// Document indexed for BM25 tool search across built-in SDK + MCP tools.
+@derive(Eq)
+pub struct ToolSearchDoc {
+    pub name: str
+    pub text: str
+    pub namespace_text: str = ""
+}
+
+priv fn fast_ln(x_in: f64) -> f64 {
+    if x_in <= 0.0 { return 0.0 }
+    let x = x_in
+    let k: i64 = 0
+    while x >= 2.0 {
+        x = x * 0.5
+        k += 1
+    }
+    while x < 0.5 {
+        x = x * 2.0
+        k -= 1
+    }
+    // Atanh series: ln(x) = 2 * (y + y^3/3 + y^5/5 + ...), y = (x-1)/(x+1)
+    let y = (x - 1.0) / (x + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = y
+    let denom = 3.0
+    for _ in 0..8 {
+        term = term * y2
+        sum = sum + term / denom
+        denom = denom + 2.0
+    }
+    2.0 * sum + (k.to_f64() * 0.6931471805599453)
+}
+
+priv fn bm25_tokenize(raw: str) -> Vec<str> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw)
+    let d = b.view_of()
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        let c = d[i]
+        let is_up = c >= 'A' && c <= 'Z'
+        let is_lo = c >= 'a' && c <= 'z'
+        let is_dg = c >= '0' && c <= '9'
+        if is_up || is_lo || is_dg {
+            // Split camelCase boundaries cleanly
+            if is_up && !cur.is_empty() && i > 0 && d[i - 1] >= 'a' && d[i - 1] <= 'z' {
+                let tok = cur.to_str() ?? ""
+                if !tok.is_empty() { out.push(tok) }
+                cur.clear()
+            }
+            cur.push_byte(if is_up { c + 32u8 } else { c })
+        } else if !cur.is_empty() {
+            let tok = cur.to_str() ?? ""
+            if !tok.is_empty() { out.push(tok) }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let tok = cur.to_str() ?? ""
+        if !tok.is_empty() { out.push(tok) }
+    }
+    out
+}
+
+priv fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for s in items {
+        if s == target { return true }
+    }
+    false
+}
+
+priv fn count_term_in_vec(items: Vec<str>, target: str) -> u64 {
+    let n: u64 = 0
+    for s in items {
+        if s == target { n += 1 }
+    }
+    n
+}
+
+priv fn dedup_terms(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in items {
+        if !vec_contains_str(out, s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct RankedDocHit {
+    doc_idx: u64
+    exact: bool
+    covered: u64
+    score: f64
+}
+
+/// Ranks tool documents using Pi Code Mode's Okapi BM25 (`k1 = 1.2`, `b = 0.75`),
+/// exact-name priority, multi-term coverage tie-breaking, and name/namespace field weighting.
+pub fn rank_codemode_tools(query: str, docs: Vec<ToolSearchDoc>, limit: u64) -> Vec<u64> {
+    let q_terms = dedup_terms(bm25_tokenize(query))
+    if q_terms.is_empty() || docs.is_empty() || limit == 0u64 { return [] }
+
+    let name_toks: Vec<Vec<str>> = []
+    let text_toks: Vec<Vec<str>> = []
+    let ns_toks: Vec<Vec<str>> = []
+    let total_text_len: u64 = 0
+
+    for d in docs {
+        let nt = bm25_tokenize(d.name)
+        let tt = bm25_tokenize(d.text)
+        let st = bm25_tokenize(d.namespace_text)
+        total_text_len += tt.len()
+        name_toks.push(nt)
+        text_toks.push(tt)
+        ns_toks.push(st)
+    }
+
+    let n_docs = docs.len().to_f64()
+    let avg_len = if total_text_len == 0u64 { 1.0 } else { total_text_len.to_f64() / n_docs }
+
+    // Precompute IDF per query term
+    let idfs: Vec<f64> = []
+    let total_idf = 0.0
+    for qt in q_terms {
+        let df: u64 = 0
+        for di in 0..docs.len() {
+            if vec_contains_str(name_toks[di], qt) || vec_contains_str(text_toks[di], qt) || vec_contains_str(ns_toks[di], qt) {
+                df += 1
+            }
+        }
+        let df_f = df.to_f64()
+        let idf = fast_ln(1.0 + (n_docs - df_f + 0.5) / (df_f + 0.5))
+        idfs.push(idf)
+        total_idf = total_idf + idf
+    }
+
+    let exact_q = std.text.ascii_lower_str(query.trim())
+    let k1 = 1.2
+    let b_param = 0.75
+    let hits: Vec<RankedDocHit> = []
+
+    for di in 0..docs.len() {
+        let tlen = text_toks[di].len().to_f64()
+        let norm = k1 * (1.0 - b_param + b_param * (tlen / avg_len))
+        let score = 0.0
+        let covered: u64 = 0
+        for qi in 0..q_terms.len() {
+            let qt = q_terms[qi]
+            let in_name = vec_contains_str(name_toks[di], qt)
+            let in_ns = vec_contains_str(ns_toks[di], qt)
+            let tf = count_term_in_vec(text_toks[di], qt).to_f64()
+            let weight = (if in_name { 3.5 } else { 0.0 })
+                + (if in_ns { 1.5 } else { 0.0 })
+                + (if tf > 0.0 { (tf * (k1 + 1.0)) / (tf + norm) } else { 0.0 })
+            if weight > 0.0 {
+                covered += 1
+                score = score + idfs[qi] * weight
+            }
+        }
+        let dname_low = std.text.ascii_lower_str(docs[di].name)
+        let is_exact = dname_low == exact_q
+        // Full local-name coverage bonus (e.g. "mcp_github_list_issues" when query contains "list issues")
+        if !name_toks[di].is_empty() && covered > 0u64 {
+            let all_name_in_q = for nt in name_toks[di] {
+                if nt != "mcp" && !vec_contains_str(q_terms, nt) { break false }
+            } else {
+                true
+            }
+            if all_name_in_q {
+                score = score + total_idf
+            }
+        }
+        if covered > 0u64 || is_exact {
+            hits.push(RankedDocHit { doc_idx: di, exact: is_exact, covered, score })
+        }
+    }
+
+    // Stable selection sort: exact > higher covered > higher score > doc order
+    let out: Vec<u64> = []
+    let used: Vec<bool> = []
+    for _ in 0..hits.len() { used.push(false) }
+    let take = if limit < hits.len() { limit } else { hits.len() }
+    for _ in 0..take {
+        let best_opt: Option<u64> = .None
+        for hi in 0..hits.len() {
+            if used[hi] { continue }
+            let cand = hits[hi]
+            let is_better = match best_opt {
+                .None => true
+                .Some(bi) => {
+                    let cur = hits[bi]
+                    if cand.exact != cur.exact {
+                        cand.exact
+                    } else if cand.covered != cur.covered {
+                        cand.covered > cur.covered
+                    } else {
+                        cand.score > cur.score
+                    }
+                }
+            }
+            if is_better { best_opt = .Some(hi) }
+        }
+        if best_opt is .Some(bi) {
+            used[bi] = true
+            out.push(hits[bi].doc_idx)
+        }
+    }
+    out
+}
+
+/// First-line `// @options: {"timeout_ms": ..., "max_output_chars": ...}` parser (Pi Code Mode spec).
+@derive(Copy, Eq)
+pub struct CodeModeOptions {
+    pub timeout_sec: u64 = 60
+    pub max_output_chars: u64 = 20_000
+}
+
+pub fn parse_codemode_options_header(raw_code: str, default_timeout_sec: u64) -> CodeModeOptions {
+    let opts = CodeModeOptions { timeout_sec: default_timeout_sec, max_output_chars: 20_000u64 }
+    let cleaned = strip_utf8_bom(raw_code)
+    let lines = cleaned.lines()
+    if lines.is_empty() { return opts }
+    let first = lines[0].trim()
+    if !first.starts_with("// @options:") { return opts }
+    let jv: view str = first[12..]
+    let jstr = jv.to_owned().trim()
+    if !jstr.starts_with("{") { return opts }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(jstr)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let t_ms = cur.u64_or("timeout_ms", 0u64) ?? 0u64
+    if t_ms > 0u64 {
+        let secs = (t_ms + 999u64) / 1000u64
+        opts.timeout_sec = if secs < 5u64 { 5u64 } else if secs > 180u64 { 180u64 } else { secs }
+    }
+    let max_c = cur.u64_or("max_output_chars", 0u64) ?? 0u64
+    if max_c >= 512u64 {
+        opts.max_output_chars = max_c
+    }
+    opts
+}
+
+priv fn strip_utf8_bom(raw: str) -> str {
+    if raw.len() >= 3u64 && raw.byte(0) == 0xEFu8 && raw.byte(1) == 0xBBu8 && raw.byte(2) == 0xBFu8 {
+        let v: view str = raw[3..]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+}

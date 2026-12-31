@@ -1,0 +1,479 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Lexer & Parser
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv enum WordPart {
+    Single { text: str }
+    Double { text: str }
+    Plain { text: str }
+}
+
+@derive(Eq)
+priv struct LexWord {
+    parts: Vec<WordPart> = []
+}
+
+@derive(Eq, Copy)
+priv enum RedirKind {
+    Out
+    Append
+    In
+    ErrOut
+    ErrAppend
+    ErrToOut
+    BothOut
+    BothAppend
+}
+
+@derive(Eq)
+priv struct Redir {
+    kind: RedirKind
+    target: LexWord = LexWord {}
+}
+
+@derive(Eq)
+priv struct AssignSpec {
+    key: str
+    val: LexWord
+}
+
+@derive(Eq)
+priv struct SimpleCmd {
+    assigns: Vec<AssignSpec> = []
+    words: Vec<LexWord> = []
+    redirs: Vec<Redir> = []
+}
+
+@derive(Eq)
+priv struct Pipeline {
+    negate: bool = false
+    stages: Vec<SimpleCmd> = []
+}
+
+@derive(Eq, Copy)
+priv enum ListOp {
+    Seq
+    And
+    Or
+}
+
+@derive(Eq)
+priv struct ListItem {
+    op_before: ListOp
+    pipeline: Pipeline
+}
+
+@derive(Eq)
+priv enum Token {
+    Word { w: LexWord }
+    Semi
+    AndIf
+    OrIf
+    Pipe
+    Redir { kind: RedirKind }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn is_op_start(b: u8) -> bool {
+    b == ';' || b == '\n' || b == '|' || b == '&' || b == '>' || b == '<'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn lex_shell(input: str) -> Result<Vec<Token>, str> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(input)
+    let data = raw.view_of()
+    let n = data.len()
+    let i: u64 = 0
+    let tokens: Vec<Token> = []
+
+    while i < n {
+        // Skip horizontal whitespace
+        while i < n && is_ws_byte(data[i]) {
+            i += 1
+        }
+        if i >= n { break }
+
+        let b = data[i]
+
+        // Comment until end of line
+        if b == '#' {
+            while i < n && data[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+
+        // Line continuation: \<newline>
+        if b == '\\' && i + 1 < n && data[i + 1] == '\n' {
+            i += 2
+            continue
+        }
+        if b == '\\' && i + 2 < n && data[i + 1] == '\r' && data[i + 2] == '\n' {
+            i += 3
+            continue
+        }
+
+        // Operators
+        if b == ';' || b == '\n' {
+            tokens.push(.Semi)
+            i += 1
+            continue
+        }
+        if b == '|' {
+            if i + 1 < n && data[i + 1] == '|' {
+                tokens.push(.OrIf)
+                i += 2
+            } else {
+                tokens.push(.Pipe)
+                i += 1
+            }
+            continue
+        }
+        if b == '&' {
+            if i + 1 < n && data[i + 1] == '&' {
+                tokens.push(.AndIf)
+                i += 2
+                continue
+            } else if i + 1 < n && data[i + 1] == '>' {
+                if i + 2 < n && data[i + 2] == '>' {
+                    tokens.push(.Redir { kind: .BothAppend })
+                    i += 3
+                } else {
+                    tokens.push(.Redir { kind: .BothOut })
+                    i += 2
+                }
+                continue
+            } else {
+                tokens.push(.Semi)
+                i += 1
+                continue
+            }
+        }
+        if b == '>' {
+            if i + 1 < n && data[i + 1] == '>' {
+                tokens.push(.Redir { kind: .Append })
+                i += 2
+            } else {
+                tokens.push(.Redir { kind: .Out })
+                i += 1
+            }
+            continue
+        }
+        if b == '<' {
+            tokens.push(.Redir { kind: .In })
+            i += 1
+            continue
+        }
+        // Check 2>&1, 2>>, 2>, 1>&2 (treat 1> as >)
+        if b == '2' && i + 1 < n && data[i + 1] == '>' {
+            if i + 3 < n && data[i + 2] == '&' && data[i + 3] == '1' {
+                tokens.push(.Redir { kind: .ErrToOut })
+                i += 4
+                continue
+            } else if i + 2 < n && data[i + 2] == '>' {
+                tokens.push(.Redir { kind: .ErrAppend })
+                i += 3
+                continue
+            } else {
+                tokens.push(.Redir { kind: .ErrOut })
+                i += 2
+                continue
+            }
+        }
+        if b == '1' && i + 1 < n && data[i + 1] == '>' {
+            if i + 2 < n && data[i + 2] == '>' {
+                tokens.push(.Redir { kind: .Append })
+                i += 3
+            } else {
+                tokens.push(.Redir { kind: .Out })
+                i += 2
+            }
+            continue
+        }
+
+        // Parse a word made of single-quoted, double-quoted, and unquoted parts
+        let parts: Vec<WordPart> = []
+        let plain_buf = std.bytes.Bytes.new()
+
+        while i < n && !is_ws_byte(data[i]) && !is_op_start(data[i]) {
+            let c = data[i]
+            if c == '\'' {
+                if !plain_buf.is_empty() {
+                    parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+                    plain_buf = std.bytes.Bytes.new()
+                }
+                i += 1
+                let sq = std.bytes.Bytes.new()
+                let closed = false
+                while i < n {
+                    if data[i] == '\'' {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    sq.push_byte(data[i])
+                    i += 1
+                }
+                if !closed {
+                    return .Err("Syntax error: unterminated single quote")
+                }
+                parts.push(.Single { text: sq.to_str() ?? "" })
+            } else if c == '"' {
+                if !plain_buf.is_empty() {
+                    parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+                    plain_buf = std.bytes.Bytes.new()
+                }
+                i += 1
+                let dq = std.bytes.Bytes.new()
+                let closed = false
+                while i < n {
+                    let dc = data[i]
+                    if dc == '"' {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    if dc == '\\' && i + 1 < n {
+                        let next_c = data[i + 1]
+                        if next_c == '"' || next_c == '\\' || next_c == '$' || next_c == '`' {
+                            // Keep \$ escaped as a sentinel or literal? Preserve backslash for \$ so expander skips it
+                            if next_c == '$' {
+                                dq.push_byte('\\')
+                                dq.push_byte('$')
+                            } else {
+                                dq.push_byte(next_c)
+                            }
+                            i += 2
+                            continue
+                        }
+                    }
+                    // Keep $(...) balanced inside double quotes
+                    if dc == '$' && i + 1 < n && data[i + 1] == '(' {
+                        dq.push_byte('$')
+                        dq.push_byte('(')
+                        i += 2
+                        let depth: u64 = 1
+                        while i < n && depth > 0 {
+                            let sc = data[i]
+                            if sc == '(' { depth += 1 }
+                            else if sc == ')' { depth -= 1 }
+                            dq.push_byte(sc)
+                            i += 1
+                        }
+                        continue
+                    }
+                    dq.push_byte(dc)
+                    i += 1
+                }
+                if !closed {
+                    return .Err("Syntax error: unterminated double quote")
+                }
+                parts.push(.Double { text: dq.to_str() ?? "" })
+            } else if c == '\\' && i + 1 < n {
+                // On Windows, keep backslash literal if followed by alphanumeric/path char?
+                // Allow escaping spaces, quotes, $, |, ;, >, <, \, &
+                let next_c = data[i + 1]
+                if next_c == ' ' || next_c == '"' || next_c == '\'' || next_c == '$' || next_c == '|' || next_c == ';' || next_c == '>' || next_c == '<' || next_c == '&' || next_c == '\\' {
+                    if !plain_buf.is_empty() {
+                        parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+                        plain_buf = std.bytes.Bytes.new()
+                    }
+                    let esc = std.bytes.Bytes.new()
+                    esc.push_byte(next_c)
+                    parts.push(.Single { text: esc.to_str() ?? "" })
+                    i += 2
+                } else {
+                    plain_buf.push_byte(c)
+                    i += 1
+                }
+            } else if c == '$' && i + 1 < n && data[i + 1] == '(' {
+                // Capture balanced $(...) inside plain word so spaces inside $(...) stay part of the word
+                plain_buf.push_byte('$')
+                plain_buf.push_byte('(')
+                i += 2
+                let depth: u64 = 1
+                while i < n && depth > 0 {
+                    let sc = data[i]
+                    if sc == '(' { depth += 1 }
+                    else if sc == ')' { depth -= 1 }
+                    plain_buf.push_byte(sc)
+                    i += 1
+                }
+                if depth != 0 {
+                    return .Err("Syntax error: unterminated command substitution '$('")
+                }
+            } else {
+                plain_buf.push_byte(c)
+                i += 1
+            }
+        }
+        if !plain_buf.is_empty() {
+            parts.push(.Plain { text: plain_buf.to_str() ?? "" })
+        }
+        tokens.push(.Word { w: LexWord { parts } })
+    }
+
+    .Ok(tokens)
+}
+
+/// Checks if a `LexWord` begins with an unquoted `KEY=` assignment prefix and splits it.
+priv fn split_word_assignment(w: LexWord) -> Option<AssignSpec> {
+    if w.parts.is_empty() { return .None }
+    match w.parts[0] {
+        .Plain { text } => {
+            let eq_pos = match try text.find("=") {
+                .Ok(pos) => pos
+                .Err(_) => return .None
+            }
+            if eq_pos == 0 { return .None }
+            let key_view: view str = text[0..eq_pos]
+            let key = key_view.to_owned()
+            if !is_ident_start(key.byte(0)) { return .None }
+            for k in 1..key.len() {
+                if !is_ident_cont(key.byte(k)) { return .None }
+            }
+            let val_parts: Vec<WordPart> = []
+            if eq_pos + 1 < text.len() {
+                let rest: view str = text[(eq_pos + 1)..]
+                val_parts.push(.Plain { text: rest.to_owned() })
+            }
+            for p in 1..w.parts.len() {
+                val_parts.push(w.parts[p].clone())
+            }
+            .Some(AssignSpec { key, val: LexWord { parts: val_parts } })
+        }
+        _ => .None
+    }
+}
+
+priv fn is_literal_bang(w: LexWord) -> bool {
+    if w.parts.len() != 1 { return false }
+    match w.parts[0] {
+        .Plain { text } => text == "!"
+        _ => false
+    }
+}
+
+priv fn parse_shell(tokens: Vec<Token>) -> Result<Vec<ListItem>, str> {
+    let items: Vec<ListItem> = []
+    let i: u64 = 0
+    let n = tokens.len()
+    let pending_op: ListOp = .Seq
+
+    while i < n {
+        // Skip empty separators
+        while i < n {
+            match tokens[i] {
+                .Semi => {
+                    pending_op = .Seq
+                    i += 1
+                }
+                _ => break
+            }
+        }
+        if i >= n { break }
+
+        let negate = false
+        if tokens[i] is .Word { w } {
+            if is_literal_bang(w) {
+                negate = true
+                i += 1
+            }
+        }
+
+        let stages: Vec<SimpleCmd> = []
+        loop {
+            let cmd = SimpleCmd {}
+            let seen_word = false
+            while i < n {
+                match tokens[i] {
+                    .Word { w } => {
+                        if !seen_word {
+                            if split_word_assignment(w) is .Some(asgn) {
+                                cmd.assigns.push(asgn)
+                                i += 1
+                                continue
+                            }
+                        }
+                        seen_word = true
+                        cmd.words.push(w.clone())
+                        i += 1
+                    }
+                    .Redir { kind } => {
+                        i += 1
+                        if kind == .ErrToOut {
+                            cmd.redirs.push(Redir { kind: .ErrToOut })
+                        } else {
+                            if i >= n {
+                                return .Err("Syntax error: expected file path after redirection operator")
+                            }
+                            match tokens[i] {
+                                .Word { w } => {
+                                    cmd.redirs.push(Redir { kind, target: w.clone() })
+                                    i += 1
+                                }
+                                _ => return .Err("Syntax error: expected file path after redirection operator")
+                            }
+                        }
+                    }
+                    _ => break
+                }
+            }
+
+            if cmd.words.is_empty() && cmd.assigns.is_empty() && cmd.redirs.is_empty() {
+                if !stages.is_empty() {
+                    return .Err("Syntax error: expected command after '|'")
+                }
+                return .Err("Syntax error: unexpected operator")
+            }
+            stages.push(cmd)
+
+            if i < n && (tokens[i] is .Pipe) {
+                i += 1
+                continue
+            }
+            break
+        }
+
+        items.push(ListItem {
+            op_before: pending_op,
+            pipeline: Pipeline { negate, stages },
+        })
+
+        if i < n {
+            match tokens[i] {
+                .Semi => {
+                    pending_op = .Seq
+                    i += 1
+                }
+                .AndIf => {
+                    pending_op = .And
+                    i += 1
+                }
+                .OrIf => {
+                    pending_op = .Or
+                    i += 1
+                }
+                _ => {
+                    pending_op = .Seq
+                }
+            }
+        }
+    }
+
+    .Ok(items)
+}

@@ -1,0 +1,295 @@
+namespace crimson
+
+/// Parsed JSONL command accepted on stdin in `crimson --mode rpc`.
+@derive(Eq)
+pub enum RpcCommand {
+    Prompt { id: str, message: str }
+    Steer { id: str, message: str }
+    FollowUp { id: str, message: str }
+    GetState { id: str }
+    SetModel { id: str, provider: str, model: str }
+    SetThinking { id: str, level: str }
+    SetTheme { id: str, theme: str }
+    Compact { id: str }
+    Tree { id: str, target_id: i64 }
+    Fork { id: str, target_id: i64, title: str }
+    NewSession { id: str }
+    ListSkills { id: str }
+    ListTemplates { id: str }
+    ListClis { id: str }
+    ListModels { id: str, filter: str }
+    ListTasks { id: str }
+    CreateTask { id: str, title: str, prompt: str, depends_on: str, assigned_cli: str }
+    UpdateTask { id: str, task_id: i64, status: str, summary: str }
+    RunBlood { id: str, code: str, timeout_sec: u64 }
+    SdkDocs { id: str, filter: str }
+    SyncMcp { id: str }
+    Reload { id: str }
+    Quit { id: str }
+    Invalid { id: str, error: str }
+}
+
+/// Parses one NDJSON line into an `RpcCommand` (strips any leading UTF-8 BOM from Windows pipes).
+pub fn parse_rpc_command_line(line: str) -> RpcCommand {
+    let trimmed = strip_utf8_bom(line).trim()
+    if trimmed.is_empty() {
+        return .Invalid { id: "", error: "empty command" }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(trimmed)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let id = cur.str_or("id", "") ?? ""
+    let cmd = std.text.ascii_lower_str(cur.str_or("type", "") ?? "")
+
+    if cmd == "prompt" {
+        let msg = cur.str_or("message", "") ?? ""
+        if msg.trim().is_empty() { return .Invalid { id, error: "prompt requires non-empty 'message'" } }
+        .Prompt { id, message: msg }
+    } else if cmd == "steer" {
+        let msg = cur.str_or("message", "") ?? ""
+        if msg.trim().is_empty() { return .Invalid { id, error: "steer requires non-empty 'message'" } }
+        .Steer { id, message: msg }
+    } else if cmd == "follow_up" || cmd == "followup" {
+        let msg = cur.str_or("message", "") ?? ""
+        if msg.trim().is_empty() { return .Invalid { id, error: "follow_up requires non-empty 'message'" } }
+        .FollowUp { id, message: msg }
+    } else if cmd == "get_state" {
+        .GetState { id }
+    } else if cmd == "set_model" {
+        .SetModel {
+            id,
+            provider: cur.str_or("provider", "") ?? "",
+            model: cur.str_or("model", "") ?? "",
+        }
+    } else if cmd == "set_thinking" {
+        .SetThinking { id, level: cur.str_or("level", "medium") ?? "medium" }
+    } else if cmd == "set_theme" {
+        .SetTheme { id, theme: cur.str_or("theme", "crimson") ?? "crimson" }
+    } else if cmd == "compact" {
+        .Compact { id }
+    } else if cmd == "tree" {
+        .Tree { id, target_id: (cur.u64_or("entry_id", 0u64) ?? 0u64).to_i64() }
+    } else if cmd == "fork" {
+        .Fork {
+            id,
+            target_id: (cur.u64_or("entry_id", 0u64) ?? 0u64).to_i64(),
+            title: cur.str_or("title", "") ?? "",
+        }
+    } else if cmd == "new_session" {
+        .NewSession { id }
+    } else if cmd == "list_skills" {
+        .ListSkills { id }
+    } else if cmd == "list_templates" {
+        .ListTemplates { id }
+    } else if cmd == "list_clis" {
+        .ListClis { id }
+    } else if cmd == "list_models" {
+        .ListModels { id, filter: cur.str_or("filter", "") ?? "" }
+    } else if cmd == "list_tasks" {
+        .ListTasks { id }
+    } else if cmd == "create_task" {
+        .CreateTask {
+            id,
+            title: cur.str_or("title", "") ?? "",
+            prompt: cur.str_or("prompt", "") ?? "",
+            depends_on: cur.str_or("depends_on", "") ?? "",
+            assigned_cli: cur.str_or("assigned_cli", "") ?? "",
+        }
+    } else if cmd == "update_task" {
+        .UpdateTask {
+            id,
+            task_id: (cur.u64_or("task_id", 0u64) ?? 0u64).to_i64(),
+            status: cur.str_or("status", "done") ?? "done",
+            summary: cur.str_or("summary", "") ?? "",
+        }
+    } else if cmd == "run_blood" {
+        let code = cur.str_or("code", "") ?? ""
+        if code.trim().is_empty() { return .Invalid { id, error: "run_blood requires non-empty 'code'" } }
+        .RunBlood {
+            id,
+            code,
+            timeout_sec: cur.u64_or("timeout_sec", 60u64) ?? 60u64,
+        }
+    } else if cmd == "sdk_docs" {
+        .SdkDocs { id, filter: cur.str_or("filter", "") ?? "" }
+    } else if cmd == "sync_mcp" {
+        .SyncMcp { id }
+    } else if cmd == "reload" {
+        .Reload { id }
+    } else if cmd == "quit" || cmd == "exit" {
+        .Quit { id }
+    } else {
+        .Invalid { id, error: "unknown RPC command '$cmd'" }
+    }
+}
+
+/// Encodes a Pi-compatible RPC response line correlated by optional `id`.
+pub fn encode_rpc_response(id: str, command: str, success: bool, data_json: str, error_msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    if !id.is_empty() {
+        out.push_str("\"id\":")
+        std.json.push_str(mut out, id)
+        out.push_byte(',')
+    }
+    out.push_str("\"type\":\"response\",\"command\":")
+    std.json.push_str(mut out, command)
+    out.push_str(",\"success\":")
+    out.push_str(if success { "true" } else { "false" })
+    if success && !data_json.is_empty() {
+        out.push_str(",\"data\":")
+        out.push_str(data_json)
+    }
+    if !success && !error_msg.is_empty() {
+        out.push_str(",\"error\":")
+        std.json.push_str(mut out, error_msg)
+    }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// Encodes a Pi-compatible NDJSON event line for `--mode json` and `--mode rpc`.
+pub fn encode_json_event(ev_type: str, fields_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    std.json.push_str(mut out, ev_type)
+    if !fields_json.trim().is_empty() {
+        out.push_byte(',')
+        out.push_str(fields_json)
+    }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+priv fn rpc_emit_line(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(line)?
+    } catch {
+        err => std.sys.Stdio.eprintln("crimson rpc write error: $err")
+    }
+}
+
+priv fn rpc_emit_text_event(ev_type: str, key: str, value: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, key)
+    b.push_byte(':')
+    std.json.push_str(mut b, value)
+    rpc_emit_line(encode_json_event(ev_type, b.to_str() ?? ""))
+}
+
+/// Expands Pi `/skill:<name> [args]`, `/template [args]`, `@file` mentions, and `before_prompt` hooks.
+pub fn preprocess_user_prompt(
+    workspace: str,
+    raw_prompt: str,
+    skills: Vec<SkillEntry>,
+    templates: Vec<PromptTemplate>,
+    ext_reg: ExtensionRegistry,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let trimmed = raw_prompt.trim()
+    let expanded = trimmed.clone()
+
+    if trimmed.starts_with("/skill:") {
+        let rest_v: view str = trimmed[7..]
+        let rest = rest_v.to_owned().trim()
+        let sname = rest.clone()
+        let sargs = ""
+        if (try rest.find(" ")) is .Ok(sp) {
+            let nv: view str = rest[0..sp]
+            sname = nv.to_owned().trim()
+            let av: view str = rest[(sp + 1)..]
+            sargs = av.to_owned().trim()
+        }
+        expanded = match expand_skill_invocation(skills, sname, sargs) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+    } else if trimmed.starts_with("/") && !trimmed.contains("\n") {
+        let body_v: view str = trimmed[1..]
+        let body_s = body_v.to_owned()
+        let cname = body_s.clone()
+        let cargs = ""
+        if (try body_s.find(" ")) is .Ok(sp) {
+            let nv: view str = body_s[0..sp]
+            cname = nv.to_owned().trim()
+            let av: view str = body_s[(sp + 1)..]
+            cargs = av.to_owned().trim()
+        }
+        if try_expand_prompt_template(templates, cname, cargs) is .Some(tpl_out) {
+            expanded = tpl_out
+        }
+    }
+
+    let (with_files, _) = expand_at_file_mentions(workspace, expanded)
+    .Ok(apply_before_prompt_hooks(ext_reg, with_files))
+}
+
+priv fn build_enriched_workspace_ctx(cfg: Config, skills: Vec<SkillEntry>) -> str needs { std.sys.Fs } {
+    let ws = discover_workspace_context(cfg.workspace)
+    let cm = codemode_prompt_catalog_summary(cfg.workspace, cfg.mcp_config_path, cfg.codemode_dir)
+    let sk = format_skills_for_system_prompt(skills)
+    let out = std.bytes.Bytes.new()
+    if !ws.is_empty() {
+        out.push_str(ws)
+        out.push_byte('\n')
+    }
+    if !cm.is_empty() {
+        out.push_str(cm)
+        out.push_byte('\n')
+    }
+    if !sk.is_empty() {
+        out.push_str(sk)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rpc_read_next_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let cur = pending.to_str() ?? ""
+        if (try cur.find("\n")) is .Ok(nl) {
+            let line_v: view str = cur[0..nl]
+            let line = line_v.to_owned().trim()
+            let tail_v: view str = cur[(nl + 1)..]
+            let tail = tail_v.to_owned()
+            pending.clear()
+            pending.push_str(tail)
+            return .Some(line)
+        }
+        let n = try {
+            std.sys.Stdio.read_in(mut pending)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            if pending.is_empty() { return .None }
+            let rem = (pending.to_str() ?? "").trim()
+            pending.clear()
+            return if rem.is_empty() { .None } else { .Some(rem) }
+        }
+    }
+}
+
+priv fn encode_rpc_state_json(cfg: Config, sid: i64, leaf_id: i64, cost_micro: u64, msg_count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"provider\":")
+    std.json.push_str(mut b, provider_label(cfg.provider))
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, cfg.model)
+    b.push_str(",\"mode\":")
+    std.json.push_str(mut b, std.text.ascii_lower_str(mode_label(cfg.mode)))
+    b.push_str(",\"thinking\":")
+    std.json.push_str(mut b, thinking_level_label(cfg.thinking_level))
+    b.push_str(",\"theme\":")
+    std.json.push_str(mut b, cfg.theme_name)
+    b.push_str(",\"code_mode\":")
+    b.push_str(if cfg.code_mode { "true" } else { "false" })
+    b.push_str(",\"session_id\":")
+    b.push_str("$sid")
+    b.push_str(",\"leaf_entry_id\":")
+    b.push_str("$leaf_id")
+    b.push_str(",\"messages\":")
+    b.push_u64(msg_count)
+    b.push_str(",\"cost\":")
+    std.json.push_str(mut b, format_cost_micro_usd(cost_micro))
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}

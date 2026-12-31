@@ -1,0 +1,352 @@
+namespace crimson
+
+priv struct PaletteEntry {
+    label: str
+    hint: str
+    msg: AppMsg
+}
+
+priv fn default_palette_entries() -> Vec<PaletteEntry> {
+    [
+        PaletteEntry { label: "Setup & Onboarding Wizard (OpenCode first)", hint: "/setup", msg: .OpenSetupWizard },
+        PaletteEntry { label: "Use CLI: OpenCode (Step 1 primary)", hint: "/cli opencode", msg: .SelectCliBackend { preset: "opencode" } },
+        PaletteEntry { label: "Use CLI: Antigravity (agy)", hint: "/cli antigravity", msg: .SelectCliBackend { preset: "antigravity" } },
+        PaletteEntry { label: "Use CLI: Muse", hint: "/cli muse", msg: .SelectCliBackend { preset: "muse" } },
+        PaletteEntry { label: "Use CLI: ChatGPT (Codex)", hint: "/cli chatgpt", msg: .SelectCliBackend { preset: "chatgpt" } },
+        PaletteEntry { label: "Session Branch Tree (switch branch)", hint: "/tree", msg: .ShowTree },
+        PaletteEntry { label: "Fork Active Branch into New Session", hint: "/fork", msg: .ForkSession { entry_id: 0 } },
+        PaletteEntry { label: "Choose model… (clickable OpenCode + catalog)", hint: "/model", msg: .OpenModelPicker },
+        PaletteEntry { label: "Browse Unified Model Catalog & Costs", hint: "/models", msg: .ShowModels { filter: "" } },
+        PaletteEntry { label: "List Discovered Skills (SKILL.md)", hint: "/skills", msg: .ShowSkills },
+        PaletteEntry { label: "List Prompt Templates", hint: "/templates", msg: .ShowTemplates },
+        PaletteEntry { label: "View Durable Task Graph", hint: "/tasks", msg: .ShowTasks },
+        PaletteEntry { label: "Cycle UI Theme (crimson/dark/light/midnight/amber)", hint: "/theme", msg: .CycleTheme },
+        PaletteEntry { label: "Cycle Thinking Budget (off..xhigh)", hint: "/thinking", msg: .CycleThinking },
+        PaletteEntry { label: "Hot-Reload Skills, Templates, Hooks & Models", hint: "/reload", msg: .ReloadHarness },
+        PaletteEntry { label: "Sign in with OAuth: OpenRouter", hint: "/login openrouter", msg: .StartOAuthLogin { provider: "openrouter" } },
+        PaletteEntry { label: "Sign in with OAuth: Google Gemini", hint: "/login google", msg: .StartOAuthLogin { provider: "google" } },
+        PaletteEntry { label: "Show OAuth account status", hint: "/auth", msg: .ShowAuthStatus },
+        PaletteEntry { label: "Sign out (OAuth logout)", hint: "/logout", msg: .LogoutOAuth { provider: "all" } },
+        PaletteEntry { label: "New session", hint: "Ctrl+N / /new", msg: .NewSession },
+        PaletteEntry { label: "Pick @file to mention", hint: "Ctrl+P / /files", msg: .OpenFilePicker },
+        PaletteEntry { label: "Toggle Build / Plan mode", hint: "Tab", msg: .ToggleMode },
+        PaletteEntry { label: "Toggle Auto / Ask tool approval", hint: "Ctrl+A", msg: .ToggleApproval },
+        PaletteEntry { label: "Toggle Blood Code Mode (CODE / TOOLS)", hint: "/codemode on|off", msg: .ToggleCodeMode },
+        PaletteEntry { label: "Sync MCP servers -> Blood Code Mode SDK", hint: "/codemode sync", msg: .SyncCodeMode },
+        PaletteEntry { label: "Show Blood Code Mode SDK docs", hint: "/sdk", msg: .ShowSdkDocs { filter: "" } },
+        PaletteEntry { label: "Toggle Crimson (crsh) / Host shell", hint: "/shell crimson|host", msg: .ToggleShellEngine },
+        PaletteEntry { label: "Toggle Thinking blocks", hint: "Ctrl+O", msg: .ToggleThinking },
+        PaletteEntry { label: "Toggle Expanded tool output", hint: "Ctrl+T", msg: .ToggleExpandTools },
+        PaletteEntry { label: "Toggle sessions sidebar", hint: "Ctrl+B", msg: .ToggleSidebar },
+        PaletteEntry { label: "Compact conversation context (non-destructive)", hint: "/compact", msg: .CompactSession },
+        PaletteEntry { label: "Export session to Markdown", hint: "/export", msg: .ExportSession },
+        PaletteEntry { label: "Save config to .crimson/config.json", hint: "/save", msg: .SaveConfig },
+        PaletteEntry { label: "Use provider: Anthropic Claude (native)", hint: "claude-sonnet-4-6", msg: .RunPreset { preset: "anthropic" } },
+        PaletteEntry { label: "Use provider: Ollama (local)", hint: "localhost:11434", msg: .RunPreset { preset: "ollama" } },
+        PaletteEntry { label: "Use provider: LM Studio (local)", hint: "localhost:1234", msg: .RunPreset { preset: "lmstudio" } },
+        PaletteEntry { label: "Use provider: llama.cpp (local GGUF)", hint: "localhost:8080", msg: .RunPreset { preset: "llamacpp" } },
+        PaletteEntry { label: "Use provider: Google Gemini", hint: "gemini-2.5-flash", msg: .RunPreset { preset: "gemini" } },
+        PaletteEntry { label: "Use provider: OpenAI", hint: "gpt-4o-mini", msg: .RunPreset { preset: "openai" } },
+        PaletteEntry { label: "Use provider: OpenRouter", hint: "openrouter.ai", msg: .RunPreset { preset: "openrouter" } },
+        PaletteEntry { label: "Delete active session", hint: "/delete", msg: .DeleteActiveSession },
+        PaletteEntry { label: "Clear current transcript view", hint: "/clear", msg: .ClearChat },
+        PaletteEntry { label: "Quit Crimson", hint: "Ctrl+C", msg: .QuitApp },
+    ]
+}
+
+/// Pending interactive tool approval request shown in ASK mode.
+@derive(Eq)
+pub struct PendingApproval {
+    pub request_id: u64
+    pub name: str
+    pub preview: str
+}
+
+/// Full mutable TUI state owned by `tui.run`.
+pub struct AppState {
+    pub cfg: Config
+    pub shell: ShellState = ShellState.new_sandboxed(".")
+    pub palette: ThemePalette = builtin_theme_palette("crimson")
+    pub workspace_ctx: str = ""
+    pub git_branch: str = ""
+    pub workspace_files: Vec<str> = []
+    pub skills: Vec<SkillEntry> = []
+    pub templates: Vec<PromptTemplate> = []
+    pub ext_reg: ExtensionRegistry = ExtensionRegistry {}
+    pub model_catalog: Vec<ModelEntry> = []
+    pub sessions: Vec<SessionSummary> = []
+    pub active_session_id: i64 = 0
+    pub active_leaf_id: i64 = 0
+    pub active_title: str = "New Session"
+    pub session_tokens: u64 = 0
+    pub session_cost_micro_usd: u64 = 0
+    pub messages: Vec<ChatMessage> = []
+    pub editor: PromptEditor = PromptEditor.new()
+    pub streaming: bool = false
+    pub streaming_text: str = ""
+    pub streaming_thinking: str = ""
+    pub stream_start_ns: u64 = 0
+    pub status_activity: str = "ready"
+    pub active_request_id: u64 = 0
+    pub next_request_id: u64 = 1
+    pub pending_approval: Option<PendingApproval> = .None
+    pub oauth_prompt: Option<OAuthPromptInfo> = .None
+    pub oauth_request_id: u64 = 0
+    pub detected_clis: Vec<CliBackendInfo> = []
+    pub opencode_warm_status: str = ""
+    pub show_onboarding: bool = false
+    pub onboarding_step: u8 = 0
+    pub onboarding_status: str = ""
+    pub onboarding_request_id: u64 = 0
+    pub scroll_y: u32 = 0
+    pub follow_tail: bool = true
+    pub sidebar_scroll_y: u32 = 0
+    pub term_cols: u16 = 120
+    pub term_rows: u16 = 34
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    pub dragging_scrollbar: bool = false
+    pub show_sidebar: bool = true
+    pub show_palette: bool = false
+    pub palette_query: str = ""
+    pub palette_selected: u64 = 0
+    pub show_file_picker: bool = false
+    pub file_query: str = ""
+    pub file_selected: u64 = 0
+    pub show_model_picker: bool = false
+    pub model_query: str = ""
+    pub model_selected: u64 = 0
+    pub opencode_models: Vec<ModelEntry> = []
+    pub models_loading: bool = false
+    pub models_request_id: u64 = 0
+    pub notice: str = ""
+    pub db_enabled: bool = true
+}
+
+pub fn AppState.new(cfg: Config) -> AppState {
+    AppState {
+        cfg: cfg.clone(),
+        shell: ShellState.new_sandboxed(cfg.workspace),
+        palette: builtin_theme_palette(cfg.theme_name),
+        model_catalog: builtin_model_catalog(),
+    }
+}
+
+/// Hot-reloads Pi-style Skills, Prompt Templates, Hooks/Blood Extensions, Theme palette, and Model Catalog.
+pub fn reload_pi_harness(mut s: AppState) needs { std.sys.Fs } {
+    s.skills = discover_skills(s.cfg.workspace, s.shell.home_dir)
+    s.templates = discover_prompt_templates(s.cfg.workspace, s.shell.home_dir)
+    s.ext_reg = load_extension_registry(s.cfg.workspace)
+    s.model_catalog = load_model_catalog(s.cfg.workspace)
+    s.palette = resolve_theme_palette(s.cfg.theme_name, s.cfg.workspace)
+    let ws_ctx = discover_workspace_context(s.cfg.workspace)
+    let cm_ctx = codemode_prompt_catalog_summary(s.cfg.workspace, s.cfg.mcp_config_path, s.cfg.codemode_dir)
+    let sk_ctx = format_skills_for_system_prompt(s.skills)
+    let b = std.bytes.Bytes.new()
+    if !ws_ctx.is_empty() { b.push_str(ws_ctx); b.push_byte('\n') }
+    if !cm_ctx.is_empty() { b.push_str(cm_ctx); b.push_byte('\n') }
+    if !sk_ctx.is_empty() { b.push_str(sk_ctx) }
+    s.workspace_ctx = b.to_str() ?? ""
+}
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000).to_i64()
+}
+
+priv fn format_tokens(n: u64) -> str {
+    if n >= 1000 {
+        let k = n / 1000
+        let tenths = (n % 1000) / 100
+        "${k}.${tenths}k tok"
+    } else {
+        "${n} tok"
+    }
+}
+
+/// Loads sessions from SQLite or initializes the first session (with Pi tree & durable tables).
+pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Clock } {
+    if !s.db_enabled { return }
+    try {
+        init_session_db()?
+        init_pi_durable_db()?
+    } catch {
+        err => {
+            s.notice = "DB init warning: $err"
+            return
+        }
+    }
+    let now_s = now_unix_s()
+    let recovered = durable_recover_interrupted(now_s) ?? 0u64
+    if recovered > 0u64 {
+        s.notice = "Recovered $recovered interrupted durable task(s) from previous run."
+    }
+    let loaded = list_sessions() ?? []
+    if loaded.is_empty() {
+        let sid = create_session("New Session", provider_label(s.cfg.provider), s.cfg.model, now_s) ?? 0
+        s.active_session_id = sid
+        s.active_leaf_id = 0
+        s.active_title = "New Session"
+        s.session_tokens = 0
+        s.session_cost_micro_usd = 0
+        s.sessions = list_sessions() ?? []
+        s.messages = []
+    } else {
+        s.sessions = loaded
+        s.active_session_id = s.sessions[0].id
+        s.active_title = s.sessions[0].title.clone()
+        s.session_tokens = (s.sessions[0].prompt_tokens + s.sessions[0].completion_tokens).to_u64()
+        s.active_leaf_id = get_session_leaf_id(s.active_session_id)
+        s.session_cost_micro_usd = get_session_cost_micro_usd(s.active_session_id)
+        let tree_entries = load_session_entries(s.active_session_id) ?? []
+        if !tree_entries.is_empty() {
+            s.messages = build_active_branch_messages(tree_entries, s.active_leaf_id)
+        } else {
+            s.messages = load_messages(s.active_session_id) ?? []
+        }
+    }
+}
+
+priv fn start_new_session(mut s: AppState) needs { sql.Db, std.sys.Clock } {
+    s.streaming = false
+    s.streaming_text = ""
+    s.streaming_thinking = ""
+    s.pending_approval = .None
+    s.status_activity = "ready"
+    s.scroll_y = 0
+    s.follow_tail = true
+    s.dragging_scrollbar = false
+    s.messages = []
+    s.session_tokens = 0
+    s.session_cost_micro_usd = 0
+    s.active_leaf_id = 0
+    s.active_title = "New Session"
+    if s.db_enabled {
+        let now_s = now_unix_s()
+        let sid = create_session("New Session", provider_label(s.cfg.provider), s.cfg.model, now_s) ?? 0
+        s.active_session_id = sid
+        s.sessions = list_sessions() ?? []
+    }
+    s.notice = "Started a new session."
+}
+
+priv fn select_session_by_id(mut s: AppState, sid: i64) needs { sql.Db } {
+    if !s.db_enabled { return }
+    s.active_session_id = sid
+    s.streaming = false
+    s.streaming_text = ""
+    s.streaming_thinking = ""
+    s.pending_approval = .None
+    s.status_activity = "ready"
+    s.scroll_y = 0
+    s.follow_tail = true
+    s.dragging_scrollbar = false
+    s.active_leaf_id = get_session_leaf_id(sid)
+    s.session_cost_micro_usd = get_session_cost_micro_usd(sid)
+    let tree_entries = load_session_entries(sid) ?? []
+    if !tree_entries.is_empty() {
+        s.messages = build_active_branch_messages(tree_entries, s.active_leaf_id)
+    } else {
+        s.messages = load_messages(sid) ?? []
+    }
+    s.session_tokens = 0
+    for item in s.sessions {
+        if item.id == sid {
+            s.active_title = item.title.clone()
+            s.session_tokens = (item.prompt_tokens + item.completion_tokens).to_u64()
+            break
+        }
+    }
+    s.notice = "Loaded session: ${s.active_title}"
+}
+
+priv fn persist_message(mut s: AppState, move raw_msg: ChatMessage) needs { sql.Db, std.sys.Clock } {
+    let now_s = now_unix_s()
+    let msg = ChatMessage {
+        id: raw_msg.id,
+        session_id: s.active_session_id,
+        role: raw_msg.role,
+        content: raw_msg.content,
+        thinking: raw_msg.thinking,
+        tool_name: raw_msg.tool_name,
+        tool_call_id: raw_msg.tool_call_id,
+        tool_calls_json: raw_msg.tool_calls_json,
+        created_at: now_s,
+    }
+    let is_user = msg.role == .User
+    let user_text = if is_user { msg.content.clone() } else { "" }
+    s.messages.push(msg.clone())
+    if s.db_enabled && s.active_session_id > 0 {
+        try {
+            let _ = append_message(msg)?
+            if msg.role != .System {
+                s.active_leaf_id = append_tree_message(s.active_session_id, s.active_leaf_id, msg, "")?
+            }
+            if is_user && s.active_title == "New Session" {
+                let new_title = derive_session_title(user_text)
+                s.active_title = new_title.clone()
+                update_session_meta(
+                    s.active_session_id,
+                    new_title,
+                    provider_label(s.cfg.provider),
+                    s.cfg.model,
+                    now_s,
+                )?
+                s.sessions = list_sessions() ?? s.sessions.clone()
+            }
+        } catch {
+            err => s.notice = "Session save warning: $err"
+        }
+    }
+}
+
+priv fn filtered_palette_indices(query: str) -> Vec<u64> {
+    let entries = default_palette_entries()
+    let out: Vec<u64> = []
+    let q = query.trim()
+    for i in 0..entries.len() {
+        if q.is_empty() {
+            out.push(i)
+        } else if tui.fuzzy_score(q, entries[i].label) is .Some(_) || tui.fuzzy_score(q, entries[i].hint) is .Some(_) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn filtered_file_indices(files: Vec<str>, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = query.trim()
+    for i in 0..files.len() {
+        if q.is_empty() || tui.fuzzy_score(q, files[i]) is .Some(_) {
+            out.push(i)
+            if out.len() >= 14 { break }
+        }
+    }
+    out
+}
+
+/// Merges the live `opencode models` list with the bundled catalog (de-duplicated by
+/// `provider/id`), then filters by the picker query. Live OpenCode models rank first.
+pub fn model_picker_filtered(
+    oc_models: Vec<ModelEntry>,
+    catalog: Vec<ModelEntry>,
+    query: str,
+) -> Vec<ModelEntry> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let seen: Vec<str> = []
+    let out: Vec<ModelEntry> = []
+    for m in oc_models {
+        let key = "${m.provider}/${m.id}"
+        if seen.contains(key.clone()) { continue }
+        if !q.is_empty() && !std.text.ascii_lower_str(key).contains(q) { continue }
+        seen.push(key.clone())
+        out.push(m.clone())
+    }
+    for m in catalog {
+        let key = "${m.provider}/${m.id}"
+        if seen.contains(key.clone()) { continue }
+        if !q.is_empty() && !std.text.ascii_lower_str(key).contains(q) { continue }
+        seen.push(key.clone())
+        out.push(m.clone())
+    }
+    out
+}

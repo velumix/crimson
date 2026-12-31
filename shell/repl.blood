@@ -1,0 +1,219 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Standalone & Subcommand Interactive REPL (`crimson sh` / `crsh`)
+// ---------------------------------------------------------------------------
+
+priv fn shell_write_out(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        err => std.sys.Stdio.eprintln("crsh: stdout error: $err")
+    }
+}
+
+priv fn shell_write_err(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    try {
+        std.sys.Stdio.write_err_bytes(b.view_of())?
+    } catch {
+        err => std.sys.Stdio.eprintln("crsh: stderr error: $err")
+    }
+}
+
+priv fn read_stdin_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        // Check if pending buffer already holds a newline
+        let view = pending.view_of()
+        for i in 0..view.len() {
+            if view[i] == '\n' {
+                let line_len = if i > 0 && view[i - 1] == '\r' { i - 1 } else { i }
+                let line_buf = std.bytes.Bytes.new()
+                if line_len > 0 { line_buf.push_bytes(view[0..line_len]) }
+                let rem = std.bytes.Bytes.new()
+                if i + 1 < view.len() { rem.push_bytes(view[(i + 1)..]) }
+                pending = rem
+                return .Some(line_buf.to_str() ?? "")
+            }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk) ?? 0
+        if n == 0 {
+            if pending.is_empty() {
+                return .None
+            }
+            let tail = pending.to_str() ?? ""
+            pending = std.bytes.Bytes.new()
+            return .Some(tail)
+        }
+        pending.push_bytes(chunk.view_of())
+    }
+}
+
+priv fn format_repl_prompt(s: ShellState, is_tty: bool) -> str needs { std.sys.Process } {
+    let cwd = s.display_cwd()
+    let branch = detect_git_branch(s.host_cwd())
+    if !is_tty {
+        let br = if branch.is_empty() { "" } else { " ($branch)" }
+        return "crsh $cwd$br> "
+    }
+    let br_ansi = if branch.is_empty() { "" } else { " \x1b[35m($branch)\x1b[0m" }
+    let err_ansi = if s.last_status == 0 { "" } else { " \x1b[1;31m[${s.last_status}]\x1b[0m" }
+    let leaf = std.path.file_name_in(std.path.host_flavor(), cwd) ?? cwd
+    let osc_title = "\x1b]0;crsh: $leaf\x07"
+    "$osc_title\x1b[1;31m◆ crsh\x1b[0m \x1b[36m$cwd\x1b[0m$br_ansi$err_ansi \x1b[1;31m❯\x1b[0m "
+}
+
+/// Runs the interactive Crimson Shell REPL (or `-c <script>` / script file / `install-shell`) on stdio.
+pub fn run_shell_cli(args: Vec<str>, default_sandbox: bool) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    http.Client,
+    terminal.HostSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let sandbox = default_sandbox
+    let workspace = ""
+    let inline_cmd = ""
+    let script_file = ""
+    let want_install = false
+    let want_uninstall = false
+    let i: u64 = 0
+
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            shell_write_out("Crimson Shell (crsh) 1.0 — 100% Pure-Blood PowerShell Replacement\n\nUsage:\n  crsh [options] [script.crsh]\n  crsh -c \"<command>\"\n  crsh install-shell      Register crsh as Windows Terminal default profile + ~/.crshrc\n  crsh uninstall-shell    Restore Windows PowerShell as Windows Terminal default profile\n  crimson sh [options] [-c \"<command>\"]\n\nOptions:\n  -c <script>             Execute command string and exit\n  --sandbox               Enforce workspace directory sandboxing\n  --workspace <dir>       Starting working directory (default: current dir)\n  --repl                  Interactive raw-mode REPL on current stdio\n  -v, --version           Print version\n  -h, --help              Print this help\n\n")
+            shell_write_out(builtin_help_text())
+            return 0u8
+        } else if a == "-v" || a == "--version" {
+            shell_write_out("crsh 1.0.0 (Crimson Pure-Blood PowerShell Replacement)\n")
+            return 0u8
+        } else if a == "install-shell" || a == "--install-default" {
+            want_install = true
+        } else if a == "uninstall-shell" || a == "--uninstall-default" {
+            want_uninstall = true
+        } else if a == "--sandbox" {
+            sandbox = true
+        } else if a == "--repl" {
+            sandbox = sandbox
+        } else if a == "--workspace" && i + 1 < args.len() {
+            i += 1
+            workspace = args[i].clone()
+        } else if a == "-c" && i + 1 < args.len() {
+            i += 1
+            inline_cmd = args[i].clone()
+        } else if !a.starts_with("-") && script_file.is_empty() {
+            script_file = a.clone()
+        }
+        i += 1
+    }
+
+    let start_dir = if !workspace.is_empty() {
+        workspace
+    } else {
+        std.sys.Fs.resolve(".") ?? "."
+    }
+    let state = if sandbox {
+        ShellState.new_sandboxed(start_dir)
+    } else {
+        ShellState.new_host(start_dir)
+    }
+    state.load_host_env()
+
+    if want_install {
+        return match install_crsh_as_windows_default(state) {
+            .Ok(msg) => { shell_write_out(msg); 0u8 }
+            .Err(e) => { shell_write_err("crsh install-shell: $e\n"); 1u8 }
+        }
+    }
+    if want_uninstall {
+        return match uninstall_crsh_windows_default(state) {
+            .Ok(msg) => { shell_write_out(msg); 0u8 }
+            .Err(e) => { shell_write_err("crsh uninstall-shell: $e\n"); 1u8 }
+        }
+    }
+
+    // Non-interactive `-c "<script>"`
+    if !inline_cmd.is_empty() {
+        let res = shell_eval(mut state, inline_cmd, 0)
+        shell_write_out(res.stdout)
+        shell_write_err(res.stderr)
+        return (res.exit_code % 256u64).to_u8()
+    }
+
+    // Script file execution `crsh path/to/script.crsh`
+    if !script_file.is_empty() {
+        let content = try {
+            std.sys.Fs.read_text(script_file)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                shell_write_err("crsh: cannot read '$path': $kind\n")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                shell_write_err("crsh: '$script_file' is not valid UTF-8\n")
+                return 1u8
+            }
+        }
+        let res = shell_eval(mut state, content, 0)
+        shell_write_out(res.stdout)
+        shell_write_err(res.stderr)
+        return (res.exit_code % 256u64).to_u8()
+    }
+
+    // Interactive REPL: load ~/.crshrc and ~/.crsh_history
+    if !sandbox && !state.home_dir.is_empty() && state.home_dir != "." {
+        state.history = load_shell_history_file(state.home_dir)
+        let rc_path = std.path.join_in(std.path.host_flavor(), state.home_dir, ".crshrc")
+        let rc_src = std.sys.Fs.read_text(rc_path) ?? ""
+        if !rc_src.trim().is_empty() {
+            let rc_res = shell_eval_depth(mut state, rc_src, 0, 0)
+            if !rc_res.stderr.is_empty() { shell_write_err(rc_res.stderr) }
+        }
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(1)
+    let interactive_tty = is_tty && std.sys.Stdio.is_tty(0)
+    state.interactive_inherit = interactive_tty
+    if is_tty {
+        shell_write_out("\x1b[1;31m◆ Crimson Shell (crsh)\x1b[0m   \x1b[90mTab complete • Ctrl+R search • 'help'\x1b[0m\n\n")
+    }
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let prompt = format_repl_prompt(state, is_tty)
+        let line_opt: Option<str> = if interactive_tty {
+            match shell_readline_interactive(state, prompt) {
+                .Line { text } => .Some(text)
+                .Cancelled => continue
+                .Eof => .None
+            }
+        } else {
+            shell_write_out(prompt)
+            read_stdin_line(mut pending)
+        }
+        let .Some(line) = line_opt else {
+            if is_tty && !interactive_tty { shell_write_out("\n") }
+            break
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let res = shell_eval(mut state, trimmed, 0)
+        if !sandbox { save_shell_history_file(state.home_dir, state.history) }
+        shell_write_out(res.stdout)
+        shell_write_err(res.stderr)
+        if state.exit_requested {
+            return state.exit_code
+        }
+    }
+    (state.last_status % 256u64).to_u8()
+}

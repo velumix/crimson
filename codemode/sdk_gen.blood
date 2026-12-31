@@ -1,0 +1,426 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Identifier Sanitization & Blood Type Mapping for Generated Typed MCP SDK
+// ---------------------------------------------------------------------------
+
+priv fn is_blood_keyword(ident: str) -> bool {
+    ident == "fn" || ident == "let" || ident == "mut" || ident == "move" || ident == "pub" || ident == "priv" || ident == "struct" || ident == "enum" || ident == "trait" || ident == "impl" || ident == "type" || ident == "if" || ident == "else" || ident == "match" || ident == "for" || ident == "while" || ident == "loop" || ident == "in" || ident == "is" || ident == "return" || ident == "break" || ident == "continue" || ident == "true" || ident == "false" || ident == "namespace" || ident == "needs" || ident == "fails" || ident == "provide" || ident == "try" || ident == "catch" || ident == "defer" || ident == "errdefer" || ident == "region" || ident == "recur" || ident == "test" || ident == "from" || ident == "ref" || ident == "as" || ident == "const" || ident == "scope" || ident == "fork" || ident == "assert" || ident == "service" || ident == "layer"
+}
+
+priv fn sanitize_snake_ident(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw)
+    let d = b.view_of()
+    let out = std.bytes.Bytes.new()
+    let prev_us = true
+    for i in 0..d.len() {
+        let c = d[i]
+        if c >= 'A' && c <= 'Z' {
+            if !prev_us && i > 0 && d[i - 1] >= 'a' && d[i - 1] <= 'z' {
+                out.push_byte('_')
+            }
+            out.push_byte(c + 32u8)
+            prev_us = false
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if out.is_empty() && c >= '0' && c <= '9' {
+                out.push_byte('_')
+            }
+            out.push_byte(c)
+            prev_us = false
+        } else if !prev_us {
+            out.push_byte('_')
+            prev_us = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    while s.ends_with("_") && s.len() > 1 {
+        let cut = s.len() - 1
+        let head: view str = s[0..cut]
+        s = head.to_owned()
+    }
+    if s.is_empty() { return "arg" }
+    if is_blood_keyword(s) { return "${s}_val" }
+    s
+}
+
+priv fn sanitize_pascal_ident(raw: str) -> str {
+    let snake = sanitize_snake_ident(raw)
+    let b = std.bytes.Bytes.new()
+    b.push_str(snake)
+    let d = b.view_of()
+    let out = std.bytes.Bytes.new()
+    let cap_next = true
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == '_' {
+            cap_next = true
+        } else if cap_next && c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(c)
+            cap_next = false
+        }
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "Tool" } else { s }
+}
+
+priv fn blood_type_for_schema(param_type: str, required: bool) -> str {
+    let base = if param_type == "integer" {
+        "i64"
+    } else if param_type == "number" {
+        "f64"
+    } else if param_type == "boolean" {
+        "bool"
+    } else {
+        "str"
+    }
+    if required { base } else { "Option<$base> = .None" }
+}
+
+priv fn blood_sig_type_for_schema(param_type: str, required: bool) -> str {
+    let base = if param_type == "integer" {
+        "i64"
+    } else if param_type == "number" {
+        "f64"
+    } else if param_type == "boolean" {
+        "bool"
+    } else {
+        "str"
+    }
+    if required { base } else { "Option<$base>" }
+}
+
+/// Generates the full typed Pure-Blood SDK source (`sdk.blood`), combining Crimson's native tools
+/// and strongly typed structs + wrapper functions for every introspected MCP tool.
+pub fn generate_blood_sdk(tools: Vec<McpToolDef>) -> str {
+    let out = std.bytes.Bytes.with_capacity(12_000u64)
+    out.push_str(codemode_sdk_core_source())
+
+    if !tools.is_empty() {
+        out.push_str("\n// --- Auto-generated Typed MCP Wrappers ---\n")
+    }
+
+    let seen_fns: Vec<str> = []
+    for t in tools {
+        let srv_snake = sanitize_snake_ident(t.server)
+        let tool_snake = sanitize_snake_ident(t.name)
+        let fn_name = "mcp_${srv_snake}_${tool_snake}"
+
+        // Deduplicate colliding sanitized names
+        let dup = for s in seen_fns {
+            if s == fn_name { break true }
+        } else {
+            false
+        }
+        if dup { continue }
+        seen_fns.push(fn_name.clone())
+
+        let struct_name = "Mcp${sanitize_pascal_ident(t.server)}${sanitize_pascal_ident(t.name)}Args"
+        if !t.description.is_empty() {
+            let clean_doc = t.description.replace("\n", " ").replace("\r", "")
+            out.push_str("\n/// [MCP ${t.server}.${t.name}] $clean_doc\n")
+        } else {
+            out.push_str("\n/// [MCP ${t.server}.${t.name}]\n")
+        }
+
+        if t.params.is_empty() {
+            out.push_str("pub fn $fn_name() -> ToolResp needs { std.sys.Net, std.sys.Env } {\n")
+            out.push_str("    mcp_call(")
+            std.json.push_str(mut out, t.server)
+            out.push_str(", ")
+            std.json.push_str(mut out, t.name)
+            out.push_str(", \"{}\")\n}\n")
+            continue
+        }
+
+        out.push_str("pub struct $struct_name {\n")
+        let seen_fields: Vec<str> = []
+        for p in t.params {
+            let fname = sanitize_snake_ident(p.name)
+            let fdup = for sf in seen_fields {
+                if sf == fname { break true }
+            } else {
+                false
+            }
+            if fdup { continue }
+            seen_fields.push(fname.clone())
+            let ftype = blood_type_for_schema(p.param_type, p.required)
+            out.push_str("    pub $fname: $ftype\n")
+        }
+        out.push_str("}\n")
+
+        out.push_str("pub fn $fn_name(args: $struct_name) -> ToolResp needs { std.sys.Net, std.sys.Env } {\n")
+        out.push_str("    let b = std.bytes.Bytes.new()\n")
+        out.push_str("    b.push_byte('{')\n")
+        out.push_str("    let first = true\n")
+
+        let emitted_fields: Vec<str> = []
+        for p in t.params {
+            let fname = sanitize_snake_ident(p.name)
+            let fdup = for sf in emitted_fields {
+                if sf == fname { break true }
+            } else {
+                false
+            }
+            if fdup { continue }
+            emitted_fields.push(fname.clone())
+
+            let is_int = p.param_type == "integer"
+            let is_num = p.param_type == "number"
+            let is_bool = p.param_type == "boolean"
+            let is_raw_json = p.param_type == "object" || p.param_type == "array"
+
+            if p.required {
+                out.push_str("    if !first { b.push_byte(',') }\n")
+                out.push_str("    first = false\n")
+                out.push_str("    std.json.push_str(mut b, ")
+                std.json.push_str(mut out, p.name)
+                out.push_str(")\n    b.push_byte(':')\n")
+                if is_int || is_num {
+                    out.push_str("    b.push_str(\"$")
+                    out.push_str("{args.$fname}\")\n")
+                } else if is_bool {
+                    out.push_str("    b.push_str(if args.$fname { \"true\" } else { \"false\" })\n")
+                } else if is_raw_json {
+                    out.push_str("    b.push_str(if args.$fname.trim().is_empty() { \"null\" } else { args.$fname.trim() })\n")
+                } else {
+                    out.push_str("    std.json.push_str(mut b, args.$fname)\n")
+                }
+            } else {
+                out.push_str("    if args.$fname is .Some(v) {\n")
+                out.push_str("        if !first { b.push_byte(',') }\n")
+                out.push_str("        first = false\n")
+                out.push_str("        std.json.push_str(mut b, ")
+                std.json.push_str(mut out, p.name)
+                out.push_str(")\n        b.push_byte(':')\n")
+                if is_int || is_num {
+                    out.push_str("        b.push_str(\"$")
+                    out.push_str("{v}\")\n")
+                } else if is_bool {
+                    out.push_str("        b.push_str(if v { \"true\" } else { \"false\" })\n")
+                } else if is_raw_json {
+                    out.push_str("        b.push_str(if v.trim().is_empty() { \"null\" } else { v.trim() })\n")
+                } else {
+                    out.push_str("        std.json.push_str(mut b, v)\n")
+                }
+                out.push_str("    }\n")
+            }
+        }
+        out.push_str("    b.push_byte('}')\n")
+        out.push_str("    mcp_call(")
+        std.json.push_str(mut out, t.server)
+        out.push_str(", ")
+        std.json.push_str(mut out, t.name)
+        out.push_str(", b.to_str() ?? \"{}\")\n}\n")
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Writes `.crimson/codemode/package.blood` and `.crimson/codemode/sdk.blood`.
+pub fn ensure_codemode_sdk_files(codemode_dir: str, tools: Vec<McpToolDef>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(codemode_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to create '$path': $kind")
+    }
+    let flavor = std.path.host_flavor()
+    let pkg_path = std.path.join_in(flavor, codemode_dir, "package.blood")
+    let sdk_path = std.path.join_in(flavor, codemode_dir, "sdk.blood")
+    try {
+        std.sys.write_text(pkg_path, codemode_package_manifest())?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to write '$path': $kind")
+    }
+    try {
+        std.sys.write_text(sdk_path, generate_blood_sdk(tools))?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to write '$path': $kind")
+    }
+    .Ok(())
+}
+
+/// Returns a super-compact typed Blood SDK reference (for LLM `sdk_docs` tool and CLI `crimson codemode sdk`).
+pub fn format_sdk_docs(tools: Vec<McpToolDef>, servers: Vec<McpServerConfig>, filter: str) -> str {
+    let q = std.text.ascii_lower_str(filter.trim())
+    let out = std.bytes.Bytes.new()
+    out.push_str("Crimson Blood Code Mode SDK (namespace codemode, sandboxed caps: [.Net, .Stdio, .Env])\n")
+    out.push_str("Every function returns `ToolResp { ok: bool, summary: str, body: str }`.\n\n")
+
+    if q.is_empty() || "builtin fs shell git web mcp cli opencode antigravity agy muse chatgpt codex".contains(q) || "fs_read fs_write fs_edit fs_delete fs_list fs_glob fs_search shell git_status web_fetch cli_list cli_run".contains(q) {
+        out.push_str("Built-in Workspace, Shell & Multi-CLI SDK:\n")
+        out.push_str("  fs_list(path: str = \".\", recursive: bool = false, max_entries: u64 = 200) -> ToolResp\n")
+        out.push_str("  fs_glob(pattern: str, path: str = \".\") -> ToolResp\n")
+        out.push_str("  fs_read(path: str, start_line: u64 = 1, end_line: u64 = 0) -> ToolResp\n")
+        out.push_str("  fs_search(query: str, is_regex: bool = false, file_pattern: str = \"\", path: str = \".\") -> ToolResp\n")
+        out.push_str("  fs_write(path: str, content: str) -> ToolResp  // BUILD mode\n")
+        out.push_str("  fs_edit(path: str, target: str, replacement: str, replace_all: bool = false) -> ToolResp  // BUILD mode\n")
+        out.push_str("  fs_delete(path: str) -> ToolResp  // BUILD mode\n")
+        out.push_str("  shell(command: str, timeout_sec: u64 = 45) -> ToolResp  // Crimson crsh shell, BUILD mode\n")
+        out.push_str("  git_status(show_diff: bool = false) -> ToolResp\n")
+        out.push_str("  web_fetch(url: str) -> ToolResp\n")
+        out.push_str("  cli_list() -> ToolResp  // Detects installed CLIs: opencode, antigravity (agy), muse, chatgpt (codex)\n")
+        out.push_str("  cli_run(cli: str, prompt: str, model: str = \"\", timeout_sec: u64 = 120) -> ToolResp  // Delegate to any installed CLI\n")
+        out.push_str("  search_tools(query: str, limit: u64 = 10) -> ToolResp  // Okapi BM25 ranked tool discovery\n")
+        out.push_str("  task_list() / task_create(title, prompt, depends_on, assigned_cli) / task_update(task_id, status, summary) -> ToolResp\n")
+        out.push_str("  mcp_call(server: str, tool: str, args_json: str = \"{}\") -> ToolResp\n")
+        out.push_str("  println(s: str) / print(s: str) / json_quote(s: str) -> str\n")
+    }
+
+    out.push_str("\nConfigured MCP Servers (${servers.len()}):")
+    if servers.is_empty() {
+        out.push_str(" none (add via `crimson mcp add <name> <cmd> [args...]` or `.crimson/mcp.json`)\n")
+    } else {
+        out.push_byte('\n')
+        for s in servers {
+            let kind = if !s.url.is_empty() { "http ${s.url}" } else { "stdio ${s.command}" }
+            let st = if s.enabled { "enabled" } else { "disabled" }
+            out.push_str("  - ${s.name} ($kind, $st)\n")
+        }
+    }
+
+    if !tools.is_empty() {
+        out.push_str("\nTyped MCP Blood Functions")
+        let order: Vec<u64> = []
+        if q.is_empty() {
+            for ti in 0..tools.len() { order.push(ti) }
+            out.push_str(":\n")
+        } else {
+            let docs: Vec<ToolSearchDoc> = []
+            for t in tools {
+                let fn_name = "mcp_${sanitize_snake_ident(t.server)}_${sanitize_snake_ident(t.name)}"
+                let pb = std.bytes.Bytes.new()
+                pb.push_str(t.description)
+                for p in t.params {
+                    pb.push_byte(' ')
+                    pb.push_str(p.name)
+                    pb.push_byte(' ')
+                    pb.push_str(p.description)
+                }
+                docs.push(ToolSearchDoc {
+                    name: fn_name,
+                    text: pb.to_str() ?? "",
+                    namespace_text: t.server.clone(),
+                })
+            }
+            order = rank_codemode_tools(filter, docs, 40u64)
+            out.push_str(" (BM25 ranked for '$filter'):\n")
+        }
+        let shown: u64 = 0
+        for oi in 0..order.len() {
+            let t = tools[order[oi]]
+            let fn_name = "mcp_${sanitize_snake_ident(t.server)}_${sanitize_snake_ident(t.name)}"
+            let struct_name = "Mcp${sanitize_pascal_ident(t.server)}${sanitize_pascal_ident(t.name)}Args"
+            if t.params.is_empty() {
+                out.push_str("  $fn_name() -> ToolResp")
+            } else {
+                out.push_str("  $fn_name($struct_name { ")
+                for pi in 0..t.params.len() {
+                    if pi > 0 { out.push_str(", ") }
+                    let p = t.params[pi]
+                    let fname = sanitize_snake_ident(p.name)
+                    let ftype = blood_sig_type_for_schema(p.param_type, p.required)
+                    out.push_str("$fname: $ftype")
+                }
+                out.push_str(" }) -> ToolResp")
+            }
+            if !t.description.is_empty() {
+                let d1 = t.description.replace("\n", " ")
+                let short_d = if d1.len() > 90 {
+                    let cut = d1.floor_char_boundary(90)
+                    let hv: view str = d1[0..cut]
+                    "${hv}..."
+                } else {
+                    d1
+                }
+                out.push_str("  // $short_d")
+            }
+            out.push_byte('\n')
+            shown += 1
+            if shown >= 80 {
+                out.push_str("  ... (filter with sdk_docs(filter: \"<server-or-keyword>\"))\n")
+                break
+            }
+        }
+        if shown == 0 {
+            out.push_str("  (no MCP tools matched filter '$filter')\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Blood Script Wrapper
+// ---------------------------------------------------------------------------
+
+priv fn strip_code_fences(raw: str) -> str {
+    let t = strip_utf8_bom(raw).trim()
+    if !t.starts_with("```") { return t }
+    let lines = t.lines()
+    if lines.len() < 2 { return t }
+    let out = std.bytes.Bytes.new()
+    let end = if lines[lines.len() - 1].trim() == "```" { lines.len() - 1 } else { lines.len() }
+    for i in 1..end {
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    out.to_str() ?? t
+}
+
+/// Wraps an LLM-authored Blood snippet into a complete `namespace codemode` `main.blood`.
+/// Supports:
+/// 1) Bare Blood statements (auto-wrapped in `main()` with sandboxed `provide { Net, Stdio, Env }`)
+/// 2) Helper defs + `fn run()` (auto-wrapped in `main()` calling `run()`)
+/// 3) Full `pub fn main() -> u8` (ensures `namespace codemode` header)
+pub fn wrap_codemode_script(raw_code: str) -> str {
+    let code = strip_code_fences(raw_code)
+    let has_ns = code.starts_with("namespace ") || code.contains("\nnamespace ")
+    let ns_hdr = if has_ns { "" } else { "namespace codemode\n\n" }
+
+    if code.contains("fn main(") {
+        return "${ns_hdr}${code}\n"
+    }
+    if code.contains("fn run(") {
+        return "${ns_hdr}${code}\n\npub fn main() -> u8 {\n    provide { std.sys.Net.Live, std.sys.SystemStdio, std.sys.SystemEnv } {\n        run()\n        0u8\n    }\n}\n"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("namespace codemode\n\npub fn main() -> u8 {\n    provide { std.sys.Net.Live, std.sys.SystemStdio, std.sys.SystemEnv } {\n")
+    for line in code.lines() {
+        out.push_str("        ")
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out.push_str("        0u8\n    }\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Formats a short summary of configured MCP servers and cached Code Mode tool counts for LLM prompts.
+pub fn codemode_prompt_catalog_summary(workspace: str, mcp_config_path: str, codemode_dir: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let mcp_path = if workspace == "." || workspace.is_empty() {
+        mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, workspace, mcp_config_path)
+    }
+    let cat_path = if workspace == "." || workspace.is_empty() {
+        std.path.join_in(flavor, codemode_dir, "catalog.json")
+    } else {
+        std.path.join_in(flavor, std.path.join_in(flavor, workspace, codemode_dir), "catalog.json")
+    }
+    let servers = load_mcp_config(mcp_path)
+    let tools = load_mcp_catalog(cat_path)
+    if servers.is_empty() && tools.is_empty() {
+        return "MCP servers: none configured (built-in fs/search/shell/git/web Blood SDK active)."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("MCP servers bridged into Blood SDK (${tools.len()} typed tools; call sdk_docs(filter) for exact signatures): ")
+    for i in 0..servers.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(servers[i].name)
+    }
+    out.to_str() ?? ""
+}

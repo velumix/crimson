@@ -1,6 +1,6 @@
 # TUI, Desktop & CLI Reference
 
-Crimson ships with a **standalone GPU desktop terminal** (`desktop.blood`), a declarative **TUI** (`ui.blood`, `editor.blood`), and Pi-compatible **headless CLI / JSON / RPC modes** (`pi_rpc.blood`, `main.blood`).
+Crimson ships with a **standalone GPU desktop terminal** (`desktop/`), a declarative **TUI** (`ui/`, `editor.blood`), and Pi-compatible **headless CLI / JSON / RPC modes** (`pi/rpc_runner.blood`, `main.blood`).
 
 ## Native Desktop Window Shortcuts (`crimson` / `crsh`)
 
@@ -22,7 +22,7 @@ Crimson ships with a **standalone GPU desktop terminal** (`desktop.blood`), a de
 
 The active tab has a graphite background and a blue dot. Other tabs show time since last focus. Hover a tab to reveal its close button. On narrow windows, the tab counter advances to the next tab. The agent sidebar uses the same selection marker and shows time since each saved session was updated.
 
-The 26-point bottom bar shows the active pane's type and grid dimensions. The pixel skyline uses spare width in that bar, so toggling it never changes the terminal grid. Motion runs at eight frames per second and pauses when the window loses focus. Set `CRIMSON_FX=still` or `CRIMSON_FX=off` before launch to choose a quieter default.
+The 26-point bottom bar hosts quick pane tools (`Find`, `Copy`, `Paste`, `FX`) alongside the pixel skyline in spare width, so toggling FX never changes the terminal grid. Motion runs smoothly at 60 FPS and pauses when the window loses focus. Set `CRIMSON_FX=still` or `CRIMSON_FX=off` before launch to choose a quieter default.
 
 ## TUI Keybindings
 

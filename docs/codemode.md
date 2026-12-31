@@ -15,7 +15,7 @@ Package {
 ```
 
 - **Zero direct `.Fs`, `.Process`, `FFI`, or `.Unsafe` capabilities** are granted to generated scripts — enforced statically by the Blood compiler.
-- Crimson binds an ephemeral loopback HTTP bridge on `127.0.0.1:0` protected by a per-run **128-bit CSPRNG Bearer token** (`CRIMSON_CM_PORT`, `CRIMSON_CM_TOKEN`).
+- Crimson binds an ephemeral loopback HTTP bridge on `127.0.0.1:0` protected by a per-run **256-bit CSPRNG Bearer token** (`CRIMSON_CM_PORT`, `CRIMSON_CM_TOKEN`).
 - Every SDK function posts to `/v1/call`, where Crimson enforces `BUILD`/`PLAN` mode, workspace path sandboxing, `ASK`-mode approvals, and `before_tool` hooks.
 - Intermediate data stays inside the Blood script; only concise `println(...)` output returns to the LLM context. Oversized outputs spill cleanly to `.crimson/codemode/last_output.txt` (keeping head + tail).
 

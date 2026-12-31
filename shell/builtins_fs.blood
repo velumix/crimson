@@ -1,0 +1,646 @@
+namespace crimson
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if acc > 1_000_000_000_000u64 { return .None }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_digits(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let neg = t.starts_with("-")
+    let body = if neg || t.starts_with("+") {
+        let rest: view str = t[1..]
+        rest.to_owned()
+    } else {
+        t
+    }
+    let u = match parse_u64_digits(body) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let iv = u.to_i64()
+    .Some(if neg { 0 - iv } else { iv })
+}
+
+priv fn unescape_c_escapes(s: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(s)
+    let d = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 1 < d.len() {
+            let nx = d[i + 1]
+            if nx == 'n' { out.push_byte('\n'); i += 2; continue }
+            if nx == 't' { out.push_byte('\t'); i += 2; continue }
+            if nx == 'r' { out.push_byte('\r'); i += 2; continue }
+            if nx == '\\' { out.push_byte('\\'); i += 2; continue }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_file_or_err(s: ShellState, path_arg: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (host, _) = match shell_resolve_path(s, path_arg) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    try {
+        .Ok(std.sys.Fs.read_text(host)?)
+    } catch {
+        std.sys.IoError { path, kind } => .Err("$path_arg: $kind ($path)")
+        std.Malformed { .. } => .Err("$path_arg: invalid UTF-8")
+    }
+}
+
+priv fn write_file_mode(s: ShellState, path_arg: str, content: str, append: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if s.read_only {
+        return .Err("Blocked in read-only mode: cannot write '$path_arg'")
+    }
+    let (host, _) = match shell_resolve_path(s, path_arg) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), host) ?? ""
+    if !parent.is_empty() && parent != "." && parent != host {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("mkdir '$path': $kind")
+        }
+    }
+    let final_text = if append {
+        let prev = std.sys.Fs.read_text(host) ?? ""
+        "${prev}${content}"
+    } else {
+        content.clone()
+    }
+    try {
+        std.sys.write_text(host, final_text)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("$path_arg: $kind ($path)")
+    }
+    .Ok(())
+}
+
+priv fn builtin_ls_dir(
+    host_dir: str,
+    header: str,
+    show_all: bool,
+    long_fmt: bool,
+    recursive: bool,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(host_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("ls: cannot list '$path': $kind")
+    }
+    if !header.is_empty() {
+        out.push_str(header)
+        out.push_str(":\n")
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if !show_all && e.name.starts_with(".") { continue }
+        names.push(e.name.clone())
+    }
+    sort_strings_asc(mut names)
+    let subdirs: Vec<str> = []
+    let flavor = std.path.host_flavor()
+
+    for name in names {
+        let child_host = std.path.join_in(flavor, host_dir, name)
+        let is_dir = false
+        let size_bytes: u64 = 0
+        if (try std.sys.Fs.stat(child_host)) is .Ok(st) {
+            is_dir = st.kind == .Dir
+            size_bytes = st.len
+        }
+        if is_dir { subdirs.push(name.clone()) }
+        if long_fmt {
+            let kind_ch = if is_dir { "d" } else { "-" }
+            let sz_str = "${size_bytes}"
+            out.push_str(kind_ch)
+            out.push_str("  ")
+            if sz_str.len() < 10 {
+                for _ in 0..(10 - sz_str.len()) { out.push_byte(' ') }
+            }
+            out.push_str(sz_str)
+            out.push_str("  ")
+            out.push_str(name)
+            if is_dir { out.push_byte('/') }
+            out.push_byte('\n')
+        } else {
+            out.push_str(name)
+            if is_dir { out.push_byte('/') }
+            out.push_byte('\n')
+        }
+    }
+
+    if recursive && depth < 6 {
+        for sub in subdirs {
+            if sub == ".git" || sub == "node_modules" || sub == "target" || sub == ".blood" { continue }
+            out.push_byte('\n')
+            let child_host = std.path.join_in(flavor, host_dir, sub)
+            let next_hdr = if header.is_empty() { sub.clone() } else { "${header}/${sub}" }
+            let _ = builtin_ls_dir(child_host, next_hdr, show_all, long_fmt, true, depth + 1, mut out)
+        }
+    }
+    .Ok(())
+}
+
+priv fn builtin_ls(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let show_all = false
+    let long_fmt = false
+    let recursive = false
+    let targets: Vec<str> = []
+
+    for i in 1..args.len() {
+        let a = args[i]
+        if a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'a' { show_all = true }
+                else if c == 'l' { long_fmt = true }
+                else if c == 'R' { recursive = true }
+                else if c == '1' || c == 'h' { () }
+            }
+        } else {
+            targets.push(a.clone())
+        }
+    }
+    if targets.is_empty() { targets.push(".") }
+
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    let multi = targets.len() > 1
+
+    for t in targets {
+        match shell_resolve_path(s, t) {
+            .Err(e) => {
+                err.push_str("ls: $e\n")
+                code = 1
+            }
+            .Ok((host, _)) => {
+                if (try std.sys.Fs.stat(host)) is .Ok(st) {
+                    if st.kind == .Dir {
+                        let hdr = if multi || recursive { t.clone() } else { "" }
+                        if builtin_ls_dir(host, hdr, show_all, long_fmt, recursive, 0, mut out) is .Err(e) {
+                            err.push_str("$e\n")
+                            code = 1
+                        }
+                    } else {
+                        if long_fmt {
+                            out.push_str("-  ${st.len}  $t\n")
+                        } else {
+                            out.push_str("$t\n")
+                        }
+                    }
+                } else {
+                    err.push_str("ls: cannot access '$t': not found\n")
+                    code = 1
+                }
+            }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn builtin_cat(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let numbered = false
+    let files: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-n" { numbered = true }
+        else { files.push(args[i].clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    let line_no: u64 = 1
+
+    if files.is_empty() {
+        if numbered {
+            for line in stdin_data.lines() {
+                out.push_u64(line_no)
+                out.push_str("\t")
+                out.push_str(line)
+                out.push_byte('\n')
+                line_no += 1
+            }
+        } else {
+            out.push_str(stdin_data)
+        }
+        return StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    }
+
+    for f in files {
+        if f == "-" {
+            if numbered {
+                for line in stdin_data.lines() {
+                    out.push_u64(line_no)
+                    out.push_str("\t")
+                    out.push_str(line)
+                    out.push_byte('\n')
+                    line_no += 1
+                }
+            } else {
+                out.push_str(stdin_data)
+            }
+            continue
+        }
+        let text = match read_file_or_err(s, f) {
+            .Ok(t) => t
+            .Err(e) => {
+                err.push_str("cat: $e\n")
+                code = 1
+                continue
+            }
+        }
+        if numbered {
+            for line in text.lines() {
+                out.push_u64(line_no)
+                out.push_str("\t")
+                out.push_str(line)
+                out.push_byte('\n')
+                line_no += 1
+            }
+        } else {
+            out.push_str(text)
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn builtin_head_tail(s: ShellState, args: Vec<str>, stdin_data: str, is_tail: bool) -> StageResult needs { std.sys.Fs } {
+    let count: u64 = 10
+    let files: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-n" && i + 1 < args.len() {
+            i += 1
+            count = parse_u64_digits(args[i]) ?? 10
+        } else if a.starts_with("-n") && a.len() > 2 {
+            let num_v: view str = a[2..]
+            count = parse_u64_digits(num_v.to_owned()) ?? 10
+        } else if a.starts_with("-") && a.len() > 1 {
+            let num_v: view str = a[1..]
+            if parse_u64_digits(num_v.to_owned()) is .Some(n) {
+                count = n
+            } else {
+                files.push(a.clone())
+            }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+
+    let inputs: Vec<(str, str)> = []
+    if files.is_empty() {
+        inputs.push(("", stdin_data.clone()))
+    } else {
+        for f in files {
+            match read_file_or_err(s, f) {
+                .Ok(t) => inputs.push((f.clone(), t))
+                .Err(e) => {
+                    err.push_str("${args[0]}: $e\n")
+                    code = 1
+                }
+            }
+        }
+    }
+
+    let show_hdr = inputs.len() > 1
+    for idx in 0..inputs.len() {
+        let (label, content) = inputs[idx]
+        if show_hdr {
+            if idx > 0 { out.push_byte('\n') }
+            out.push_str("==> $label <==\n")
+        }
+        let lines = content.lines()
+        let total = lines.len()
+        if is_tail {
+            let start = if total > count { total - count } else { 0 }
+            for li in start..total {
+                out.push_str(lines[li])
+                out.push_byte('\n')
+            }
+        } else {
+            let end = if count < total { count } else { total }
+            for li in 0..end {
+                out.push_str(lines[li])
+                out.push_byte('\n')
+            }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv struct FindSpec {
+    name_pat: str
+    type_filter: str
+    max_depth: u64
+}
+
+priv fn find_walk(
+    host_dir: str,
+    prefix: str,
+    spec: FindSpec,
+    depth: u64,
+    mut count: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if depth >= spec.max_depth || count >= 500 { return }
+    let entries = std.sys.Fs.list(host_dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        if count >= 500 { return }
+        if e.name == ".git" || e.name == "node_modules" || e.name == "target" || e.name == ".blood" { continue }
+        let full = std.path.join_in(flavor, host_dir, e.name)
+        let shown = if prefix == "." { "./${e.name}" } else if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        let is_dir = e.kind == .Dir
+        let type_ok = spec.type_filter.is_empty() || (spec.type_filter == "d" && is_dir) || (spec.type_filter == "f" && !is_dir)
+        let name_ok = spec.name_pat.is_empty() || glob_match(spec.name_pat, e.name)
+        if type_ok && name_ok {
+            out.push_str(shown)
+            out.push_byte('\n')
+            count += 1
+        }
+        if is_dir {
+            find_walk(full, shown, spec, depth + 1, mut count, mut out)
+        }
+    }
+}
+
+priv fn builtin_find(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let start = "."
+    let name_pat = ""
+    let type_filter = ""
+    let max_depth: u64 = 8
+    let i: u64 = 1
+    if i < args.len() && !args[i].starts_with("-") {
+        start = args[i].clone()
+        i += 1
+    }
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-name" || a == "-iname") && i + 1 < args.len() {
+            i += 1
+            name_pat = args[i].clone()
+        } else if a == "-type" && i + 1 < args.len() {
+            i += 1
+            type_filter = args[i].clone()
+        } else if a == "-maxdepth" && i + 1 < args.len() {
+            i += 1
+            max_depth = parse_u64_digits(args[i]) ?? 8
+        }
+        i += 1
+    }
+    let (host, _) = match shell_resolve_path(s, start) {
+        .Ok(p) => p
+        .Err(e) => return StageResult { code: 1, stdout: "", stderr: "find: $e\n" }
+    }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let spec = FindSpec { name_pat, type_filter, max_depth }
+    find_walk(host, start, spec, 0, mut count, mut out)
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_cp_recursive(src: str, dst: str, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 12 { return .Err("cp: recursion limit exceeded") }
+    let st = try {
+        std.sys.Fs.stat(src)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("cp: '$path': $kind")
+    }
+    if st.kind == .Dir {
+        try {
+            std.sys.Fs.make_dir_all(dst)?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("cp: mkdir '$path': $kind")
+        }
+        let entries = std.sys.Fs.list(src) ?? []
+        let flavor = std.path.host_flavor()
+        for e in entries {
+            let s_child = std.path.join_in(flavor, src, e.name)
+            let d_child = std.path.join_in(flavor, dst, e.name)
+            builtin_cp_recursive(s_child, d_child, depth + 1)?
+        }
+        .Ok(())
+    } else {
+        let parent = std.path.parent_in(std.path.host_flavor(), dst) ?? ""
+        if !parent.is_empty() && parent != "." && parent != dst {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { path, kind } => return .Err("cp: mkdir '$path': $kind")
+            }
+        }
+        try {
+            let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("cp: '$path': $kind")
+        }
+        .Ok(())
+    }
+}
+
+priv fn builtin_test(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let end = args.len()
+    if args[0] == "[" {
+        if end < 2 || args[end - 1] != "]" {
+            return StageResult { code: 2, stdout: "", stderr: "[: missing ']'\n" }
+        }
+        end -= 1
+    }
+    let idx: u64 = 1
+    let negate = false
+    if idx < end && args[idx] == "!" {
+        negate = true
+        idx += 1
+    }
+    let argc = if end > idx { end - idx } else { 0 }
+    let ok = false
+    if argc == 0 {
+        ok = false
+    } else if argc == 1 {
+        ok = !args[idx].is_empty()
+    } else if argc == 2 {
+        let op = args[idx]
+        let v = args[idx + 1]
+        if op == "-z" { ok = v.is_empty() }
+        else if op == "-n" { ok = !v.is_empty() }
+        else if op == "-e" || op == "-f" || op == "-d" {
+            if shell_resolve_path(s, v) is .Ok((host, _)) {
+                if (try std.sys.Fs.stat(host)) is .Ok(st) {
+                    if op == "-e" { ok = true }
+                    else if op == "-f" { ok = st.kind == .File }
+                    else if op == "-d" { ok = st.kind == .Dir }
+                }
+            }
+        }
+    } else if argc >= 3 {
+        let a = args[idx]
+        let op = args[idx + 1]
+        let b = args[idx + 2]
+        if op == "=" || op == "==" { ok = a == b }
+        else if op == "!=" { ok = a != b }
+        else if op == "-eq" { ok = (parse_i64_digits(a) ?? 0i64) == (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-ne" { ok = (parse_i64_digits(a) ?? 0i64) != (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-lt" { ok = (parse_i64_digits(a) ?? 0i64) < (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-le" { ok = (parse_i64_digits(a) ?? 0i64) <= (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-gt" { ok = (parse_i64_digits(a) ?? 0i64) > (parse_i64_digits(b) ?? 0i64) }
+        else if op == "-ge" { ok = (parse_i64_digits(a) ?? 0i64) >= (parse_i64_digits(b) ?? 0i64) }
+    }
+    let final_ok = if negate { !ok } else { ok }
+    StageResult { code: if final_ok { 0 } else { 1 }, stdout: "", stderr: "" }
+}
+
+priv fn format_human_bytes(n: u64) -> str {
+    if n >= 1_073_741_824u64 {
+        let gb = n / 1_073_741_824u64
+        let tenths = ((n % 1_073_741_824u64) * 10u64) / 1_073_741_824u64
+        "${gb}.${tenths} GB"
+    } else if n >= 1_048_576u64 {
+        let mb = n / 1_048_576u64
+        let tenths = ((n % 1_048_576u64) * 10u64) / 1_048_576u64
+        "${mb}.${tenths} MB"
+    } else if n >= 1024u64 {
+        let kb = n / 1024u64
+        let tenths = ((n % 1024u64) * 10u64) / 1024u64
+        "${kb}.${tenths} KB"
+    } else {
+        "${n} B"
+    }
+}
+
+priv fn du_walk_size(host_path: str, depth: u64) -> (u64, u64) needs { std.sys.Fs } {
+    if depth > 16u64 { return (0u64, 0u64) }
+    match try std.sys.Fs.stat(host_path) {
+        .Err(_) => (0u64, 0u64)
+        .Ok(st) => {
+            if st.kind == .File {
+                (st.len, 1u64)
+            } else if st.kind == .Dir {
+                let total: u64 = 0
+                let files: u64 = 0
+                let entries = std.sys.Fs.list(host_path) ?? []
+                let flavor = std.path.host_flavor()
+                for e in entries {
+                    let child = std.path.join_in(flavor, host_path, e.name)
+                    let (sz, fc) = du_walk_size(child, depth + 1u64)
+                    total += sz
+                    files += fc
+                }
+                (total, files)
+            } else {
+                (0u64, 0u64)
+            }
+        }
+    }
+}
+
+priv fn builtin_du(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let targets: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-s" || args[i] == "-h" || args[i] == "-sh" { continue }
+        targets.push(args[i].clone())
+    }
+    if targets.is_empty() { targets.push(".") }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    for t in targets {
+        match shell_resolve_path(s, t) {
+            .Err(e) => { err.push_str("du: $e\n"); code = 1 }
+            .Ok((host, _)) => {
+                let (bytes, files) = du_walk_size(host, 0u64)
+                out.push_str("${format_human_bytes(bytes)}\t($files files)\t$t\n")
+            }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn tree_walk_rec(
+    dir: str,
+    prefix: str,
+    depth: u64,
+    max_depth: u64,
+    mut dirs_n: u64,
+    mut files_n: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if depth >= max_depth || files_n + dirs_n > 500u64 { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name == ".git" || e.name == "node_modules" || e.name == "target" { continue }
+        names.push(e.name.clone())
+    }
+    sort_strings_asc(mut names)
+    let flavor = std.path.host_flavor()
+    for i in 0..names.len() {
+        let nm = names[i]
+        let full = std.path.join_in(flavor, dir, nm)
+        let is_last = i + 1u64 == names.len()
+        let glyph = if is_last { "└── " } else { "├── " }
+        let is_dir = if (try std.sys.Fs.stat(full)) is .Ok(st) { st.kind == .Dir } else { false }
+        if is_dir {
+            dirs_n += 1
+            out.push_str("${prefix}${glyph}${nm}/\n")
+            let next_p = if is_last { "${prefix}    " } else { "${prefix}│   " }
+            tree_walk_rec(full, next_p, depth + 1u64, max_depth, mut dirs_n, mut files_n, mut out)
+        } else {
+            files_n += 1
+            out.push_str("${prefix}${glyph}${nm}\n")
+        }
+    }
+}
+
+priv fn builtin_tree(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let max_depth: u64 = 3u64
+    let target = "."
+    let i: u64 = 1
+    while i < args.len() {
+        if (args[i] == "-L" || args[i] == "--depth") && i + 1 < args.len() {
+            i += 1
+            max_depth = parse_u64_digits(args[i]) ?? 3u64
+        } else if !args[i].starts_with("-") {
+            target = args[i].clone()
+        }
+        i += 1
+    }
+    let (host, _) = match shell_resolve_path(s, target) {
+        .Ok(p) => p
+        .Err(e) => return StageResult { code: 1, stdout: "", stderr: "tree: $e\n" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$target\n")
+    let dirs_n: u64 = 0
+    let files_n: u64 = 0
+    tree_walk_rec(host, "", 0u64, max_depth, mut dirs_n, mut files_n, mut out)
+    out.push_str("\n$dirs_n directories, $files_n files\n")
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}

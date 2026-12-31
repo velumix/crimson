@@ -1,0 +1,124 @@
+namespace crimson
+
+test "tools support regex search glob diff uniqueness check and delete" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sh = ShellState.new_sandboxed(".")
+        let w = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "1",
+            name: "write_file",
+            args_json: "{\"path\":\"src/app.blood\",\"content\":\"fn alpha() {} \\nfn beta() {}\\nfn alpha() {}\\n\"}",
+        })
+        assert w.ok
+        assert w.body.contains("+fn alpha()")
+
+        let g = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "2",
+            name: "glob_files",
+            args_json: "{\"pattern\":\"*.blood\"}",
+        })
+        assert g.ok
+        assert g.body.contains("src/app.blood")
+
+        let re = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "3",
+            name: "search_files",
+            args_json: "{\"query\":\"fn [a-z]+\\\\(\",\"is_regex\":true,\"file_pattern\":\"*.blood\"}",
+        })
+        assert re.ok
+        assert re.body.contains("src/app.blood:2:")
+
+        // Ambiguous edit without replace_all must be refused
+        let amb = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "4",
+            name: "edit_file",
+            args_json: "{\"path\":\"src/app.blood\",\"target\":\"alpha\",\"replacement\":\"gamma\"}",
+        })
+        assert !amb.ok
+        assert amb.summary.contains("ambiguous")
+
+        // Targeted unique edit produces inline diff
+        let ed = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "5",
+            name: "edit_file",
+            args_json: "{\"path\":\"src/app.blood\",\"target\":\"beta\",\"replacement\":\"delta\"}",
+        })
+        assert ed.ok
+        assert ed.body.contains("-fn beta()")
+        assert ed.body.contains("+fn delta()")
+
+        // @file mention expansion (including newlines, trailing sentence punctuation, and dedup)
+        let (expanded, n) = expand_at_file_mentions(".", "review @src/app.blood.\nAlso check @src/app.blood: please")
+        assert n == 1
+        assert expanded.contains("fn delta()")
+
+        // HTML readability strips <script>, <style>, and comments completely
+        let html_clean = html_to_readable_text("<html><head><style>body{color:red}</style><script>alert('secret')</script></head><body><!-- hidden --><h1>Hello &amp; Welcome</h1><p>It&#39;s&nbsp;clean.</p></body></html>")
+        assert !html_clean.contains("alert")
+        assert !html_clean.contains("color:red")
+        assert !html_clean.contains("hidden")
+        assert html_clean.contains("Hello & Welcome")
+        assert html_clean.contains("It's clean.")
+        assert is_likely_binary_name("crimson.exe")
+        assert !is_likely_binary_name("main.blood")
+
+        // Plan mode blocks delete; Build mode deletes
+        let del_plan = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "6",
+            name: "delete_file",
+            args_json: "{\"path\":\"src/app.blood\"}",
+        })
+        assert !del_plan.ok
+
+        // run_command uses bundled pure-Blood crsh shell and persists cwd across calls
+        let sh_cd = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "8",
+            name: "run_command",
+            args_json: "{\"command\":\"cd src && grep -c delta app.blood\"}",
+        })
+        assert sh_cd.ok
+        assert sh_cd.summary.contains("crsh")
+        assert sh_cd.body.trim() == "1"
+        assert sh.cwd == "src"
+
+        let sh_pwd = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "9",
+            name: "run_command",
+            args_json: "{\"command\":\"pwd\"}",
+        })
+        assert sh_pwd.ok
+        assert sh_pwd.body.trim() == "src"
+
+        let del_ok = execute_tool_with_shell(".", .Build, false, mut sh, ToolCall {
+            id: "7",
+            name: "delete_file",
+            args_json: "{\"path\":\"src/app.blood\"}",
+        })
+        assert del_ok.ok
+    }
+}
+
+test "workspace path containment blocks traversal and prefix confusion" {
+    provide { std.sys.MemFs } {
+        // Lexical traversal, absolute and drive-qualified paths are rejected.
+        assert resolve_workspace_path("ws", "../secret.txt") is .Err(_)
+        assert resolve_workspace_path("ws", "a/../../secret.txt") is .Err(_)
+        assert resolve_workspace_path("ws", "/etc/passwd") is .Err(_)
+        assert resolve_workspace_path("ws", "\\\\Windows\\system32") is .Err(_)
+        assert resolve_workspace_path("ws", "C:/Windows/x") is .Err(_)
+        assert resolve_workspace_path("ws", "C:\\Windows\\x") is .Err(_)
+
+        // In-root relative paths (including non-escaping `..`) are accepted.
+        assert resolve_workspace_path("ws", "src/app.blood") is .Ok(_)
+        assert resolve_workspace_path("ws", "./src/../src/app.blood") is .Ok(_)
+
+        // Prefix helper: exact root, children, trailing separator, look-alike siblings.
+        assert path_is_within_root("/srv/ws", "/srv/ws")
+        assert path_is_within_root("/srv/ws", "/srv/ws/src/a.blood")
+        assert path_is_within_root("/srv/ws/", "/srv/ws/src/a.blood")
+        assert !path_is_within_root("/srv/ws", "/srv/ws-evil/x")
+        assert !path_is_within_root("/srv/ws", "/srv/other")
+        assert path_is_within_root("C:\\ws", "C:\\ws\\src\\a.blood")
+        assert path_is_within_root("c:\\ws", "C:\\WS\\src\\a.blood")
+        assert !path_is_within_root("C:\\ws", "C:\\ws2\\x")
+    }
+}

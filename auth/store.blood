@@ -1,0 +1,389 @@
+namespace crimson
+
+/// How credentials are attached to outbound LLM HTTP requests.
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    ApiKey
+    OAuthBearer
+}
+
+pub fn auth_kind_to_str(k: AuthKind) -> str {
+    match k {
+        .ApiKey => "api_key"
+        .OAuthBearer => "oauth_bearer"
+    }
+}
+
+pub fn auth_kind_from_str(s: str) -> AuthKind {
+    if s == "oauth_bearer" { .OAuthBearer } else { .ApiKey }
+}
+
+/// Persisted OAuth / API-key credential profile stored in `.crimson/auth.json`.
+@derive(Eq)
+pub struct AuthProfile {
+    pub name: str = ""
+    pub provider: Provider = .OpenAiCompat
+    pub auth_kind: AuthKind = .OAuthBearer
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at_s: i64 = 0
+    pub token_url: str = ""
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub base_url: str = ""
+    pub model: str = ""
+    pub account_label: str = ""
+}
+
+/// OAuth 2.0 provider configuration (PKCE loopback or RFC 8628 Device Flow).
+@derive(Eq)
+pub struct OAuthProviderConfig {
+    pub name: str = ""
+    pub provider: Provider = .OpenAiCompat
+    pub is_openrouter: bool = false
+    pub auth_url: str = ""
+    pub token_url: str = ""
+    pub device_auth_url: str = ""
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub scope: str = ""
+    pub base_url: str = ""
+    pub model: str = ""
+}
+
+/// Progress update emitted during a background OAuth login flow.
+@derive(Eq)
+pub struct OAuthPromptInfo {
+    pub provider_name: str
+    pub auth_url: str
+    pub user_code: str
+    pub message: str
+}
+
+/// RFC 4648 Section 5 unpadded Base64url encoder (pure Blood).
+pub fn base64url_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i].to_u64()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { data[i + 1].to_u64() } else { 0u64 }
+        let b2 = if has2 { data[i + 2].to_u64() } else { 0u64 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+
+        out.push_byte(alpha.byte((triple >> 18) & 63))
+        out.push_byte(alpha.byte((triple >> 12) & 63))
+        if has1 {
+            out.push_byte(alpha.byte((triple >> 6) & 63))
+        }
+        if has2 {
+            out.push_byte(alpha.byte(triple & 63))
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+/// Computes RFC 7636 PKCE `S256` challenge: `BASE64URL(SHA256(verifier))`.
+pub fn pkce_challenge_s256(verifier: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(verifier)
+    let digest = std.crypto.sha256(b.view_of())
+    let d_buf = std.bytes.Bytes.with_capacity(32)
+    for i in 0..32u64 {
+        d_buf.push_byte(digest[i])
+    }
+    base64url_encode(d_buf.view_of())
+}
+
+/// Generates a cryptographically random URL-safe token via `std.sys.Random`.
+pub fn generate_random_token(num_bytes: u64) -> Result<str, str> needs { std.sys.Random } {
+    let bytes = try {
+        std.sys.Random.bytes(num_bytes)?
+    } catch {
+        err => return .Err("OS CSPRNG failed: $err")
+    }
+    .Ok(base64url_encode(bytes.view_of()))
+}
+
+/// Loads saved OAuth/API credentials from `auth_path` (default `.crimson/auth.json`).
+pub fn load_auth_store(auth_path: str) -> Vec<AuthProfile> needs { std.sys.Fs } {
+    let out: Vec<AuthProfile> = []
+    let text = std.sys.Fs.read_text(auth_path) ?? ""
+    if text.trim().is_empty() { return out }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(text)
+    let root = std.json.Cursor.new(buf.view_of())
+    let profs_opt = root.opt_field("profiles") ?? .None
+    let .Some(profs) = profs_opt else { return out }
+    let pcur = profs
+    while (pcur.next_elem() ?? .None) is .Some(item) {
+        let name = item.str_or("name", "") ?? ""
+        if name.is_empty() { continue }
+        let prov_s = item.str_or("provider", "openai-compat") ?? "openai-compat"
+        let prov = parse_provider(prov_s) ?? .OpenAiCompat
+        out.push(AuthProfile {
+            name,
+            provider: prov,
+            auth_kind: auth_kind_from_str(item.str_or("auth_kind", "oauth_bearer") ?? "oauth_bearer"),
+            access_token: item.str_or("access_token", "") ?? "",
+            refresh_token: item.str_or("refresh_token", "") ?? "",
+            expires_at_s: item.i64_or("expires_at_s", 0) ?? 0,
+            token_url: item.str_or("token_url", "") ?? "",
+            client_id: item.str_or("client_id", "") ?? "",
+            client_secret: item.str_or("client_secret", "") ?? "",
+            base_url: item.str_or("base_url", "") ?? "",
+            model: item.str_or("model", "") ?? "",
+            account_label: item.str_or("account_label", "") ?? "",
+        })
+    }
+    out
+}
+
+/// Saves OAuth/API credentials to `auth_path` (`.crimson/auth.json`).
+pub fn save_auth_store(auth_path: str, profiles: Vec<AuthProfile>) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(auth_path) ?? ""
+    if !parent.is_empty() && parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path, kind } => return .Err("Failed to create '$path': $kind")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"profiles\": [\n")
+    for i in 0..profiles.len() {
+        let p = profiles[i]
+        if i > 0 { out.push_str(",\n") }
+        out.push_str("    {\n")
+        out.push_str("      \"name\": "); std.json.push_str(mut out, p.name); out.push_str(",\n")
+        out.push_str("      \"provider\": "); std.json.push_str(mut out, provider_label(p.provider)); out.push_str(",\n")
+        out.push_str("      \"auth_kind\": "); std.json.push_str(mut out, auth_kind_to_str(p.auth_kind)); out.push_str(",\n")
+        out.push_str("      \"access_token\": "); std.json.push_str(mut out, p.access_token); out.push_str(",\n")
+        out.push_str("      \"refresh_token\": "); std.json.push_str(mut out, p.refresh_token); out.push_str(",\n")
+        out.push_str("      \"expires_at_s\": "); out.push_i64(p.expires_at_s); out.push_str(",\n")
+        out.push_str("      \"token_url\": "); std.json.push_str(mut out, p.token_url); out.push_str(",\n")
+        out.push_str("      \"client_id\": "); std.json.push_str(mut out, p.client_id); out.push_str(",\n")
+        out.push_str("      \"client_secret\": "); std.json.push_str(mut out, p.client_secret); out.push_str(",\n")
+        out.push_str("      \"base_url\": "); std.json.push_str(mut out, p.base_url); out.push_str(",\n")
+        out.push_str("      \"model\": "); std.json.push_str(mut out, p.model); out.push_str(",\n")
+        out.push_str("      \"account_label\": "); std.json.push_str(mut out, p.account_label); out.push_str("\n")
+        out.push_str("    }")
+    }
+    out.push_str("\n  ]\n}\n")
+    let text = out.to_str() ?? "{}"
+    try {
+        std.sys.write_text(auth_path, text)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed to write '$path': $kind")
+    }
+    .Ok(())
+}
+
+pub fn find_auth_profile(profiles: Vec<AuthProfile>, name: str) -> Option<AuthProfile> {
+    let target = std.text.ascii_lower_str(name.trim())
+    for p in profiles {
+        if std.text.ascii_lower_str(p.name) == target {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn upsert_auth_profile(mut profiles: Vec<AuthProfile>, move prof: AuthProfile) {
+    let key = std.text.ascii_lower_str(prof.name)
+    for i in 0..profiles.len() {
+        if std.text.ascii_lower_str(profiles[i].name) == key {
+            profiles[i] = prof
+            return
+        }
+    }
+    profiles.push(prof)
+}
+
+pub fn remove_auth_profile(mut profiles: Vec<AuthProfile>, name: str) -> bool {
+    let target = std.text.ascii_lower_str(name.trim())
+    let kept: Vec<AuthProfile> = []
+    let removed = false
+    for p in profiles {
+        if target == "all" || std.text.ascii_lower_str(p.name) == target {
+            removed = true
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    profiles = kept
+    removed
+}
+
+/// Formats a human-readable summary of all stored OAuth profiles.
+pub fn format_auth_status(profiles: Vec<AuthProfile>, now_s: i64) -> str {
+    if profiles.is_empty() {
+        return "No OAuth accounts signed in. Run '/login openrouter' (works out of the box), '/login google', or 'crimson auth login'."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Signed-in Crimson accounts:\n")
+    for p in profiles {
+        out.push_str("  • ")
+        out.push_str(p.name)
+        out.push_str(" [")
+        out.push_str(auth_kind_to_str(p.auth_kind))
+        out.push_str("]  model: ")
+        out.push_str(p.model)
+        if p.expires_at_s > 0 {
+            if p.expires_at_s > now_s {
+                let mins = (p.expires_at_s - now_s) / 60
+                out.push_str("  (expires in ")
+                out.push_i64(mins)
+                out.push_str("m")
+                if !p.refresh_token.is_empty() {
+                    out.push_str(", auto-refresh ready")
+                }
+                out.push_str(")")
+            } else {
+                out.push_str("  (expired")
+                if !p.refresh_token.is_empty() {
+                    out.push_str(" — will auto-refresh on next request")
+                }
+                out.push_str(")")
+            }
+        } else {
+            out.push_str("  (persistent key)")
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Lookup options for `resolve_oauth_provider`.
+pub struct OAuthLookup {
+    pub provider: str
+    pub clients_path: str
+    pub client_id: str = ""
+    pub client_secret: str = ""
+}
+
+/// Resolves an `OAuthProviderConfig` by name using built-in presets, `.crimson/oauth_clients.json`, and env vars.
+pub fn resolve_oauth_provider(req: OAuthLookup) -> Result<OAuthProviderConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let name = req.provider
+    let clients_path = req.clients_path
+    let cli_client_id = req.client_id
+    let cli_client_secret = req.client_secret
+    let key = std.text.ascii_lower_str(name.trim())
+
+    // 1. OpenRouter PKCE — works immediately with zero client_id/secret!
+    if key == "openrouter" || key.is_empty() {
+        return .Ok(OAuthProviderConfig {
+            name: "openrouter",
+            provider: .OpenAiCompat,
+            is_openrouter: true,
+            auth_url: "https://openrouter.ai/auth",
+            token_url: "https://openrouter.ai/api/v1/auth/keys",
+            base_url: "https://openrouter.ai/api/v1",
+            model: "anthropic/claude-sonnet-4",
+        })
+    }
+
+    // Load optional overrides from .crimson/oauth_clients.json
+    let file_cid: str = ""
+    let file_csec: str = ""
+    let file_auth_url: str = ""
+    let file_token_url: str = ""
+    let file_device_url: str = ""
+    let file_scope: str = ""
+    let file_base_url: str = ""
+    let file_model: str = ""
+    let raw_clients = std.sys.Fs.read_text(clients_path) ?? ""
+    if !raw_clients.trim().is_empty() {
+        let cb = std.bytes.Bytes.new()
+        cb.push_str(raw_clients)
+        let root = std.json.Cursor.new(cb.view_of())
+        let entry_opt = root.opt_field(key) ?? .None
+        if entry_opt is .Some(ec) {
+            file_cid = ec.str_or("client_id", "") ?? ""
+            file_csec = ec.str_or("client_secret", "") ?? ""
+            file_auth_url = ec.str_or("auth_url", "") ?? ""
+            file_token_url = ec.str_or("token_url", "") ?? ""
+            file_device_url = ec.str_or("device_auth_url", "") ?? ""
+            file_scope = ec.str_or("scope", "") ?? ""
+            file_base_url = ec.str_or("base_url", "") ?? ""
+            file_model = ec.str_or("model", "") ?? ""
+        }
+    }
+
+    // 2. Google Gemini OAuth 2.0 PKCE
+    if key == "google" || key == "gemini" {
+        let env_cid = std.sys.Env.var("CRIMSON_GOOGLE_CLIENT_ID") ?? (std.sys.Env.var("GOOGLE_OAUTH_CLIENT_ID") ?? "")
+        let env_csec = std.sys.Env.var("CRIMSON_GOOGLE_CLIENT_SECRET") ?? (std.sys.Env.var("GOOGLE_OAUTH_CLIENT_SECRET") ?? "")
+        let cid = if !cli_client_id.is_empty() { cli_client_id.clone() } else if !env_cid.is_empty() { env_cid } else { file_cid }
+        let csec = if !cli_client_secret.is_empty() { cli_client_secret.clone() } else if !env_csec.is_empty() { env_csec } else { file_csec }
+        if cid.is_empty() {
+            return .Err("Google OAuth requires a Desktop OAuth Client ID. Set CRIMSON_GOOGLE_CLIENT_ID (or pass --client-id <id>, or add \"google\": {\"client_id\": \"...\"} to .crimson/oauth_clients.json).")
+        }
+        return .Ok(OAuthProviderConfig {
+            name: "google",
+            provider: .Gemini,
+            is_openrouter: false,
+            auth_url: if file_auth_url.is_empty() { "https://accounts.google.com/o/oauth2/v2/auth" } else { file_auth_url },
+            token_url: if file_token_url.is_empty() { "https://oauth2.googleapis.com/token" } else { file_token_url },
+            device_auth_url: file_device_url,
+            client_id: cid,
+            client_secret: csec,
+            scope: if file_scope.is_empty() { "https://www.googleapis.com/auth/generative-language.retriever openid email" } else { file_scope },
+            base_url: if file_base_url.is_empty() { "https://generativelanguage.googleapis.com/v1beta" } else { file_base_url },
+            model: if file_model.is_empty() { "gemini-2.5-flash" } else { file_model },
+        })
+    }
+
+    // 3. Generic / Custom OAuth 2.0 PKCE or Device Flow (e.g. OpenAI-compat enterprise / OIDC)
+    let env_auth = std.sys.Env.var("CRIMSON_OAUTH_AUTH_URL") ?? ""
+    let env_tok = std.sys.Env.var("CRIMSON_OAUTH_TOKEN_URL") ?? ""
+    let env_dev = std.sys.Env.var("CRIMSON_OAUTH_DEVICE_URL") ?? ""
+    let env_cid = std.sys.Env.var("CRIMSON_OAUTH_CLIENT_ID") ?? ""
+    let env_csec = std.sys.Env.var("CRIMSON_OAUTH_CLIENT_SECRET") ?? ""
+    let env_scope = std.sys.Env.var("CRIMSON_OAUTH_SCOPE") ?? ""
+    let env_base = std.sys.Env.var("CRIMSON_BASE_URL") ?? ""
+    let env_model = std.sys.Env.var("CRIMSON_MODEL") ?? ""
+
+    let auth_u = if !file_auth_url.is_empty() { file_auth_url } else { env_auth }
+    let tok_u = if !file_token_url.is_empty() { file_token_url } else { env_tok }
+    let dev_u = if !file_device_url.is_empty() { file_device_url } else { env_dev }
+    let cid = if !cli_client_id.is_empty() { cli_client_id.clone() } else if !file_cid.is_empty() { file_cid } else { env_cid }
+    let csec = if !cli_client_secret.is_empty() { cli_client_secret.clone() } else if !file_csec.is_empty() { file_csec } else { env_csec }
+
+    if tok_u.is_empty() || cid.is_empty() || (auth_u.is_empty() && dev_u.is_empty()) {
+        return .Err("Unknown or unconfigured OAuth provider '$name'. Use 'openrouter' (works immediately), 'google' (with CRIMSON_GOOGLE_CLIENT_ID), or configure '$key' in .crimson/oauth_clients.json / CRIMSON_OAUTH_* env vars.")
+    }
+
+    .Ok(OAuthProviderConfig {
+        name: key,
+        provider: .OpenAiCompat,
+        is_openrouter: false,
+        auth_url: auth_u,
+        token_url: tok_u,
+        device_auth_url: dev_u,
+        client_id: cid,
+        client_secret: csec,
+        scope: if !file_scope.is_empty() { file_scope } else if !env_scope.is_empty() { env_scope } else { "openid profile" },
+        base_url: if !file_base_url.is_empty() { file_base_url } else if !env_base.is_empty() { env_base } else { "https://api.openai.com/v1" },
+        model: if !file_model.is_empty() { file_model } else if !env_model.is_empty() { env_model } else { "gpt-4o-mini" },
+    })
+}
+
+
+/// Applies an authenticated profile onto `cfg`.
+pub fn apply_auth_profile_to_config(mut cfg: Config, profile: AuthProfile) {
+    cfg.provider = profile.provider
+    cfg.auth_kind = profile.auth_kind
+    cfg.auth_profile = profile.name.clone()
+    cfg.api_key = profile.access_token.clone()
+    if !profile.base_url.is_empty() {
+        cfg.base_url = profile.base_url.clone()
+    }
+    if !profile.model.is_empty() {
+        cfg.model = profile.model.clone()
+    }
+}

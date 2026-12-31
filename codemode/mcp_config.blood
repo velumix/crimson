@@ -1,0 +1,499 @@
+namespace crimson
+
+/// One configured MCP server in `.crimson/mcp.json` (either `stdio` via `command`/`args` or HTTP via `url`).
+@derive(Eq)
+pub struct McpServerConfig {
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub env: Vec<ShellEnvVar> = []
+    pub headers: Vec<ShellEnvVar> = []
+    pub enabled: bool = true
+}
+
+/// One typed parameter discovered from an MCP tool's JSON Schema `inputSchema.properties`.
+@derive(Eq)
+pub struct McpToolParam {
+    pub name: str
+    pub param_type: str = "string"
+    pub description: str = ""
+    pub required: bool = false
+}
+
+/// One introspected MCP tool cached in `.crimson/codemode/catalog.json` for typed Blood SDK generation.
+@derive(Eq)
+pub struct McpToolDef {
+    pub server: str
+    pub name: str
+    pub description: str = ""
+    pub params: Vec<McpToolParam> = []
+}
+
+// ---------------------------------------------------------------------------
+// JSON String & Env Expansion Helpers
+// ---------------------------------------------------------------------------
+
+priv fn expand_config_env_refs(raw: str, base_env: Vec<ShellEnvVar>) -> str {
+    if !raw.contains(r#"${"#) { return raw.clone() }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(raw)
+    let d = bytes.view_of()
+    let n = d.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let is_win = std.os.target() is .Windows
+    let i: u64 = 0
+    while i < n {
+        if d[i] == '$' && i + 1 < n && d[i + 1] == '{' {
+            let j = i + 2
+            while j < n && d[j] != '}' { j += 1 }
+            if j < n && d[j] == '}' {
+                let kb = std.bytes.Bytes.new()
+                if j > i + 2 { kb.push_bytes(d[(i + 2)..j]) }
+                let key = kb.to_str() ?? ""
+                let klow = if is_win { std.text.ascii_lower_str(key) } else { "" }
+                let found = ""
+                for kv in base_env {
+                    let same = if is_win { std.text.ascii_lower_str(kv.key) == klow } else { kv.key == key }
+                    if same {
+                        found = kv.value.clone()
+                        break
+                    }
+                }
+                out.push_str(found)
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses `.crimson/mcp.json` (`{"mcpServers": { "name": { ... } }}`) into `Vec<McpServerConfig>`.
+pub fn load_mcp_config(path: str) -> Vec<McpServerConfig> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { return [] }
+    parse_mcp_config_json(text)
+}
+
+priv fn field_key_str(f: std.json.Field) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(f.key_raw)
+    b.to_str() ?? ""
+}
+
+/// Pure parser for standard `mcpServers` JSON format (shared by host loader and tests).
+pub fn parse_mcp_config_json(text: str) -> Vec<McpServerConfig> {
+    let out: Vec<McpServerConfig> = []
+    if text.trim().is_empty() { return out }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(text)
+    let root = std.json.Cursor.new(buf.view_of())
+    let servers_cur = match try root.field("mcpServers") {
+        .Ok(c) => c
+        .Err(_) => return out
+    }
+    while (servers_cur.next_field() ?? .None) is .Some(fld) {
+        let name = field_key_str(fld)
+        let entry = fld.value
+        let command = entry.str_or("command", "") ?? ""
+        let url = entry.str_or("url", "") ?? ""
+        let enabled = entry.bool_or("enabled", true) ?? true
+        let args: Vec<str> = []
+        if (try entry.field("args")) is .Ok(ac_in) {
+            let ac = ac_in
+            while (ac.next_elem() ?? .None) is .Some(a) {
+                let s = a.as_str() ?? ""
+                if !s.is_empty() { args.push(s) }
+            }
+        }
+        let env: Vec<ShellEnvVar> = []
+        if (try entry.field("env")) is .Ok(ec_in) {
+            let ec = ec_in
+            while (ec.next_field() ?? .None) is .Some(ef) {
+                let ek = field_key_str(ef)
+                let val = ef.value.as_str() ?? ""
+                env.push(ShellEnvVar { key: ek, value: val })
+            }
+        }
+        let headers: Vec<ShellEnvVar> = []
+        if (try entry.field("headers")) is .Ok(hc_in) {
+            let hc = hc_in
+            while (hc.next_field() ?? .None) is .Some(hf) {
+                let hk = field_key_str(hf)
+                let val = hf.value.as_str() ?? ""
+                headers.push(ShellEnvVar { key: hk, value: val })
+            }
+        }
+        if !name.is_empty() && (!command.is_empty() || !url.is_empty()) {
+            out.push(McpServerConfig { name, command, args, url, env, headers, enabled })
+        }
+    }
+    out
+}
+
+/// Serializes `servers` to clean formatted `.crimson/mcp.json`.
+pub fn save_mcp_config(path: str, servers: Vec<McpServerConfig>) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() && parent != "." && parent != path {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path: p, kind } => return .Err("Failed to create '$p': $kind")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"mcpServers\": {\n")
+    for i in 0..servers.len() {
+        if i > 0 { out.push_str(",\n") }
+        let s = servers[i]
+        out.push_str("    ")
+        std.json.push_str(mut out, s.name)
+        out.push_str(": {\n")
+        let first = true
+        if !s.command.is_empty() {
+            out.push_str("      \"command\": ")
+            std.json.push_str(mut out, s.command)
+            first = false
+        }
+        if !s.args.is_empty() {
+            if !first { out.push_str(",\n") }
+            out.push_str("      \"args\": [")
+            for ai in 0..s.args.len() {
+                if ai > 0 { out.push_str(", ") }
+                std.json.push_str(mut out, s.args[ai])
+            }
+            out.push_byte(']')
+            first = false
+        }
+        if !s.url.is_empty() {
+            if !first { out.push_str(",\n") }
+            out.push_str("      \"url\": ")
+            std.json.push_str(mut out, s.url)
+            first = false
+        }
+        if !s.env.is_empty() {
+            if !first { out.push_str(",\n") }
+            out.push_str("      \"env\": {")
+            for ei in 0..s.env.len() {
+                if ei > 0 { out.push_str(", ") }
+                std.json.push_str(mut out, s.env[ei].key)
+                out.push_str(": ")
+                std.json.push_str(mut out, s.env[ei].value)
+            }
+            out.push_byte('}')
+            first = false
+        }
+        if !s.headers.is_empty() {
+            if !first { out.push_str(",\n") }
+            out.push_str("      \"headers\": {")
+            for hi in 0..s.headers.len() {
+                if hi > 0 { out.push_str(", ") }
+                std.json.push_str(mut out, s.headers[hi].key)
+                out.push_str(": ")
+                std.json.push_str(mut out, s.headers[hi].value)
+            }
+            out.push_byte('}')
+            first = false
+        }
+        if !s.enabled {
+            if !first { out.push_str(",\n") }
+            out.push_str("      \"enabled\": false")
+        }
+        out.push_str("\n    }")
+    }
+    out.push_str("\n  }\n}\n")
+    try {
+        std.sys.write_text(path, out.to_str() ?? "{}")?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err("Failed to write '$p': $kind")
+    }
+    .Ok(())
+}
+
+/// Adds or replaces an MCP server entry in `servers`.
+pub fn upsert_mcp_server(mut servers: Vec<McpServerConfig>, move entry: McpServerConfig) {
+    let low = std.text.ascii_lower_str(entry.name)
+    for i in 0..servers.len() {
+        if std.text.ascii_lower_str(servers[i].name) == low {
+            servers[i] = entry
+            return
+        }
+    }
+    servers.push(entry)
+}
+
+/// Removes an MCP server entry by name (case-insensitive). Returns `true` if removed.
+pub fn remove_mcp_server(mut servers: Vec<McpServerConfig>, name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    let kept: Vec<McpServerConfig> = []
+    let removed = false
+    for s in servers {
+        if std.text.ascii_lower_str(s.name) == low {
+            removed = true
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    servers = kept
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Cached MCP Tool Catalog (`.crimson/codemode/catalog.json`)
+// ---------------------------------------------------------------------------
+
+pub fn load_mcp_catalog(path: str) -> Vec<McpToolDef> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { return [] }
+    let out: Vec<McpToolDef> = []
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(text)
+    let root = std.json.Cursor.new(buf.view_of())
+    let tools_cur = match try root.field("tools") {
+        .Ok(c) => c
+        .Err(_) => return out
+    }
+    while (tools_cur.next_elem() ?? .None) is .Some(tc) {
+        let server = tc.str_or("server", "") ?? ""
+        let name = tc.str_or("name", "") ?? ""
+        let description = tc.str_or("description", "") ?? ""
+        let params: Vec<McpToolParam> = []
+        if (try tc.field("params")) is .Ok(pc_in) {
+            let pc = pc_in
+            while (pc.next_elem() ?? .None) is .Some(p) {
+                let pname = p.str_or("name", "") ?? ""
+                let ptype = p.str_or("type", "string") ?? "string"
+                let pdesc = p.str_or("description", "") ?? ""
+                let req = p.bool_or("required", false) ?? false
+                if !pname.is_empty() {
+                    params.push(McpToolParam { name: pname, param_type: ptype, description: pdesc, required: req })
+                }
+            }
+        }
+        if !server.is_empty() && !name.is_empty() {
+            out.push(McpToolDef { server, name, description, params })
+        }
+    }
+    out
+}
+
+pub fn save_mcp_catalog(path: str, tools: Vec<McpToolDef>) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() && parent != "." && parent != path {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path: p, kind } => return .Err("Failed to create '$p': $kind")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tools\":[")
+    for i in 0..tools.len() {
+        if i > 0 { out.push_byte(',') }
+        let t = tools[i]
+        out.push_str("{\"server\":")
+        std.json.push_str(mut out, t.server)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, t.name)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, t.description)
+        out.push_str(",\"params\":[")
+        for pi in 0..t.params.len() {
+            if pi > 0 { out.push_byte(',') }
+            let p = t.params[pi]
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, p.name)
+            out.push_str(",\"type\":")
+            std.json.push_str(mut out, p.param_type)
+            out.push_str(",\"description\":")
+            std.json.push_str(mut out, p.description)
+            out.push_str(",\"required\":")
+            out.push_str(if p.required { "true" } else { "false" })
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}\n")
+    try {
+        std.sys.write_text(path, out.to_str() ?? "{}")?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err("Failed to write '$p': $kind")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 Message Builders & Response Parsers
+// ---------------------------------------------------------------------------
+
+priv fn mcp_build_initialize_req(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"crimson\",\"version\":\"0.3.0\"}}}"
+}
+
+priv fn mcp_build_initialized_notif() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+priv fn mcp_build_tools_list_req(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/list\",\"params\":{}}"
+}
+
+priv fn mcp_build_tools_call_req(id: u64, tool_name: str, args_json: str) -> str {
+    let clean_args = args_json.trim()
+    let obj_args = if clean_args.starts_with("{") && clean_args.ends_with("}") { clean_args } else { "{}" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"tools/call\",\"params\":{\"name\":")
+    std.json.push_str(mut out, tool_name)
+    out.push_str(",\"arguments\":")
+    out.push_str(obj_args)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+/// Extracts JSON-RPC messages from raw stdio/SSE output (supports newline-delimited JSON,
+/// `Content-Length:` framed bodies, and SSE `data: {...}` lines) and finds the response matching `target_id`.
+pub fn extract_jsonrpc_response_by_id(raw: str, target_id: u64) -> Option<str> {
+    let lines = raw.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let candidate = if t.starts_with("data:") {
+            let rest: view str = t[5..]
+            rest.to_owned().trim()
+        } else {
+            t
+        }
+        if !candidate.starts_with("{") { continue }
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(candidate)
+        let cur = std.json.Cursor.new(buf.view_of())
+        let id = cur.u64_or("id", 0) ?? 0
+        if id == target_id && (try cur.raw()) is .Ok(_) {
+            return .Some(candidate)
+        }
+    }
+    // Fallback: whole payload is a single JSON object (e.g. pretty-printed HTTP JSON-RPC)
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(trimmed)
+        let cur = std.json.Cursor.new(buf.view_of())
+        let id = cur.u64_or("id", 0) ?? 0
+        if id == target_id && (try cur.raw()) is .Ok(_) {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Parses a `tools/list` JSON-RPC response into typed `Vec<McpToolDef>`.
+pub fn parse_mcp_tools_list_response(server_name: str, resp_json: str) -> Result<Vec<McpToolDef>, str> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(resp_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    if (try root.field("error")) is .Ok(ec) {
+        let msg = ec.str_or("message", "MCP error") ?? "MCP error"
+        return .Err(msg)
+    }
+    let res = match try root.field("result") {
+        .Ok(c) => c
+        .Err(_) => return .Err("Missing 'result' in MCP tools/list response")
+    }
+    let tools_cur = match try res.field("tools") {
+        .Ok(c) => c
+        .Err(_) => return .Ok([])
+    }
+    let out: Vec<McpToolDef> = []
+    while (tools_cur.next_elem() ?? .None) is .Some(tc) {
+        let name = tc.str_or("name", "") ?? ""
+        if name.is_empty() { continue }
+        let description = tc.str_or("description", "") ?? ""
+        let req_names: Vec<str> = []
+        let params: Vec<McpToolParam> = []
+
+        if (try tc.field("inputSchema")) is .Ok(sc) {
+            if (try sc.field("required")) is .Ok(rc_in) {
+                let rc = rc_in
+                while (rc.next_elem() ?? .None) is .Some(rn) {
+                    let s = rn.as_str() ?? ""
+                    if !s.is_empty() { req_names.push(s) }
+                }
+            }
+            if (try sc.field("properties")) is .Ok(pc_in) {
+                let pc = pc_in
+                while (pc.next_field() ?? .None) is .Some(pf) {
+                    let pname = field_key_str(pf)
+                    let pspec = pf.value
+                    let ptype = pspec.str_or("type", "string") ?? "string"
+                    let pdesc = pspec.str_or("description", "") ?? ""
+                    let is_req = for r in req_names {
+                        if r == pname { break true }
+                    } else {
+                        false
+                    }
+                    params.push(McpToolParam {
+                        name: pname,
+                        param_type: ptype,
+                        description: pdesc,
+                        required: is_req,
+                    })
+                }
+            }
+        }
+        out.push(McpToolDef {
+            server: server_name.clone(),
+            name,
+            description,
+            params,
+        })
+    }
+    .Ok(out)
+}
+
+/// Parses a `tools/call` JSON-RPC response into `(ok, readable_body)`.
+pub fn parse_mcp_tools_call_response(resp_json: str) -> (bool, str) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(resp_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    if (try root.field("error")) is .Ok(ec) {
+        let msg = ec.str_or("message", "MCP call error") ?? "MCP call error"
+        return (false, msg)
+    }
+    let res = match try root.field("result") {
+        .Ok(c) => c
+        .Err(_) => return (false, "Missing 'result' in MCP tools/call response")
+    }
+    let is_err = res.bool_or("isError", false) ?? false
+    let out = std.bytes.Bytes.new()
+    if (try res.field("content")) is .Ok(cc_in) {
+        let cc = cc_in
+        let idx: u64 = 0
+        while (cc.next_elem() ?? .None) is .Some(item) {
+            let text = item.str_or("text", "") ?? ""
+            if !text.is_empty() {
+                if idx > 0 { out.push_byte('\n') }
+                out.push_str(text)
+                idx += 1
+            } else {
+                let uri = item.str_or("uri", "") ?? ""
+                let mime = item.str_or("mimeType", "") ?? ""
+                if !uri.is_empty() || !mime.is_empty() {
+                    if idx > 0 { out.push_byte('\n') }
+                    out.push_str("[resource $mime $uri]")
+                    idx += 1
+                }
+            }
+        }
+    }
+    let body = out.to_str() ?? ""
+    if body.is_empty() {
+        (!is_err, resp_json.clone())
+    } else {
+        (!is_err, body)
+    }
+}

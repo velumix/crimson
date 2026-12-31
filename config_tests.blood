@@ -1,0 +1,94 @@
+namespace crimson
+
+test "provider presets cli flags onboarding and config persistence work" {
+    provide { std.sys.MemFs } {
+        let fresh = Config {}
+        // Fresh launch opens onboarding wizard instead of hijacking browser OAuth
+        assert should_show_onboarding(fresh)
+        assert should_auto_oauth(fresh) == .None
+
+        let oc_cfg = Config {}
+        assert apply_provider_preset(mut oc_cfg, "opencode")
+        assert oc_cfg.provider == .CliOpenCode
+        assert !should_show_onboarding(oc_cfg)
+        assert should_auto_oauth(oc_cfg) == .None
+
+        let agy_cfg = Config {}
+        assert apply_provider_preset(mut agy_cfg, "agy")
+        assert agy_cfg.provider == .CliAntigravity
+
+        let muse_cfg = Config {}
+        assert apply_provider_preset(mut muse_cfg, "muse")
+        assert muse_cfg.provider == .CliMuse
+
+        let codex_cfg = Config {}
+        assert apply_provider_preset(mut codex_cfg, "codex")
+        assert codex_cfg.provider == .CliChatGpt
+
+        let local_cfg = Config {}
+        let _ = apply_provider_preset(mut local_cfg, "ollama")
+        assert !should_show_onboarding(local_cfg)
+        assert should_auto_oauth(local_cfg) == .None
+
+        let no_auto = Config {}
+        let _ = apply_cli_args(mut no_auto, ["--skip-setup"])
+        assert !should_show_onboarding(no_auto)
+        assert should_auto_oauth(no_auto) == .None
+
+        let cfg = Config { onboarded: true, enabled_clis: ["opencode", "antigravity", "muse", "chatgpt"] }
+        assert apply_provider_preset(mut cfg, "gemini")
+        assert cfg.provider == .Gemini
+        assert cfg.model == "gemini-2.5-flash"
+        assert should_auto_oauth(cfg) == .Some("google")
+
+        let action = apply_cli_args(mut cfg, ["--model", "gemini-2.5-pro", "--plan", "--ask", "--workspace", "src"])
+        assert action == .RunDesktop
+        let tui_action = apply_cli_args(mut cfg, ["--tui"])
+        assert tui_action == .RunTui
+        let setup_act = apply_cli_args(mut cfg, ["setup", "--quick"])
+        assert setup_act == .SetupCli { args: ["--quick"] }
+        let cli_act = apply_cli_args(mut cfg, ["cli", "list"])
+        assert cli_act == .CliTools { args: ["list"] }
+
+        assert cfg.model == "gemini-2.5-pro"
+        assert cfg.mode == .Plan
+        assert !cfg.auto_approve
+        assert cfg.workspace == "src"
+
+        let saved = save_config_file(cfg)
+        assert saved is .Ok(_)
+
+        let loaded = Config {}
+        load_saved_config(mut loaded)
+        assert loaded.provider == .Gemini
+        assert loaded.provider_explicit
+        assert loaded.model == "gemini-2.5-pro"
+        assert loaded.mode == .Plan
+        assert !loaded.auto_approve
+        assert loaded.onboarded
+        assert loaded.enabled_clis.len() == 4
+    }
+}
+
+test "resolve_credentials keeps explicit local ollama intact when saved oauth exists" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let profiles: Vec<AuthProfile> = [
+            AuthProfile {
+                name: "openrouter",
+                provider: .OpenAiCompat,
+                auth_kind: .ApiKey,
+                access_token: "sk-or-saved",
+                base_url: "https://openrouter.ai/api/v1",
+                model: "anthropic/claude-sonnet-4",
+            },
+        ]
+        assert save_auth_store(".crimson/auth.json", profiles) is .Ok(_)
+
+        let ollama = Config {}
+        assert apply_provider_preset(mut ollama, "ollama")
+        resolve_credentials(mut ollama)
+        assert ollama.provider == .OpenAiCompat
+        assert ollama.base_url == "http://localhost:11434/v1"
+        assert ollama.auth_profile.is_empty()
+    }
+}

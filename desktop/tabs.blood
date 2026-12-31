@@ -1,0 +1,356 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Spawning & closing tabs (zero PowerShell / zero wt.exe)
+// ---------------------------------------------------------------------------
+
+priv fn spawn_desktop_tab(
+    mut s: DesktopState,
+    mut sessions: Vec<Option<ui.terminal.LocalSession>>,
+    kind: DesktopTabKind,
+    now_ns: u64,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let split = split_is_active(s)
+    let (pw, ph) = pane_viewport_dims(s, split)
+    let grid = s.metrics.grid_for(pw, ph)
+
+    let pane = ui.terminal.PaneState.new(grid.rows, grid.cols, ui.terminal.ThemeKind.Dark)
+    pane.set_metrics(s.metrics, s.font_size)
+    let init_actions: Vec<ui.terminal.PaneAction> = []
+    pane.handle_input(ui.terminal.PaneInput.Resize { width_pt: pw, height_pt: ph }, now_ns, mut init_actions)
+    pane.handle_input(ui.terminal.PaneInput.Focus(true), now_ns, mut init_actions)
+
+    let spawn_args: Vec<str> = match kind {
+        .Agent => {
+            let a: Vec<str> = ["--tui", "--desktop-hosted"]
+            for x in s.tui_args { a.push(x.clone()) }
+            a
+        }
+        .Shell => s.shell_args.clone()
+        .Linux => s.wsl_args.clone()
+    }
+
+    let program = if kind == .Linux { s.wsl_exe.clone() } else { s.self_exe.clone() }
+    let sess_opt: Option<ui.terminal.LocalSession> = try {
+        .Some(ui.terminal.LocalSession.spawn(program, spawn_args.view_of(), s.workspace, grid)?)
+    } catch {
+        std.sys.IoError { path, kind: io_kind } => {
+            let msg = "\x1b[1;31mFailed to spawn '$path': $io_kind\x1b[0m\r\n"
+            let mb = std.bytes.Bytes.new()
+            mb.push_str(msg)
+            let err_act: Vec<ui.terminal.PaneAction> = []
+            pane.feed(mb.view_of(), now_ns, mut err_act)
+            .None
+        }
+    }
+
+    let title = match kind {
+        .Agent => "Agent"
+        .Shell => "❯ crsh"
+        .Linux => "❯ Linux"
+    }
+    let tid = s.next_tab_id
+    s.next_tab_id += 1
+    let ok = sess_opt is .Some(_)
+
+    s.tabs.push(DesktopTab {
+        id: tid,
+        kind,
+        title,
+        pane: move pane,
+        tracker: ui.terminal.InputTracker.new(),
+        exited: !ok && kind != .Linux,
+        last_active_ns: now_ns,
+    })
+    sessions.push(move sess_opt)
+    s.active_idx = s.tabs.len() - 1
+    s.tab_flash = 1.0
+    s.chrome_dirty = true
+    sync_split_indices(mut s)
+    sync_pane_dim_alphas(mut s)
+    ok
+}
+
+priv fn close_desktop_tab(
+    mut s: DesktopState,
+    mut sessions: Vec<Option<ui.terminal.LocalSession>>,
+    idx: u64,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if idx >= s.tabs.len() { return }
+    s.tabs[idx].pane.release_gpu_media(mut sh)
+
+    let remaining_tabs: Vec<DesktopTab> = []
+    let old_tabs = std.mem.replace(mut s.tabs, [])
+    let ti: u64 = 0
+    for tab in move old_tabs {
+        if ti != idx {
+            remaining_tabs.push(move tab)
+        }
+        ti += 1
+    }
+    s.tabs = move remaining_tabs
+
+    let remaining_sess: Vec<Option<ui.terminal.LocalSession>> = []
+    let old_sess = std.mem.replace(mut sessions, [])
+    let si: u64 = 0
+    for s_opt in move old_sess {
+        if si == idx {
+            close_opt_session(move s_opt)
+        } else {
+            remaining_sess.push(move s_opt)
+        }
+        si += 1
+    }
+    let discarded = std.mem.replace(mut sessions, move remaining_sess)
+    for ghost in move discarded {
+        close_opt_session(move ghost)
+    }
+
+    if s.tabs.is_empty() {
+        s.should_quit = true
+        return
+    }
+    if idx < s.active_idx { s.active_idx -= 1 }
+    if s.split_left_idx > idx { s.split_left_idx -= 1 }
+    if s.split_right_idx > idx { s.split_right_idx -= 1 }
+    if s.active_idx >= s.tabs.len() {
+        s.active_idx = s.tabs.len() - 1
+    }
+    sync_split_indices(mut s)
+    sync_pane_dim_alphas(mut s)
+    s.chrome_dirty = true
+}
+
+priv fn close_all_desktop_tabs(
+    mut s: DesktopState,
+    move sessions: Vec<Option<ui.terminal.LocalSession>>,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    for i in 0..s.tabs.len() {
+        s.tabs[i].pane.release_gpu_media(mut sh)
+    }
+    s.tabs = []
+    for s_opt in move sessions {
+        close_opt_session(move s_opt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound PaneAction dispatch (PTY writes, resize, clipboard, paste, links)
+// ---------------------------------------------------------------------------
+
+priv fn drain_pane_actions(
+    mut tab: DesktopTab,
+    mut sessions: Vec<Option<ui.terminal.LocalSession>>,
+    idx: u64,
+    move actions: Vec<ui.terminal.PaneAction>,
+    now_ns: u64,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process } {
+    for act in move actions {
+        match move act {
+            .SendBytes(bytes) => {
+                let dead = tab.exited
+                session_send_bytes(mut sessions, idx, bytes.view_of(), mut dead)
+                tab.exited = dead
+            }
+            .ResizePty { size, pixels } => {
+                let dead = tab.exited
+                session_resize(sessions, idx, size, pixels, mut dead)
+                tab.exited = dead
+            }
+            .CopyText(text) => {
+                let _ = sh.clipboard_write(text)
+            }
+            .RequestPaste => {
+                if sh.clipboard_read() is .Some(clip) {
+                    if !clip.is_empty() {
+                        let paste_acts: Vec<ui.terminal.PaneAction> = []
+                        tab.pane.handle_input(ui.terminal.PaneInput.Paste(clip), now_ns, mut paste_acts)
+                        for pa in move paste_acts {
+                            if move pa is .SendBytes(b) {
+                                let dead = tab.exited
+                                session_send_bytes(mut sessions, idx, b.view_of(), mut dead)
+                                tab.exited = dead
+                            }
+                        }
+                    }
+                }
+            }
+            .OpenLink(target) => {
+                match target {
+                    .Url(url) => { let _ = open_system_browser(url) }
+                    .File { .. } => ()
+                }
+            }
+            .TitleChanged(new_title) => {
+                let trimmed = new_title.trim()
+                let low = std.text.ascii_lower_str(trimmed)
+                // Ignore raw Windows ConPTY startup executable path titles and redundant "crimson" titles
+                let is_redundant_exe = trimmed.is_empty()
+                    || low.ends_with(".exe")
+                    || trimmed.contains(":\\")
+                    || low == "crimson"
+                    || low == "crsh"
+                    || low == "crsh: crimson"
+                if !is_redundant_exe {
+                    match tab.kind {
+                        .Agent => {
+                            tab.title = trimmed.clone()
+                        }
+                        .Shell => {
+                            let clean = if low.starts_with("crsh:") && trimmed.len() > 5u64 {
+                                trimmed[5u64..trimmed.len()].trim()
+                            } else {
+                                trimmed
+                            }
+                            let clean_low = std.text.ascii_lower_str(clean)
+                            if clean.is_empty() || clean_low == "crimson" || clean_low == "crsh" {
+                                tab.title = "❯ crsh"
+                            } else {
+                                tab.title = "❯ ${clean}"
+                            }
+                        }
+                        .Linux => {
+                            tab.title = "❯ ${trimmed}"
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native GPU UI rendering (Top Tab Bar + Single/Split Terminal Panes)
+// ---------------------------------------------------------------------------
+
+priv fn estimate_chrome_bounds(s: DesktopState) -> (f32, f32) {
+    // Left interactive zone: pad + logo + brand + divider + tabs
+    let left_w: f32 = if s.shell_only_binary { 112.0 } else { 134.0 }
+    let (_, count, width) = tab_layout(s)
+    left_w += count.to_f32() * (width + 8.0)
+    if count < s.tabs.len() { left_w += 55.0 }
+    left_w += 10.0
+
+    // Right interactive zone: toolbar buttons + window caption buttons
+    let right_w: f32 = 16.0
+    if s.tabs.len() >= 2 { right_w += 84.0 }
+    right_w += 64.0 // + crsh
+    if !s.wsl_exe.is_empty() { right_w += 72.0 }
+    if !s.shell_only_binary { right_w += 76.0 }
+    if s.win_w >= 990.0 { right_w += 68.0 }
+    if s.native_chrome {
+        right_w += 140.0 // divider + min/max/close window controls
+    } else {
+        right_w += 38.0
+    }
+    (left_w, right_w)
+}
+
+// ---------------------------------------------------------------------------
+// IME text helper + HostEvent pane coordinate translation
+// ---------------------------------------------------------------------------
+
+priv fn fetch_ime_text(sh: ui.Window, ev: ui.engine.HostEvent) -> str needs { ui.WindowHost } {
+    if ev.kind != ui.engine.EV_PREEDIT && ev.kind != ui.engine.EV_COMMIT {
+        return ""
+    }
+    let tmp = std.buf.filled<u8>(512u64, 0u8)
+    let n = if ev.kind == ui.engine.EV_PREEDIT {
+        sh.ime_preedit(mut std.buf.slice_mut<u8>(mut tmp, 0u64, 512u64))
+    } else {
+        sh.ime_commit(mut std.buf.slice_mut<u8>(mut tmp, 0u64, 512u64))
+    }
+    if n == 0u64 { return "" }
+    let capped = if n > 512u64 { 512u64 } else { n }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.buf.slice<u8>(tmp, 0u64, capped))
+    b.to_str() ?? ""
+}
+
+priv fn active_pane_x_offset(s: DesktopState, pane_idx: u64) -> f32 {
+    if split_is_active(s) && pane_idx == s.split_right_idx {
+        (s.win_w - DT_SPLIT_DIV_W) * 0.5 + DT_SPLIT_DIV_W
+    } else {
+        0.0
+    }
+}
+
+priv fn target_pane_for_pointer(s: DesktopState, x_pt: f32) -> u64 {
+    if split_is_active(s) {
+        let mid = (s.win_w - DT_SPLIT_DIV_W) * 0.5
+        if x_pt >= mid { s.split_right_idx } else { s.split_left_idx }
+    } else {
+        s.active_idx
+    }
+}
+
+priv fn try_handle_chrome_shortcut(mut s: DesktopState, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != ui.engine.EV_KEY { return false }
+    let is_ctrl = (ev.mods & 8u32) != 0u32 || (ev.mods & 1u32) != 0u32
+    let is_shift = (ev.mods & 2u32) != 0u32
+    if !is_ctrl { return false }
+
+    // Ctrl+Tab / Ctrl+Shift+Tab -> switch tabs
+    if ev.a == ui.engine.HOST_KEY_TAB && s.tabs.len() >= 2 {
+        cycle_desktop_tab(mut s, is_shift)
+        return true
+    }
+
+    // Ctrl+= / Ctrl+- / Ctrl+0 -> zoom font
+    if !is_shift && (ev.a == 61i32 || ev.a == 43i32) {
+        s.pending_zoom_delta = 1.0
+        return true
+    }
+    if !is_shift && ev.a == 45i32 {
+        s.pending_zoom_delta = -1.0
+        return true
+    }
+    if !is_shift && ev.a == 48i32 {
+        s.font_size = DT_DEFAULT_FONT_PT
+        s.pending_resize_all = true
+        return true
+    }
+
+    if !is_shift { return false }
+
+    if (ev.a == 66i32 || ev.a == 98i32) && s.shader_ready {
+        cycle_retro_mode(mut s)
+        return true
+    }
+    // Ctrl+Shift+T -> new crsh tab
+    if ev.a == 84i32 || ev.a == 116i32 {
+        s.pending_tab = .Some(.Shell)
+        return true
+    }
+    // Ctrl+Shift+L -> default Linux shell in the workspace
+    if (ev.a == 76i32 || ev.a == 108i32) && !s.wsl_exe.is_empty() {
+        s.pending_tab = .Some(.Linux)
+        return true
+    }
+    // Ctrl+Shift+N -> new Crimson agent tab
+    if (ev.a == 78i32 || ev.a == 110i32) && !s.shell_only_binary {
+        s.pending_tab = .Some(.Agent)
+        return true
+    }
+    // Ctrl+Shift+W -> close active tab
+    if ev.a == 87i32 || ev.a == 119i32 {
+        s.pending_close_idx = .Some(s.active_idx)
+        return true
+    }
+    // Ctrl+Shift+\ -> toggle Split View
+    if ev.a == 92i32 || ev.a == 124i32 {
+        if s.tabs.len() >= 2 {
+            s.split_view = !s.split_view
+            sync_split_indices(mut s)
+            sync_pane_dim_alphas(mut s)
+            s.pending_resize_all = true
+            s.chrome_dirty = true
+        }
+        return true
+    }
+    false
+}

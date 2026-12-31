@@ -53,7 +53,8 @@ static float g_left_w_pt = 320.0f;
 static float g_right_w_pt = 360.0f;
 static HICON g_icon_big = NULL;
 static HICON g_icon_small = NULL;
-static int g_owns_icons = 0;
+static int g_owns_big = 0;
+static int g_owns_small = 0;
 static uint32_t g_is_shell = 0u;
 static int g_tray_added = 0;
 static int g_allow_close = 0;
@@ -133,22 +134,42 @@ static HICON create_hicon_from_rgba(const unsigned char *rgba, int dim) {
     return hIcon;
 }
 
+static void release_owned_icons(void) {
+    if (g_owns_big && g_icon_big) {
+        DestroyIcon(g_icon_big);
+    }
+    if (g_owns_small && g_icon_small && g_icon_small != g_icon_big) {
+        DestroyIcon(g_icon_small);
+    }
+    g_owns_big = 0;
+    g_owns_small = 0;
+    g_icon_big = NULL;
+    g_icon_small = NULL;
+}
+
 static void apply_window_icons(HWND hwnd, uint32_t is_shell) {
+    release_owned_icons();
+
     HMODULE self = GetModuleHandleW(NULL);
     HICON big_ic = (HICON)LoadImageW(
         self, MAKEINTRESOURCEW(1), IMAGE_ICON,
-        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED);
     HICON small_ic = (HICON)LoadImageW(
         self, MAKEINTRESOURCEW(1), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED);
 
     if (!big_ic || !small_ic) {
         const unsigned char *src = is_shell ? CRSH_LOGO_RGBA : CRIMSON_LOGO_RGBA;
         HICON fallback = create_hicon_from_rgba(src, CRIMSON_LOGO_DIM);
         if (fallback) {
-            if (!big_ic) big_ic = fallback;
-            if (!small_ic) small_ic = fallback;
-            g_owns_icons = 1;
+            if (!big_ic) {
+                big_ic = fallback;
+                g_owns_big = 1;
+            }
+            if (!small_ic) {
+                small_ic = fallback;
+                g_owns_small = 1;
+            }
         }
     }
 
@@ -178,7 +199,9 @@ static void add_tray_icon(HWND hwnd) {
         ? L"crsh \u2014 Crimson Shell"
         : L"Crimson \u2014 GPU Terminal & AI Agent";
     wcsncpy_s(nid.szTip, sizeof(nid.szTip) / sizeof(nid.szTip[0]), tip, _TRUNCATE);
-    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+    if (g_tray_added) {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    } else if (Shell_NotifyIconW(NIM_ADD, &nid)) {
         g_tray_added = 1;
     }
 }
@@ -400,14 +423,24 @@ static LRESULT CALLBACK crimson_chrome_proc(
             if (on_bottom) return HTBOTTOM;
         }
 
-        int cap_h = (int)(g_caption_h_pt * scale + 0.5f);
-        if (rel_y >= 0 && rel_y < cap_h) {
-            int left_px  = (int)(g_left_w_pt * scale + 0.5f);
-            int right_px = (int)(g_right_w_pt * scale + 0.5f);
-            if (rel_x >= left_px && rel_x < (win_w - right_px)) {
-                return HTCAPTION;
+        /* Use client coordinates for caption hit-testing so maximized windows
+         * (where GetWindowRect includes the off-screen OS resize border) align
+         * pixel-for-pixel with the rendered top tab bar. */
+        POINT cli_pt;
+        cli_pt.x = px;
+        cli_pt.y = py;
+        RECT cli_rc;
+        if (ScreenToClient(hwnd, &cli_pt) && GetClientRect(hwnd, &cli_rc)) {
+            int cli_w = cli_rc.right - cli_rc.left;
+            int cap_h = (int)(g_caption_h_pt * scale + 0.5f);
+            if (cli_pt.y >= 0 && cli_pt.y < cap_h) {
+                int left_px  = (int)(g_left_w_pt * scale + 0.5f);
+                int right_px = (int)(g_right_w_pt * scale + 0.5f);
+                if (cli_pt.x >= left_px && cli_pt.x < (cli_w - right_px)) {
+                    return HTCAPTION;
+                }
+                return HTCLIENT;
             }
-            return HTCLIENT;
         }
         break;
     }
@@ -418,13 +451,7 @@ static LRESULT CALLBACK crimson_chrome_proc(
     case WM_NCDESTROY:
         remove_tray_icon();
         RemoveWindowSubclass(hwnd, crimson_chrome_proc, CRIMSON_SUBCLASS_ID);
-        if (g_owns_icons) {
-            if (g_icon_big) DestroyIcon(g_icon_big);
-            if (g_icon_small && g_icon_small != g_icon_big) DestroyIcon(g_icon_small);
-            g_owns_icons = 0;
-        }
-        g_icon_big = NULL;
-        g_icon_small = NULL;
+        release_owned_icons();
         g_hwnd = NULL;
         break;
     }
@@ -518,13 +545,15 @@ uint32_t crimson_win_poll_tray_cmd(void) {
     return cmd;
 }
 
-static void rebind_crt_std_handles(int need_in, int need_out) {
+static void rebind_crt_std_handles(int need_in, int need_out, int need_err) {
     FILE *f = NULL;
     if (need_in) {
         freopen_s(&f, "CONIN$", "r", stdin);
     }
     if (need_out) {
         freopen_s(&f, "CONOUT$", "w", stdout);
+    }
+    if (need_err) {
         freopen_s(&f, "CONOUT$", "w", stderr);
     }
 }
@@ -532,21 +561,27 @@ static void rebind_crt_std_handles(int need_in, int need_out) {
 uint32_t crimson_win_attach_console(uint32_t allow_conpty_alloc) {
     HANDLE hIn  = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
     DWORD tIn  = (hIn  && hIn  != INVALID_HANDLE_VALUE) ? GetFileType(hIn)  : FILE_TYPE_UNKNOWN;
     DWORD tOut = (hOut && hOut != INVALID_HANDLE_VALUE) ? GetFileType(hOut) : FILE_TYPE_UNKNOWN;
+    DWORD tErr = (hErr && hErr != INVALID_HANDLE_VALUE) ? GetFileType(hErr) : FILE_TYPE_UNKNOWN;
 
-    if (tOut != FILE_TYPE_UNKNOWN && tIn != FILE_TYPE_UNKNOWN) {
+    int need_in  = (tIn  == FILE_TYPE_UNKNOWN);
+    int need_out = (tOut == FILE_TYPE_UNKNOWN);
+    int need_err = (tErr == FILE_TYPE_UNKNOWN);
+
+    if (!need_in && !need_out && !need_err) {
         return 1u;
     }
 
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        rebind_crt_std_handles(tIn == FILE_TYPE_UNKNOWN, tOut == FILE_TYPE_UNKNOWN);
+        rebind_crt_std_handles(need_in, need_out, need_err);
         return 1u;
     }
 
     if (allow_conpty_alloc) {
         if (AllocConsole()) {
-            rebind_crt_std_handles(tIn == FILE_TYPE_UNKNOWN, tOut == FILE_TYPE_UNKNOWN);
+            rebind_crt_std_handles(need_in, need_out, need_err);
             return 1u;
         }
     }

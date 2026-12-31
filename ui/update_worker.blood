@@ -1,0 +1,288 @@
+namespace crimson
+
+/// Handles background worker callbacks (streaming deltas, tool results, OAuth, onboarding, and Code Mode sync).
+priv fn handle_worker_msg(
+    mut s: AppState,
+    move msg: AppMsg,
+    dispatch: (move WorkerJob) -> (),
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    match msg {
+        .OnboardingProgress { request_id, message } => {
+            if request_id != s.onboarding_request_id { return .None }
+            s.onboarding_status = message.clone()
+            s.notice = message
+            .Redraw
+        }
+        .OnboardingDone { request_id, report } => {
+            if request_id != s.onboarding_request_id { return .None }
+            s.onboarding_request_id = 0
+            s.show_onboarding = false
+            s.onboarding_step = 0u8
+            s.onboarding_status = ""
+            s.status_activity = "ready"
+            s.detected_clis = report.detected_clis
+            s.cfg.enabled_clis = report.enabled_clis
+            s.cfg.onboarded = true
+            let _ = apply_provider_preset(mut s.cfg, report.primary_preset)
+            if !report.primary_model.is_empty() && report.primary_model != "default" {
+                s.cfg.model = report.primary_model
+            }
+            let _ = save_config_file(s.cfg)
+            if s.cfg.provider == .CliOpenCode {
+                s.opencode_warm_status = "warming..."
+                dispatch(.WarmupOpenCode {
+                    workspace: s.cfg.workspace.clone(),
+                    base_env: s.shell.base_env.clone(),
+                })
+            }
+            persist_message(mut s, ChatMessage {
+                role: .System,
+                content: report.details,
+            })
+            s.notice = report.summary
+            .Redraw
+        }
+        .ModelsLoaded { request_id, entries } => {
+            if request_id == s.models_request_id {
+                s.opencode_models = entries
+                s.models_loading = false
+                s.model_selected = 0
+            }
+            .Redraw
+        }
+        .ExtensionFinished { request_id, session_id: _, command, ok, summary, output, shell } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            s.shell = shell
+            let badge = if ok { "✓" } else { "✗" }
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$badge [ext:/$command] $summary\n$output",
+                tool_name: "ext:$command",
+            })
+            s.notice = "Extension /$command finished: $summary"
+            .Redraw
+        }
+        .BloodFinished { request_id, session_id: _, ok, summary, output, shell } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            s.shell = shell
+            let badge = if ok { "✓" } else { "✗" }
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$badge $summary\n$output",
+                tool_name: "run_blood",
+            })
+            s.notice = "Blood Code Mode: $summary"
+            .Redraw
+        }
+        .OAuthPrompt { request_id, info } => {
+            if request_id != s.oauth_request_id { return .None }
+            s.oauth_prompt = .Some(info)
+            .Redraw
+        }
+        .OAuthSuccess { request_id, profile } => {
+            if request_id != s.oauth_request_id { return .None }
+            s.oauth_prompt = .None
+            s.oauth_request_id = 0
+            s.status_activity = "ready"
+            apply_auth_profile_to_config(mut s.cfg, profile.clone())
+            s.cfg.onboarded = true
+            let _ = save_config_file(s.cfg)
+            persist_message(mut s, ChatMessage {
+                role: .System,
+                content: "Signed in to ${profile.name} via OAuth (${auth_kind_to_str(profile.auth_kind)}). Active model: ${s.cfg.model}",
+            })
+            s.notice = "OAuth sign-in succeeded (${profile.name})!"
+            .Redraw
+        }
+        .OAuthError { request_id, error } => {
+            if request_id != s.oauth_request_id { return .None }
+            s.oauth_prompt = .None
+            s.oauth_request_id = 0
+            s.status_activity = "ready"
+            persist_message(mut s, ChatMessage { role: .System, content: "OAuth error: $error" })
+            s.notice = "OAuth failed or cancelled."
+            .Redraw
+        }
+        .StreamDelta { request_id, text } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = true
+            s.status_activity = "streaming..."
+            s.streaming_text.push(text)
+            .Redraw
+        }
+        .ThinkingDelta { request_id, text } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = true
+            s.status_activity = "thinking..."
+            s.streaming_thinking.push(text)
+            .Redraw
+        }
+        .UsageUpdate { request_id, session_id, usage } => {
+            if request_id != s.active_request_id { return .None }
+            let added = if usage.total_tokens > 0 { usage.total_tokens } else { usage.prompt_tokens + usage.completion_tokens }
+            s.session_tokens += added
+            let turn_cost = match lookup_model_entry(s.model_catalog, provider_label(s.cfg.provider), s.cfg.model) {
+                .Some(me) => compute_usage_cost_micro_usd(me, usage)
+                .None => 0u64
+            }
+            s.session_cost_micro_usd += turn_cost
+            if s.db_enabled && session_id > 0 {
+                let now_s = now_unix_s()
+                try {
+                    record_session_usage(session_id, usage, now_s)?
+                    add_session_cost_micro_usd(session_id, turn_cost)?
+                    s.sessions = list_sessions() ?? s.sessions.clone()
+                } catch {
+                    err => s.notice = "Usage save warning: $err"
+                }
+            }
+            .Redraw
+        }
+        .AssistantToolTurn { request_id, session_id: _, text, thinking, tool_calls_json } => {
+            if request_id != s.active_request_id { return .None }
+            let saved_text = if is_cli_provider(s.cfg.provider) {
+                text
+            } else if !s.streaming_text.is_empty() {
+                s.streaming_text.clone()
+            } else {
+                text
+            }
+            let saved_think = if !s.streaming_thinking.is_empty() { s.streaming_thinking.clone() } else { thinking }
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            persist_message(mut s, ChatMessage {
+                role: .Assistant,
+                content: saved_text,
+                thinking: saved_think,
+                tool_calls_json,
+            })
+            .Redraw
+        }
+        .ApprovalNeeded { request_id, name, preview } => {
+            if request_id != s.active_request_id { return .None }
+            s.status_activity = "awaiting approval"
+            s.pending_approval = .Some(PendingApproval { request_id, name, preview })
+            .Redraw
+        }
+        .ToolStarted { request_id, name, summary } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = true
+            s.status_activity = "tool: $name"
+            s.notice = summary
+            .Redraw
+        }
+        .ToolFinished { request_id, session_id: _, name, call_id, ok, summary, output } => {
+            if request_id != s.active_request_id { return .None }
+            let badge = if ok { "✓" } else { "✗" }
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$badge $summary\n$output",
+                tool_name: name,
+                tool_call_id: call_id,
+            })
+            s.status_activity = "thinking..."
+            .Redraw
+        }
+        .TurnDone { request_id, session_id: _, final_text, final_thinking } => {
+            if request_id != s.active_request_id { return .None }
+            let text_to_save = if !s.streaming_text.is_empty() {
+                s.streaming_text.clone()
+            } else {
+                final_text.clone()
+            }
+            let think_to_save = if !s.streaming_thinking.is_empty() {
+                s.streaming_thinking.clone()
+            } else {
+                final_thinking.clone()
+            }
+            s.streaming = false
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.pending_approval = .None
+            s.status_activity = "ready"
+            if !text_to_save.is_empty() || !think_to_save.is_empty() {
+                persist_message(mut s, ChatMessage {
+                    role: .Assistant,
+                    content: text_to_save,
+                    thinking: think_to_save,
+                })
+            }
+            .Redraw
+        }
+        .TurnCancelled { request_id, session_id: _ } => {
+            if request_id != s.active_request_id { return .None }
+            let partial = s.streaming_text.clone()
+            let think = s.streaming_thinking.clone()
+            s.streaming = false
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.pending_approval = .None
+            s.status_activity = "ready"
+            if !partial.is_empty() {
+                persist_message(mut s, ChatMessage {
+                    role: .Assistant,
+                    content: "${partial}\n\n[cancelled]",
+                    thinking: think,
+                })
+            } else {
+                persist_message(mut s, ChatMessage {
+                    role: .System,
+                    content: "Cancelled request.",
+                })
+            }
+            s.notice = "Cancelled."
+            .Redraw
+        }
+        .TurnError { request_id, session_id: _, error } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.streaming_text = ""
+            s.streaming_thinking = ""
+            s.pending_approval = .None
+            s.status_activity = "ready"
+            persist_message(mut s, ChatMessage {
+                role: .System,
+                content: "Error: $error",
+            })
+            s.notice = "Request failed (see transcript)."
+            .Redraw
+        }
+        .ShellFinished { request_id, session_id: _, command, ok, exit_code, output, elapsed_ms, shell } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            s.shell = shell
+            let badge = if ok { "✓" } else { "✗" }
+            let engine = if s.cfg.use_host_shell { "host" } else { "crsh" }
+            let status_hdr = "$badge [$engine] $$ $command  (exit $exit_code, ${elapsed_ms}ms)"
+            persist_message(mut s, ChatMessage {
+                role: .Tool,
+                content: "$status_hdr\n$output",
+                tool_name: engine,
+            })
+            s.notice = if ok {
+                "Shell ok (${elapsed_ms}ms) • cwd: ${s.shell.display_cwd()}"
+            } else {
+                "Shell exited $exit_code (${elapsed_ms}ms)"
+            }
+            .Redraw
+        }
+        .CodeModeSynced { request_id, summary, details } => {
+            if request_id != s.active_request_id { return .None }
+            s.streaming = false
+            s.status_activity = "ready"
+            persist_message(mut s, ChatMessage { role: .System, content: details })
+            s.notice = summary
+            .Redraw
+        }
+        .OpenCodeWarmup { status, ready: _ } => {
+            s.opencode_warm_status = status
+            .Redraw
+        }
+        _ => .None
+    }
+}

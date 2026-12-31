@@ -1,0 +1,411 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Stdio & HTTP MCP Transports
+// ---------------------------------------------------------------------------
+
+/// Pops and returns the JSON-RPC response matching `target_id` from a streaming stdio buffer,
+/// supporting both `Content-Length:` framed bodies and newline/SSE JSON lines, discarding consumed
+/// preceding messages (such as server notifications) while preserving trailing bytes for subsequent frames.
+pub fn pop_jsonrpc_response_by_id(mut accum: std.bytes.Bytes, target_id: u64) -> Option<str> {
+    let raw = accum.to_str() ?? ""
+    if raw.is_empty() { return .None }
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        while pos < raw.len() {
+            let ch = raw.byte(pos)
+            if ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if pos >= raw.len() { break }
+
+        let head_end = if pos + 20u64 < raw.len() { pos + 20u64 } else { raw.len() }
+        let head_v: view str = raw[pos..head_end]
+        if std.text.ascii_lower_str(head_v.to_owned()).starts_with("content-length:") {
+            let rest_v: view str = raw[pos..]
+            let sep_rel: Option<u64> = .None
+            let sep_len: u64 = 4u64
+            if (try rest_v.find("\r\n\r\n")) is .Ok(p) {
+                sep_rel = .Some(p)
+                sep_len = 4u64
+            } else if (try rest_v.find("\n\n")) is .Ok(p) {
+                sep_rel = .Some(p)
+                sep_len = 2u64
+            }
+            let .Some(rel_hp) = sep_rel else { break }
+            let hdr_v: view str = raw[pos..(pos + rel_hp)]
+            let cl = parse_http_content_length(hdr_v.to_owned())
+            let body_start = pos + rel_hp + sep_len
+            let frame_end = body_start + cl
+            if frame_end > raw.len() { break }
+            let body_v: view str = raw[body_start..frame_end]
+            let candidate = body_v.to_owned().trim()
+            if candidate.starts_with("{") {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(candidate)
+                let cur = std.json.Cursor.new(buf.view_of())
+                let id = cur.u64_or("id", 0) ?? 0
+                if id == target_id && (try cur.raw()) is .Ok(_) {
+                    let tail = if frame_end < raw.len() {
+                        let tv: view str = raw[frame_end..]
+                        tv.to_owned()
+                    } else {
+                        ""
+                    }
+                    accum.clear()
+                    if !tail.is_empty() { accum.push_str(tail) }
+                    return .Some(candidate)
+                }
+            }
+            pos = frame_end
+            continue
+        }
+
+        let rest_v: view str = raw[pos..]
+        let line_end: u64 = raw.len()
+        let next_pos: u64 = raw.len()
+        if (try rest_v.find("\n")) is .Ok(rel_nl) {
+            line_end = pos + rel_nl
+            next_pos = line_end + 1u64
+        }
+        let line_v: view str = raw[pos..line_end]
+        let t = line_v.to_owned().trim()
+        if !t.is_empty() {
+            let candidate = if t.starts_with("data:") {
+                let rv: view str = t[5..]
+                rv.to_owned().trim()
+            } else {
+                t
+            }
+            if candidate.starts_with("{") {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(candidate)
+                let cur = std.json.Cursor.new(buf.view_of())
+                let id = cur.u64_or("id", 0) ?? 0
+                if id == target_id && (try cur.raw()) is .Ok(_) {
+                    let tail = if next_pos < raw.len() {
+                        let tv: view str = raw[next_pos..]
+                        tv.to_owned()
+                    } else {
+                        ""
+                    }
+                    accum.clear()
+                    if !tail.is_empty() { accum.push_str(tail) }
+                    return .Some(candidate)
+                }
+            }
+        }
+        pos = next_pos
+    }
+    .None
+}
+
+/// True when `list_roblox_studios` returned an empty studio list while Studio's proxy handshake is still settling.
+pub fn mcp_studio_list_empty(body: str) -> bool {
+    let t = body.trim()
+    t == "{\"studios\":[]}" || t.contains("\"studios\":[]") || t.contains("ROBLOX_STUDIO_NOT_FOUND")
+}
+
+/// One live, initialized stdio MCP child process reused across multiple calls in a Code Mode run.
+pub struct McpLiveStdio {
+    pub key: str
+    pub server_name: str
+    pub child: std.sys.IoChild
+    pub next_id: u64
+    pub accum: std.bytes.Bytes
+}
+
+/// Pool of persistent stdio MCP child sessions owned by a Code Mode bridge.
+pub struct McpStdioPool {
+    pub sessions: Vec<McpLiveStdio>
+}
+
+pub fn McpStdioPool.new() -> McpStdioPool {
+    McpStdioPool { sessions: [] }
+}
+
+pub fn McpStdioPool.close_all(move pool: McpStdioPool) needs { std.sys.Process } {
+    let McpStdioPool { sessions } = move pool
+    for sess in move sessions {
+        let McpLiveStdio { child, .. } = move sess
+        child.abort()
+    }
+}
+
+priv fn mcp_live_stdio_wait(
+    mut sess: McpLiveStdio,
+    target_id: u64,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Clock } {
+    if pop_jsonrpc_response_by_id(mut sess.accum, target_id) is .Some(already) {
+        return .Ok(already)
+    }
+    let err_accum = std.bytes.Bytes.new()
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline_ns {
+        let chunk = std.bytes.Bytes.new()
+        let got = try {
+            sess.child.read_stdout_within(mut chunk, 150_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.TimedOut || kind is std.sys.IoKind.WouldBlock {
+                    0u64
+                } else {
+                    break
+                }
+            }
+        }
+        if got > 0u64 {
+            sess.accum.push_bytes(chunk.view_of())
+            if pop_jsonrpc_response_by_id(mut sess.accum, target_id) is .Some(resp) {
+                return .Ok(resp)
+            }
+        }
+        // Drain stderr non-blockingly so noisy MCP servers never fill Windows' 4KB pipe buffer and deadlock.
+        let echunk = std.bytes.Bytes.new()
+        let got_err = try {
+            sess.child.read_stderr_within(mut echunk, 1_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got_err > 0u64 && err_accum.len() < 16_000u64 {
+            err_accum.push_bytes(echunk.view_of())
+        }
+        if got == 0u64 {
+            if (try sess.child.try_wait()) is .Ok(.Some(_)) {
+                break
+            }
+        }
+    }
+    let err_tail = std.bytes.Bytes.new()
+    try {
+        let _ = sess.child.read_stderr_within(mut err_tail, 50_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => { err_tail.push_str("") }
+    }
+    if !err_tail.is_empty() && err_accum.len() < 16_000u64 {
+        err_accum.push_bytes(err_tail.view_of())
+    }
+    let err_s = (err_accum.to_str() ?? "").trim()
+    if err_s.is_empty() {
+        .Err("MCP server '${sess.server_name}' timed out waiting for JSON-RPC response id=$target_id")
+    } else {
+        .Err("MCP server '${sess.server_name}' failed: $err_s")
+    }
+}
+
+priv fn mcp_live_stdio_send_req(
+    mut sess: McpLiveStdio,
+    req_json: str,
+    target_id: u64,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Clock } {
+    let pbuf = std.bytes.Bytes.new()
+    pbuf.push_str("${req_json}\n")
+    try {
+        sess.child.write_all(pbuf.view_of())?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed writing MCP stdin ('$path'): $kind")
+    }
+    mcp_live_stdio_wait(mut sess, target_id, timeout_ms)
+}
+
+priv fn mcp_pool_find_session(pool: McpStdioPool, key: str) -> Option<u64> {
+    for i in 0..pool.sessions.len() {
+        if pool.sessions[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mcp_pool_get_or_spawn(
+    mut pool: McpStdioPool,
+    key: str,
+    srv: McpServerConfig,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+    timeout_ms: u64,
+) -> Result<(u64, bool), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if mcp_pool_find_session(pool, key) is .Some(existing) {
+        if (try pool.sessions[existing].child.try_wait()) is .Ok(.None) {
+            return .Ok((existing, false))
+        }
+        if (try pool.sessions.remove(existing)) is .Ok(dead) {
+            let McpLiveStdio { child, .. } = move dead
+            child.abort()
+        }
+    }
+
+    let sh_state = ShellState.new_host(workspace)
+    sh_state.base_env = base_env.clone()
+    let extra: Vec<ShellEnvVar> = []
+    for kv in srv.env {
+        extra.push(ShellEnvVar {
+            key: kv.key.clone(),
+            value: expand_config_env_refs(kv.value, base_env),
+        })
+    }
+    let argv: Vec<str> = [srv.command.clone()]
+    for a in srv.args {
+        argv.push(expand_config_env_refs(a, base_env))
+    }
+    // Persistent stdio servers stay alive for the entire Code Mode bridge run (no per-call process timeout).
+    let cmd = build_external_command(sh_state, extra, argv, 0u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to spawn MCP server '${srv.name}' ('$path'): $kind")
+    }
+
+    let sess = McpLiveStdio {
+        key: key.clone(),
+        server_name: srv.name.clone(),
+        child,
+        next_id: 2u64,
+        accum: std.bytes.Bytes.new(),
+    }
+    let init_timeout = if timeout_ms < 15_000u64 { timeout_ms } else { 15_000u64 }
+    match mcp_live_stdio_send_req(mut sess, mcp_build_initialize_req(1), 1u64, init_timeout) {
+        .Ok(_) => ()
+        .Err(err) => {
+            sess.child.abort()
+            return .Err(err)
+        }
+    }
+    let notif = std.bytes.Bytes.new()
+    notif.push_str("${mcp_build_initialized_notif()}\n")
+    try {
+        sess.child.write_all(notif.view_of())?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            sess.child.abort()
+            return .Err("Failed writing MCP initialized notification ('$path'): $kind")
+        }
+    }
+    let idx = pool.sessions.len()
+    pool.sessions.push(move sess)
+    .Ok((idx, true))
+}
+
+priv fn mcp_stdio_exchange(
+    srv: McpServerConfig,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+    second_req_json: str,
+    target_id: u64,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sh_state = ShellState.new_host(workspace)
+    sh_state.base_env = base_env.clone()
+    let extra: Vec<ShellEnvVar> = []
+    for kv in srv.env {
+        extra.push(ShellEnvVar {
+            key: kv.key.clone(),
+            value: expand_config_env_refs(kv.value, base_env),
+        })
+    }
+    let argv: Vec<str> = [srv.command.clone()]
+    for a in srv.args {
+        argv.push(expand_config_env_refs(a, base_env))
+    }
+    let cmd = build_external_command(sh_state, extra, argv, timeout_ms * 1_000_000u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to spawn MCP server '${srv.name}' ('$path'): $kind")
+    }
+
+    let payload = "${mcp_build_initialize_req(1)}\n${mcp_build_initialized_notif()}\n${second_req_json}\n"
+    let pbuf = std.bytes.Bytes.new()
+    pbuf.push_str(payload)
+    try {
+        child.write_all(pbuf.view_of())?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            child.abort()
+            return .Err("Failed writing MCP stdin ('$path'): $kind")
+        }
+    }
+
+    let accum = std.bytes.Bytes.new()
+    let err_accum = std.bytes.Bytes.new()
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let matched: Option<str> = .None
+
+    while std.sys.Clock.now() < deadline_ns {
+        let chunk = std.bytes.Bytes.new()
+        let got = try {
+            child.read_stdout_within(mut chunk, 150_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.TimedOut || kind is std.sys.IoKind.WouldBlock {
+                    0u64
+                } else {
+                    break
+                }
+            }
+        }
+        if got > 0u64 {
+            accum.push_bytes(chunk.view_of())
+            if pop_jsonrpc_response_by_id(mut accum, target_id) is .Some(resp) {
+                matched = .Some(resp)
+                break
+            }
+        }
+        // Drain stderr non-blockingly so Windows 4KB pipe buffers never stall MCP startup/sync.
+        let echunk = std.bytes.Bytes.new()
+        let got_err = try {
+            child.read_stderr_within(mut echunk, 1_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got_err > 0u64 && err_accum.len() < 16_000u64 {
+            err_accum.push_bytes(echunk.view_of())
+        }
+        if got == 0u64 {
+            if (try child.try_wait()) is .Ok(.Some(_)) {
+                break
+            }
+        }
+    }
+
+    // Drain stderr if we didn't get a response before aborting
+    let err_tail = std.bytes.Bytes.new()
+    if matched is .None {
+        try {
+            let _ = child.read_stderr_within(mut err_tail, 50_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => { err_tail.push_str("") }
+        }
+        if !err_tail.is_empty() && err_accum.len() < 16_000u64 {
+            err_accum.push_bytes(err_tail.view_of())
+        }
+    }
+    child.abort()
+
+    match matched {
+        .Some(resp) => .Ok(resp)
+        .None => {
+            let err_s = (err_accum.to_str() ?? "").trim()
+            if err_s.is_empty() {
+                .Err("MCP server '${srv.name}' timed out waiting for JSON-RPC response id=$target_id")
+            } else {
+                .Err("MCP server '${srv.name}' failed: $err_s")
+            }
+        }
+    }
+}

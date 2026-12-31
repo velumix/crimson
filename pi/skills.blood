@@ -1,0 +1,443 @@
+namespace crimson
+
+/// Discovered Pi-compatible Skill (`SKILL.md` or `<name>.md`).
+@derive(Eq)
+pub struct SkillEntry {
+    pub name: str
+    pub description: str
+    pub path: str
+    pub dir: str
+    pub disable_model_invocation: bool = false
+}
+
+/// Discovered Pi-compatible Prompt Template (`.crimson/prompts/<name>.md` or `.pi/prompts/<name>.md`).
+@derive(Eq)
+pub struct PromptTemplate {
+    pub name: str
+    pub description: str
+    pub arg_hint: str = ""
+    pub path: str = ""
+    pub body: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Markdown YAML Frontmatter Parser (shared by Skills & Prompt Templates)
+// ---------------------------------------------------------------------------
+
+/// Parses leading `---\nkey: value\n---` frontmatter from Markdown into `(pairs, body)`.
+pub fn parse_md_frontmatter(raw: str) -> (Vec<(str, str)>, str) {
+    let norm = raw.replace("\r\n", "\n")
+    let lines = norm.lines()
+    if lines.len() < 3 || lines[0].trim() != "---" {
+        return ([], norm)
+    }
+    let pairs: Vec<(str, str)> = []
+    let end_idx: Option<u64> = .None
+    for i in 1..lines.len() {
+        let t = lines[i].trim()
+        if t == "---" {
+            end_idx = .Some(i)
+            break
+        }
+        if (try t.find(":")) is .Ok(col) {
+            let kv: view str = t[0..col]
+            let key = std.text.ascii_lower_str(kv.to_owned().trim())
+            let vv: view str = t[(col + 1)..]
+            let val = vv.to_owned().trim()
+            if val.len() >= 2 && ((val.starts_with("\"") && val.ends_with("\"")) || (val.starts_with("'") && val.ends_with("'"))) {
+                let inner: view str = val[1..(val.len() - 1)]
+                val = inner.to_owned()
+            }
+            if !key.is_empty() {
+                pairs.push((key, val))
+            }
+        }
+    }
+    let .Some(end_line) = end_idx else {
+        return ([], norm)
+    }
+    let body = std.bytes.Bytes.new()
+    for i in (end_line + 1)..lines.len() {
+        if i > end_line + 1 { body.push_byte('\n') }
+        body.push_str(lines[i])
+    }
+    (pairs, (body.to_str() ?? "").trim())
+}
+
+priv fn fm_get(pairs: Vec<(str, str)>, key: str) -> str {
+    for p in pairs {
+        let (k, v) = p
+        if k == key { return v.clone() }
+    }
+    ""
+}
+
+priv fn first_non_empty_line(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            return if t.len() > 80 {
+                let cut = t.floor_char_boundary(80)
+                let hv: view str = t[0..cut]
+                "${hv}..."
+            } else {
+                t
+            }
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Skills Discovery & On-Demand Loading (`SKILL.md`)
+// ---------------------------------------------------------------------------
+
+priv fn scan_skills_dir(dir: str, mut out: Vec<SkillEntry>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        let full = std.path.join_in(flavor, dir, e.name)
+        match e.kind {
+            .Dir => {
+                let skill_file = std.path.join_in(flavor, full, "SKILL.md")
+                let text = std.sys.Fs.read_text(skill_file) ?? ""
+                if text.is_empty() { continue }
+                let (fm, body) = parse_md_frontmatter(text)
+                let name = fm_get(fm, "name")
+                let final_name = if name.is_empty() { e.name.clone() } else { name }
+                let desc = fm_get(fm, "description")
+                let final_desc = if desc.is_empty() { first_non_empty_line(body) } else { desc }
+                let disable = std.text.ascii_lower_str(fm_get(fm, "disable-model-invocation")) == "true"
+                let dup = for s in out {
+                    if std.text.ascii_lower_str(s.name) == std.text.ascii_lower_str(final_name) { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push(SkillEntry {
+                        name: final_name,
+                        description: final_desc,
+                        path: skill_file,
+                        dir: full,
+                        disable_model_invocation: disable,
+                    })
+                }
+            }
+            .File => {
+                if !std.text.ascii_lower_str(e.name).ends_with(".md") { continue }
+                let text = std.sys.Fs.read_text(full) ?? ""
+                if text.is_empty() { continue }
+                let stem_v: view str = e.name[0..(e.name.len() - 3)]
+                let stem = stem_v.to_owned()
+                let (fm, body) = parse_md_frontmatter(text)
+                let name = fm_get(fm, "name")
+                let final_name = if name.is_empty() { stem } else { name }
+                let desc = fm_get(fm, "description")
+                let final_desc = if desc.is_empty() { first_non_empty_line(body) } else { desc }
+                let disable = std.text.ascii_lower_str(fm_get(fm, "disable-model-invocation")) == "true"
+                let dup = for s in out {
+                    if std.text.ascii_lower_str(s.name) == std.text.ascii_lower_str(final_name) { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push(SkillEntry {
+                        name: final_name,
+                        description: final_desc,
+                        path: full,
+                        dir: dir.clone(),
+                        disable_model_invocation: disable,
+                    })
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Scans `.crimson/skills`, `.pi/skills`, and `<home>/.crimson/skills` for Pi-compatible skills.
+pub fn discover_skills(workspace: str, home_dir: str) -> Vec<SkillEntry> needs { std.sys.Fs } {
+    let out: Vec<SkillEntry> = []
+    let flavor = std.path.host_flavor()
+    let ws = if workspace.is_empty() { "." } else { workspace }
+    scan_skills_dir(std.path.join_in(flavor, ws, ".crimson/skills"), mut out)
+    scan_skills_dir(std.path.join_in(flavor, ws, ".pi/skills"), mut out)
+    if !home_dir.is_empty() && home_dir != "." {
+        scan_skills_dir(std.path.join_in(flavor, home_dir, ".crimson/skills"), mut out)
+    }
+    out
+}
+
+/// Formats compact skill metadata for the system prompt (progressive disclosure — full bodies load on demand).
+pub fn format_skills_for_system_prompt(skills: Vec<SkillEntry>) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for s in skills {
+        if s.disable_model_invocation { continue }
+        if count == 0u64 {
+            out.push_str("Available skills (read SKILL.md via fs_read/read_file when relevant, or invoke via /skill:<name>):\n")
+        }
+        out.push_str("- ${s.name} (${s.path}): ${s.description}\n")
+        count += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Lists all discovered skills for `/skills` or RPC.
+pub fn format_skills_list(skills: Vec<SkillEntry>) -> str {
+    if skills.is_empty() {
+        return "No skills discovered. Add `<name>/SKILL.md` under `.crimson/skills/` or `.pi/skills/` and run `/reload`."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Discovered Skills (${skills.len()} — invoke with `/skill:<name> [args]`):\n")
+    for s in skills {
+        let tag = if s.disable_model_invocation { " [explicit-only]" } else { "" }
+        out.push_str("  /skill:${s.name}${tag} — ${s.description}\n    path: ${s.path}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Expands `/skill:<name> [args]` into full skill instructions plus optional user request.
+pub fn expand_skill_invocation(skills: Vec<SkillEntry>, raw_name: str, user_args: str) -> Result<str, str> needs { std.sys.Fs } {
+    let target = std.text.ascii_lower_str(raw_name.trim())
+    for s in skills {
+        if std.text.ascii_lower_str(s.name) == target {
+            let text = std.sys.Fs.read_text(s.path) ?? ""
+            if text.is_empty() {
+                return .Err("Skill '${s.name}' file '${s.path}' could not be read.")
+            }
+            let (_, body) = parse_md_frontmatter(text)
+            let out = std.bytes.Bytes.new()
+            out.push_str("[Loaded Skill: ${s.name} from ${s.dir}]\n")
+            out.push_str(body)
+            if !user_args.trim().is_empty() {
+                out.push_str("\n\nUser request:\n")
+                out.push_str(user_args.trim())
+            }
+            return .Ok(out.to_str() ?? body)
+        }
+    }
+    .Err("Skill '$raw_name' not found. Run /skills to see available skills or /reload to rescan.")
+}
+
+// ---------------------------------------------------------------------------
+// Prompt Templates (`.crimson/prompts/*.md` & `.pi/prompts/*.md`)
+// ---------------------------------------------------------------------------
+
+priv fn scan_templates_dir(dir: str, mut out: Vec<PromptTemplate>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        if e.kind != .File || !std.text.ascii_lower_str(e.name).ends_with(".md") { continue }
+        let full = std.path.join_in(flavor, dir, e.name)
+        let text = std.sys.Fs.read_text(full) ?? ""
+        if text.is_empty() { continue }
+        let stem_v: view str = e.name[0..(e.name.len() - 3)]
+        let name = stem_v.to_owned()
+        let (fm, body) = parse_md_frontmatter(text)
+        let desc = fm_get(fm, "description")
+        let final_desc = if desc.is_empty() { first_non_empty_line(body) } else { desc }
+        let hint = fm_get(fm, "argument-hint")
+        let dup = for t in out {
+            if std.text.ascii_lower_str(t.name) == std.text.ascii_lower_str(name) { break true }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(PromptTemplate {
+                name,
+                description: final_desc,
+                arg_hint: hint,
+                path: full,
+                body,
+            })
+        }
+    }
+}
+
+/// Scans `.crimson/prompts`, `.pi/prompts`, and `<home>/.crimson/prompts` for reusable slash prompt templates.
+pub fn discover_prompt_templates(workspace: str, home_dir: str) -> Vec<PromptTemplate> needs { std.sys.Fs } {
+    let out: Vec<PromptTemplate> = []
+    let flavor = std.path.host_flavor()
+    let ws = if workspace.is_empty() { "." } else { workspace }
+    scan_templates_dir(std.path.join_in(flavor, ws, ".crimson/prompts"), mut out)
+    scan_templates_dir(std.path.join_in(flavor, ws, ".pi/prompts"), mut out)
+    if !home_dir.is_empty() && home_dir != "." {
+        scan_templates_dir(std.path.join_in(flavor, home_dir, ".crimson/prompts"), mut out)
+    }
+    out
+}
+
+/// Splits prompt template arguments using Pi's exact shell-like quoting rules.
+pub fn split_template_args(raw: str) -> Vec<str> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(raw)
+    let d = b.view_of()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < d.len() {
+        while i < d.len() && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+        if i >= d.len() { break }
+        let cur = std.bytes.Bytes.new()
+        let ch = d[i]
+        if ch == '"' || ch == '\'' {
+            let quote = ch
+            let start_i = i
+            i += 1
+            let closed = false
+            while i < d.len() {
+                if d[i] == '\\' && i + 1 < d.len() && d[i + 1] == quote {
+                    cur.push_byte(quote)
+                    i += 2
+                } else if d[i] == quote {
+                    i += 1
+                    closed = true
+                    break
+                } else {
+                    cur.push_byte(d[i])
+                    i += 1
+                }
+            }
+            if !closed {
+                // Unclosed quote kept verbatim per Pi spec
+                let rest_v: view str = raw[start_i..]
+                out.push(rest_v.to_owned())
+                break
+            }
+            out.push(cur.to_str() ?? "")
+        } else {
+            while i < d.len() && d[i] != ' ' && d[i] != '\t' {
+                cur.push_byte(d[i])
+                i += 1
+            }
+            out.push(cur.to_str() ?? "")
+        }
+    }
+    out
+}
+
+priv fn join_args_slice(args: Vec<str>, start_1based: u64, count_opt: Option<u64>) -> str {
+    let idx0 = if start_1based <= 1u64 { 0u64 } else { start_1based - 1u64 }
+    if idx0 >= args.len() { return "" }
+    let end = match count_opt {
+        .None => args.len()
+        .Some(c) => if idx0 + c < args.len() { idx0 + c } else { args.len() }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in idx0..end {
+        if i > idx0 { out.push_byte(' ') }
+        out.push_str(args[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Expands Pi prompt template variables: `$1..$9`, `$@`, `$ARGUMENTS`, `${1:-def}`, `${@:-def}`, `${@:N}`, `${@:N:L}`.
+pub fn expand_template_body(body: str, args: Vec<str>) -> str {
+    let all_joined = join_args_slice(args, 1u64, .None)
+    let b = std.bytes.Bytes.new()
+    b.push_str(body)
+    let d = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64u64)
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '$' && i + 1 < d.len() {
+            let nx = d[i + 1]
+            if nx == '@' {
+                out.push_str(all_joined)
+                i += 2
+                continue
+            }
+            if nx >= '1' && nx <= '9' {
+                let pos = (nx - '1').to_u64()
+                if pos < args.len() { out.push_str(args[pos]) }
+                i += 2
+                continue
+            }
+            if i + 10 <= d.len() {
+                let maybe: view str = body[i..(i + 10)]
+                if maybe == "$$ARGUMENTS" {
+                    out.push_str(all_joined)
+                    i += 10
+                    continue
+                }
+            }
+            if nx == '{' {
+                let close_i: Option<u64> = .None
+                let k = i + 2
+                while k < d.len() {
+                    if d[k] == '}' {
+                        close_i = .Some(k)
+                        break
+                    }
+                    k += 1
+                }
+                if close_i is .Some(end_k) {
+                    let expr_v: view str = body[(i + 2)..end_k]
+                    let expr = expr_v.to_owned()
+                    if (try expr.find(":-")) is .Ok(sep) {
+                        let lhs_v: view str = expr[0..sep]
+                        let lhs = lhs_v.to_owned().trim()
+                        let def_v: view str = expr[(sep + 2)..]
+                        let def_val = def_v.to_owned()
+                        if lhs == "@" || lhs == "ARGUMENTS" {
+                            if all_joined.is_empty() {
+                                out.push_str(def_val)
+                            } else {
+                                out.push_str(all_joined)
+                            }
+                        } else if parse_u64_digits(lhs) is .Some(n1) && n1 >= 1u64 && (n1 - 1u64) < args.len() && !args[n1 - 1u64].is_empty() {
+                            out.push_str(args[n1 - 1u64])
+                        } else {
+                            out.push_str(def_val)
+                        }
+                        i = end_k + 1
+                        continue
+                    } else if expr.starts_with("@:") {
+                        let rest_v: view str = expr[2..]
+                        let rest = rest_v.to_owned()
+                        if (try rest.find(":")) is .Ok(c2) {
+                            let s1_v: view str = rest[0..c2]
+                            let s1 = parse_u64_digits(s1_v.to_owned().trim()) ?? 1u64
+                            let s2_v: view str = rest[(c2 + 1)..]
+                            let s2 = parse_u64_digits(s2_v.to_owned().trim()) ?? 0u64
+                            out.push_str(join_args_slice(args, s1, .Some(s2)))
+                        } else {
+                            let s1 = parse_u64_digits(rest.trim()) ?? 1u64
+                            out.push_str(join_args_slice(args, s1, .None))
+                        }
+                        i = end_k + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.to_str() ?? body.clone()
+}
+
+/// Attempts to match `/cmd_name raw_args` against discovered prompt templates.
+pub fn try_expand_prompt_template(templates: Vec<PromptTemplate>, cmd_name: str, raw_args: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(cmd_name.trim())
+    for t in templates {
+        if std.text.ascii_lower_str(t.name) == target {
+            let args = split_template_args(raw_args)
+            return .Some(expand_template_body(t.body, args))
+        }
+    }
+    .None
+}
+
+pub fn format_templates_list(templates: Vec<PromptTemplate>) -> str {
+    if templates.is_empty() {
+        return "No prompt templates found. Create `.crimson/prompts/<name>.md` (or `.pi/prompts/<name>.md`) and run `/reload`."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Prompt Templates (${templates.len()} — run as `/<name> [args]`):\n")
+    for t in templates {
+        let hint = if t.arg_hint.is_empty() { "" } else { " ${t.arg_hint}" }
+        out.push_str("  /${t.name}${hint} — ${t.description}\n")
+    }
+    out.to_str() ?? ""
+}

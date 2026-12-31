@@ -1,0 +1,414 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Persistent Warm OpenCode Server (`opencode serve` + Direct HTTP/SSE)
+// ---------------------------------------------------------------------------
+
+/// Live child handle for a background `opencode serve` daemon.
+pub struct WarmOpenCodeProc {
+    pub child: std.sys.IoChild
+}
+
+/// Maps one Crimson SQLite session ID to its warmed OpenCode server session ID.
+@derive(Eq)
+pub struct WarmOpenCodeSession {
+    pub crimson_session_id: i64
+    pub oc_session_id: str
+    pub last_history_len: u64
+    pub auto_approve: bool
+}
+
+/// Persistent background `opencode serve` daemon owned by `agent_worker_loop`.
+/// Eliminates per-turn Bun startup, SQLite open, and provider plugin cold starts,
+/// while enabling live SSE text + reasoning streaming, token usage, and KV cache reuse.
+pub struct WarmOpenCodeServer {
+    pub procs: Vec<WarmOpenCodeProc>
+    pub port: u16 = 0u16
+    pub workspace: str = ""
+    pub ready: bool = false
+    pub spare_session_id: str = ""
+    pub sessions: Vec<WarmOpenCodeSession> = []
+}
+
+pub fn WarmOpenCodeServer.new() -> WarmOpenCodeServer {
+    WarmOpenCodeServer { procs: [] }
+}
+
+pub fn WarmOpenCodeServer.stop_in_place(mut srv: WarmOpenCodeServer) needs { std.sys.Process } {
+    // Drain from the back: `remove(0)` would shift the whole Vec on every iteration.
+    while !srv.procs.is_empty() {
+        if (try srv.procs.pop()) is .Ok(proc) {
+            let WarmOpenCodeProc { child } = move proc
+            child.abort()
+        } else {
+            break
+        }
+    }
+    srv.port = 0u16
+    srv.workspace = ""
+    srv.ready = false
+    srv.spare_session_id = ""
+    srv.sessions = []
+}
+
+pub fn WarmOpenCodeServer.shutdown(move srv: WarmOpenCodeServer) needs { std.sys.Process } {
+    let WarmOpenCodeServer { procs, .. } = move srv
+    for proc in move procs {
+        let WarmOpenCodeProc { child } = move proc
+        child.abort()
+    }
+}
+
+pub fn WarmOpenCodeServer.is_running(mut srv: WarmOpenCodeServer) -> bool needs { std.sys.Process } {
+    if !srv.ready || srv.port == 0u16 || srv.procs.is_empty() {
+        return false
+    }
+    if (try srv.procs[0].child.try_wait()) is .Ok(.None) {
+        true
+    } else {
+        srv.stop_in_place()
+        false
+    }
+}
+
+priv fn opencode_pick_free_port() -> Result<u16, str> needs { std.sys.Net } {
+    let bind_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: 0u16,
+    }
+    let listener = match try std.sys.Net.listen(bind_addr, std.sys.ListenOptions {}) {
+        .Ok(l) => l
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to bind loopback port ('$path'): $kind")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    match try std.sys.Net.local_port(listener) {
+        .Ok(p) => .Ok(p)
+        .Err(std.sys.IoError { path, kind }) => .Err("Failed to read loopback port ('$path'): $kind")
+    }
+}
+
+priv fn opencode_http_request(
+    is_post: bool,
+    url: str,
+    body: str,
+) -> Result<(u16, str), str> needs { http.Client } {
+    let req = if is_post {
+        http.ClientRequest.post(url).with_json_body(body)
+    } else {
+        http.ClientRequest.get(url)
+    }
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        err => return .Err("HTTP request failed ($url): ${err.describe()}")
+    }
+    let (status, _headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = try {
+            http.Client.read_body(mut handle, 4096)?
+        } catch {
+            // A body read failure after the headers is real (truncated response / reset);
+            // surface it instead of silently returning a partial success.
+            _ => return .Err("OpenCode HTTP response body read failed (connection closed or response truncated)."),
+        }
+        if chunk.data.len() > 0 && out.len() < 65_536 {
+            out.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done { break }
+    }
+    .Ok((status, out.to_str() ?? ""))
+}
+
+priv fn opencode_create_session(port: u16, auto_approve: bool) -> Result<str, str> needs { http.Client } {
+    let body = if auto_approve {
+        r#"{"permission":[{"permission":"*","pattern":"*","action":"allow"}]}"#
+    } else {
+        "{}"
+    }
+    let url = "http://127.0.0.1:${port}/session"
+    let (status, resp) = opencode_http_request(true, url, body)?
+    if status < 200 || status >= 300 {
+        return .Err("OpenCode /session returned HTTP $status: $resp")
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(resp)
+    let root = std.json.Cursor.new(buf.view_of())
+    let sid = root.str_or("id", "") ?? ""
+    if sid.is_empty() {
+        return .Err("OpenCode /session response missing 'id': $resp")
+    }
+    .Ok(sid)
+}
+
+/// Ensures a persistent, warmed `opencode serve` server is running for `workspace`.
+/// Pre-warms `/config/providers`, `/agent`, and a ready auto-approved session so the
+/// first user message starts streaming without cold-start overhead.
+pub fn ensure_warm_opencode_server(
+    mut srv: WarmOpenCodeServer,
+    workspace: str,
+    base_env: Vec<ShellEnvVar>,
+    on_status: str -> (),
+) -> Result<u16, str> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, http.Client } {
+    let ws = if workspace.trim().is_empty() { "." } else { workspace.trim() }
+    if srv.is_running() && srv.workspace == ws {
+        return .Ok(srv.port)
+    }
+    srv.stop_in_place()
+
+    let .Some(bin_path) = resolve_cli_binary("opencode", base_env) else {
+        return .Err("OpenCode CLI ('opencode') was not found on PATH.")
+    }
+    let port = opencode_pick_free_port()?
+    on_status("warming opencode...")
+
+    let sh = ShellState.new_host(ws)
+    sh.base_env = base_env.clone()
+    let argv: Vec<str> = [bin_path, "serve", "--hostname", "127.0.0.1", "--port", "$port"]
+    let cmd = build_external_command(sh, [], argv, 0u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { path, kind }) => return .Err("Failed to spawn warm OpenCode server ('$path'): $kind")
+    }
+    srv.procs.push(WarmOpenCodeProc { child })
+
+    let health_url = "http://127.0.0.1:${port}/global/health"
+    let healthy = for _ in 0..80 {
+        if (try srv.procs[0].child.try_wait()) is .Ok(.Some(_)) {
+            srv.stop_in_place()
+            return .Err("Warm OpenCode server exited during startup.")
+        }
+        if opencode_http_request(false, health_url, "") is .Ok((st, _)) {
+            if st >= 200 && st < 300 {
+                break true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    } else {
+        false
+    }
+
+    if !healthy {
+        srv.stop_in_place()
+        return .Err("Warm OpenCode server timed out waiting for /global/health.")
+    }
+
+    // Pre-warm provider + agent registries and pre-create one ready session.
+    let _ = opencode_http_request(false, "http://127.0.0.1:${port}/config/providers", "")
+    let _ = opencode_http_request(false, "http://127.0.0.1:${port}/agent", "")
+    if opencode_create_session(port, true) is .Ok(spare_sid) {
+        srv.spare_session_id = spare_sid
+    }
+
+    srv.port = port
+    srv.workspace = ws
+    srv.ready = true
+    on_status("warm")
+    .Ok(port)
+}
+
+priv fn find_warm_oc_session_idx(srv: WarmOpenCodeServer, crimson_sid: i64) -> Option<u64> {
+    for i in 0..srv.sessions.len() {
+        if srv.sessions[i].crimson_session_id == crimson_sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_warm_oc_session(
+    mut srv: WarmOpenCodeServer,
+    crimson_sid: i64,
+    oc_sid: str,
+    history_len: u64,
+    auto_approve: bool,
+) {
+    if find_warm_oc_session_idx(srv, crimson_sid) is .Some(idx) {
+        srv.sessions[idx] = WarmOpenCodeSession {
+            crimson_session_id: crimson_sid,
+            oc_session_id: oc_sid.clone(),
+            last_history_len: history_len,
+            auto_approve,
+        }
+    } else {
+        srv.sessions.push(WarmOpenCodeSession {
+            crimson_session_id: crimson_sid,
+            oc_session_id: oc_sid.clone(),
+            last_history_len: history_len,
+            auto_approve,
+        })
+    }
+}
+
+priv fn clear_warm_oc_session(mut srv: WarmOpenCodeServer, crimson_sid: i64) {
+    if find_warm_oc_session_idx(srv, crimson_sid) is .Some(idx) {
+        // `try_remove` is non-failing: the index came from the same Vec moments ago.
+        let _ = srv.sessions.try_remove(idx)
+    }
+}
+
+/// Streams a turn directly through the warmed background `opencode serve` HTTP + SSE server.
+/// Returns live reasoning (`on_thinking`), text (`on_delta`), token usage, and supports Esc abort.
+pub fn stream_warm_opencode_turn(
+    mut srv: WarmOpenCodeServer,
+    crimson_session_id: i64,
+    cfg: Config,
+    history: Vec<ChatMessage>,
+    workspace_ctx: str,
+    git_branch: str,
+    base_env: Vec<ShellEnvVar>,
+    on_delta: str -> (),
+    on_thinking: str -> (),
+    should_cancel: () -> bool,
+) -> Result<LlmTurn, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Clock,
+    http.Client,
+} {
+    if should_cancel() {
+        return .Ok(LlmTurn { cancelled: true })
+    }
+    let port = ensure_warm_opencode_server(mut srv, cfg.workspace, base_env, { _ => () })?
+
+    // Reuse the session for normal continuations to hit OpenCode's KV prompt cache.
+    let oc_sid = ""
+    let reuse_session = false
+    if find_warm_oc_session_idx(srv, crimson_session_id) is .Some(idx) {
+        let existing = srv.sessions[idx]
+        if existing.auto_approve == cfg.auto_approve
+            && history.len() > existing.last_history_len
+            && history.len() <= existing.last_history_len + 3
+        {
+            oc_sid = existing.oc_session_id.clone()
+            reuse_session = true
+        }
+    }
+
+    if oc_sid.is_empty() {
+        if cfg.auto_approve && !srv.spare_session_id.is_empty() {
+            oc_sid = srv.spare_session_id.clone()
+            srv.spare_session_id = ""
+        } else {
+            oc_sid = opencode_create_session(port, cfg.auto_approve)?
+        }
+    }
+
+    let prompt_text = if reuse_session {
+        build_opencode_delta_prompt(cfg, history)
+    } else {
+        build_cli_chat_prompt(cfg, history, workspace_ctx, git_branch)
+    }
+    if prompt_text.trim().is_empty() {
+        return .Ok(LlmTurn {})
+    }
+
+    // 1) Open SSE stream BEFORE posting prompt_async so zero events can be missed.
+    let sse_url = "http://127.0.0.1:${port}/event"
+    let sse_req = http.ClientRequest.get(sse_url)
+    sse_req = try {
+        sse_req.with_header("Accept", "text/event-stream")?
+    } catch {
+        _ => return .Err("Invalid Accept header for OpenCode SSE")
+    }
+    let sse_opened = try {
+        http.Client.open(sse_req)?
+    } catch {
+        err => {
+            srv.stop_in_place()
+            return .Err("OpenCode SSE connect failed: ${err.describe()}")
+        }
+    }
+    let (sse_status, _sse_hdrs, sse_handle) = http.OpenedResponse.into_parts(move sse_opened)
+    defer http.Client.close_body_quiet(move sse_handle)
+    if sse_status < 200 || sse_status >= 300 {
+        return .Err("OpenCode /event returned HTTP $sse_status")
+    }
+
+    // 2) Dispatch prompt asynchronously to the warm server.
+    let body = build_opencode_prompt_body(prompt_text, cfg.model, cfg.mode)
+    let post_url = "http://127.0.0.1:${port}/session/${oc_sid}/prompt_async"
+    let (post_status, post_resp) = opencode_http_request(true, post_url, body)?
+    if post_status < 200 || post_status >= 300 {
+        clear_warm_oc_session(mut srv, crimson_session_id)
+        return .Err("OpenCode prompt_async returned HTTP $post_status: $post_resp")
+    }
+
+    // 3) Stream SSE events until session.idle, session.error, or cancellation.
+    let sse_st = OpenCodeSseState {}
+    let line_buf = std.bytes.Bytes.new()
+    let cancelled = false
+
+    loop {
+        if should_cancel() {
+            cancelled = true
+            let _ = opencode_http_request(true, "http://127.0.0.1:${port}/session/${oc_sid}/abort", "{}")
+            break
+        }
+        let chunk = try {
+            http.Client.read_body(mut sse_handle, 4096)?
+        } catch {
+            err => return .Err("OpenCode SSE read failed: ${err.describe()}")
+        }
+        let data = chunk.data.view_of()
+        for i in 0..data.len() {
+            let b = data[i]
+            if b == '\n' {
+                let line = (line_buf.to_str() ?? "").trim()
+                line_buf.clear()
+                if line.starts_with("data:") {
+                    let pv: view str = line[5..]
+                    process_opencode_sse_payload(pv.to_owned(), oc_sid, mut sse_st, on_delta, on_thinking)
+                    if !sse_st.pending_perm_id.is_empty() && cfg.auto_approve {
+                        let perm_id = sse_st.pending_perm_id.clone()
+                        sse_st.pending_perm_id = ""
+                        let _ = opencode_http_request(
+                            true,
+                            "http://127.0.0.1:${port}/api/session/${oc_sid}/permission/${perm_id}/reply",
+                            r#"{"reply":"always"}"#,
+                        )
+                    }
+                    if sse_st.done { break }
+                }
+            } else if b != '\r' {
+                line_buf.push_byte(b)
+            }
+        }
+        if sse_st.done || chunk.done { break }
+    }
+
+    if cancelled {
+        clear_warm_oc_session(mut srv, crimson_session_id)
+        return .Ok(LlmTurn {
+            text: sse_st.full_text.trim(),
+            thinking: sse_st.full_thinking.trim(),
+            usage: sse_st.usage,
+            cancelled: true,
+        })
+    }
+
+    let final_text = sse_st.full_text.trim()
+    let final_think = sse_st.full_thinking.trim()
+    if !sse_st.error.is_empty() && final_text.is_empty() {
+        clear_warm_oc_session(mut srv, crimson_session_id)
+        return .Err("OpenCode error: ${sse_st.error}")
+    }
+
+    upsert_warm_oc_session(mut srv, crimson_session_id, oc_sid, history.len(), cfg.auto_approve)
+    .Ok(LlmTurn {
+        text: final_text,
+        thinking: final_think,
+        usage: sse_st.usage,
+        cancelled: false,
+    })
+}

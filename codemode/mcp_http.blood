@@ -1,0 +1,281 @@
+namespace crimson
+
+priv fn mcp_http_post(
+    srv: McpServerConfig,
+    base_env: Vec<ShellEnvVar>,
+    body_json: str,
+    session_id: str,
+) -> Result<(str, str), str> needs { http.Client } {
+    let req = http.ClientRequest.post(srv.url).with_json_body(body_json)
+    req = try {
+        req.with_header("Accept", "application/json, text/event-stream")?
+    } catch {
+        _ => return .Err("Failed setting Accept header")
+    }
+    if !session_id.is_empty() {
+        req = try {
+            req.with_header("Mcp-Session-Id", session_id)?
+        } catch {
+            _ => return .Err("Invalid Mcp-Session-Id header")
+        }
+    }
+    for h in srv.headers {
+        let hval = expand_config_env_refs(h.value, base_env)
+        req = try {
+            req.with_header(h.key, hval)?
+        } catch {
+            _ => return .Err("Invalid MCP header '${h.key}'")
+        }
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r
+        .Err(err) => return .Err("MCP HTTP request failed for '${srv.name}': ${err.describe()}")
+    }
+    let next_sid = resp.header("Mcp-Session-Id") ?? session_id.clone()
+    let body = resp.text() ?? ""
+    if !resp.is_ok() {
+        return .Err("MCP HTTP ${resp.status} from '${srv.name}': $body")
+    }
+    .Ok((body, next_sid))
+}
+
+priv fn mcp_http_exchange(
+    srv: McpServerConfig,
+    base_env: Vec<ShellEnvVar>,
+    second_req_json: str,
+    target_id: u64,
+) -> Result<str, str> needs { http.Client } {
+    let sid = ""
+    // Best-effort initialize (some stateless HTTP MCP endpoints accept direct calls without initialize)
+    if mcp_http_post(srv, base_env, mcp_build_initialize_req(1), "") is .Ok((_, new_sid)) {
+        sid = new_sid
+        let _ = mcp_http_post(srv, base_env, mcp_build_initialized_notif(), sid)
+    }
+    let (raw_body, _) = match mcp_http_post(srv, base_env, second_req_json, sid) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    match extract_jsonrpc_response_by_id(raw_body, target_id) {
+        .Some(resp) => .Ok(resp)
+        .None => .Ok(raw_body)
+    }
+}
+
+/// Introspects all tools exposed by one configured MCP server.
+pub fn mcp_discover_server_tools(
+    srv: McpServerConfig,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+) -> Result<Vec<McpToolDef>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let list_req = mcp_build_tools_list_req(2)
+    let raw_resp = if !srv.url.is_empty() {
+        mcp_http_exchange(srv, base_env, list_req, 2)
+    } else {
+        mcp_stdio_exchange(srv, base_env, workspace, list_req, 2, 15_000)
+    }
+    match raw_resp {
+        .Ok(resp) => parse_mcp_tools_list_response(srv.name, resp)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Syncs all enabled MCP servers in `mcp_config_path`, caches discovered tools to `catalog_path`,
+/// and returns `(all_tools, log_lines)`.
+pub fn mcp_sync_all_servers(
+    mcp_config_path: str,
+    catalog_path: str,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+) -> (Vec<McpToolDef>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let servers = load_mcp_config(mcp_config_path)
+    let all_tools: Vec<McpToolDef> = []
+    let logs: Vec<str> = []
+    if servers.is_empty() {
+        logs.push("No MCP servers configured in $mcp_config_path (built-in Crimson Blood SDK is still active).")
+        let _ = save_mcp_catalog(catalog_path, all_tools)
+        return (all_tools, logs)
+    }
+    for srv in servers {
+        if !srv.enabled {
+            logs.push("skip ${srv.name} (disabled)")
+            continue
+        }
+        match mcp_discover_server_tools(srv, base_env, workspace) {
+            .Ok(tools) => {
+                logs.push("ok ${srv.name}: ${tools.len()} tool(s)")
+                for t in move tools { all_tools.push(move t) }
+            }
+            .Err(err) => {
+                logs.push("err ${srv.name}: $err")
+            }
+        }
+    }
+    if save_mcp_catalog(catalog_path, all_tools) is .Err(e) {
+        logs.push("warning saving catalog: $e")
+    }
+    (all_tools, logs)
+}
+
+/// Execution-mode flags for an MCP tool call. Grouped into one struct so adjacent
+/// booleans (`read_only` vs `mode_aware`) cannot be transposed at call sites.
+@derive(Copy)
+pub struct McpCallFlags {
+    /// Block tool names that do not look read-only when the adapter is not mode-aware.
+    pub read_only: bool = false
+    /// Scoped/mode-aware adapter: receives CRIMSON_MCP_MODE and per-mode sessions.
+    pub mode_aware: bool = false
+}
+
+/// Executes one MCP tool call reusing persistent stdio child sessions in `pool`.
+/// Keeps native proxies like Roblox `StudioMCP.exe` alive across calls in a Code Mode run and
+/// automatically waits briefly for Studio's WebSocket registration on a fresh `list_roblox_studios`.
+pub fn mcp_call_tool_pooled(
+    mut pool: McpStdioPool,
+    servers: Vec<McpServerConfig>,
+    server_name: str,
+    tool_name: str,
+    args_json: str,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+    flags: McpCallFlags,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let read_only = flags.read_only
+    let mode_aware = flags.mode_aware
+    if read_only && !mode_aware {
+        let low = std.text.ascii_lower_str(tool_name)
+        let looks_read = low.starts_with("get_") || low.starts_with("list_") || low.starts_with("read_") || low.starts_with("search_") || low.starts_with("find_") || low.starts_with("query_") || low.starts_with("describe_") || low.starts_with("inspect_") || low.starts_with("show_") || low.starts_with("fetch_")
+        if !looks_read {
+            return ToolOutput {
+                ok: false,
+                summary: "mcp:$server_name.$tool_name blocked in PLAN mode",
+                body: "PLAN mode blocks potentially mutating MCP calls ('$tool_name'). Switch to BUILD mode (Tab) to run it.",
+            }
+        }
+    }
+
+    let target_low = std.text.ascii_lower_str(server_name.trim())
+    let found: Option<McpServerConfig> = .None
+    for s in servers {
+        if std.text.ascii_lower_str(s.name) == target_low {
+            found = .Some(s.clone())
+            break
+        }
+    }
+    let srv = match found {
+        .Some(s) => s
+        .None => return ToolOutput {
+            ok: false,
+            summary: "mcp server '$server_name' not found",
+            body: "No MCP server named '$server_name' in .crimson/mcp.json. Run 'crimson mcp list' or '/mcp add'.",
+        }
+    }
+    if !srv.enabled {
+        return ToolOutput {
+            ok: false,
+            summary: "mcp server '$server_name' disabled",
+            body: "MCP server '$server_name' is disabled in .crimson/mcp.json.",
+        }
+    }
+
+    if mode_aware {
+        if !srv.url.is_empty() {
+            return ToolOutput { ok: false, summary: "stdio required", body: "Scoped MCP actions require a mode-aware stdio adapter." }
+        }
+        srv.env.push(ShellEnvVar { key: "CRIMSON_MCP_MODE", value: if read_only { "plan" } else { "build" } })
+    }
+
+    if !srv.url.is_empty() {
+        let req_json = mcp_build_tools_call_req(3, tool_name, args_json)
+        return match mcp_http_exchange(srv, base_env, req_json, 3) {
+            .Err(err) => ToolOutput {
+                ok: false,
+                summary: "mcp:$server_name.$tool_name error",
+                body: err,
+            }
+            .Ok(resp_json) => {
+                let (ok, body) = parse_mcp_tools_call_response(resp_json)
+                ToolOutput {
+                    ok,
+                    summary: if ok { "mcp:$server_name.$tool_name ok" } else { "mcp:$server_name.$tool_name failed" },
+                    body: trunc_output(body, 20_000),
+                }
+            }
+        }
+    }
+
+    let timeout_ms: u64 = if mode_aware { 130_000u64 } else { 30_000u64 }
+    let sess_key = if mode_aware {
+        "${target_low}:${if read_only { "plan" } else { "build" }}"
+    } else {
+        target_low
+    }
+    let (idx, freshly_spawned) = match mcp_pool_get_or_spawn(mut pool, sess_key, srv, base_env, workspace, timeout_ms) {
+        .Ok(pair) => pair
+        .Err(err) => return ToolOutput {
+            ok: false,
+            summary: "mcp:$server_name.$tool_name error",
+            body: err,
+        }
+    }
+
+    let req_id = pool.sessions[idx].next_id
+    pool.sessions[idx].next_id += 1u64
+    let req_json = mcp_build_tools_call_req(req_id, tool_name, args_json)
+    let first_resp = match mcp_live_stdio_send_req(mut pool.sessions[idx], req_json, req_id, timeout_ms) {
+        .Ok(r) => r
+        .Err(err) => {
+            if (try pool.sessions.remove(idx)) is .Ok(dead) {
+                let McpLiveStdio { child, .. } = move dead
+                child.abort()
+            }
+            return ToolOutput {
+                ok: false,
+                summary: "mcp:$server_name.$tool_name error",
+                body: err,
+            }
+        }
+    }
+
+    let (ok, body) = parse_mcp_tools_call_response(first_resp)
+    // Native Roblox StudioMCP.exe takes ~1-10s on first spawn for open Studio instances to register
+    // over its local WebSocket proxy. Poll the same live session until Studio appears.
+    if freshly_spawned && ok && tool_name == "list_roblox_studios" && mcp_studio_list_empty(body) {
+        let wait_deadline = std.sys.Clock.now() + 12_000_000_000u64
+        while std.sys.Clock.now() < wait_deadline {
+            std.sys.Clock.sleep(std.time.millis(500i64))
+            let poll_id = pool.sessions[idx].next_id
+            pool.sessions[idx].next_id += 1u64
+            let poll_req = mcp_build_tools_call_req(poll_id, tool_name, args_json)
+            match mcp_live_stdio_send_req(mut pool.sessions[idx], poll_req, poll_id, 5_000u64) {
+                .Ok(poll_resp) => {
+                    let (pok, pbody) = parse_mcp_tools_call_response(poll_resp)
+                    ok = pok
+                    body = pbody
+                    if !pok || !mcp_studio_list_empty(body) { break }
+                }
+                .Err(_) => break
+            }
+        }
+    }
+
+    ToolOutput {
+        ok,
+        summary: if ok { "mcp:$server_name.$tool_name ok" } else { "mcp:$server_name.$tool_name failed" },
+        body: trunc_output(body, 20_000),
+    }
+}
+
+/// Executes one standalone MCP tool call over stdio or HTTP JSON-RPC 2.0 on behalf of Crimson Code Mode.
+pub fn mcp_call_tool(
+    servers: Vec<McpServerConfig>,
+    server_name: str,
+    tool_name: str,
+    args_json: str,
+    base_env: Vec<ShellEnvVar>,
+    workspace: str,
+    flags: McpCallFlags,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let tmp_pool = McpStdioPool.new()
+    defer McpStdioPool.close_all(move tmp_pool)
+    mcp_call_tool_pooled(mut tmp_pool, servers, server_name, tool_name, args_json, base_env, workspace, flags)
+}

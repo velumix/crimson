@@ -1,0 +1,198 @@
+namespace crimson
+
+test "crimson shell lexer parser pipes redirects vars globs and builtins" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/a.blood", "fn alpha() {}\nfn beta() {}\n")?
+        std.sys.write_text("src/b.blood", "fn gamma() {}\nfn alpha_two() {}\n")?
+        std.sys.write_text("notes.txt", "cherry\napple\nbanana\napple\n")?
+
+        let sh = ShellState.new_sandboxed(".")
+
+        // Variables, quoting, && / || chaining
+        let r1 = shell_eval(mut sh, r#"NAME=Crimson; echo "hello $NAME" && echo 'raw $NAME'"#, 5_000_000_000)
+        assert r1.ok
+        assert r1.stdout == "hello Crimson\nraw $$NAME\n"
+
+        // Short-circuit && and ||
+        let r2 = shell_eval(mut sh, "false && echo nope || echo recovered", 5_000_000_000)
+        assert r2.ok
+        assert r2.stdout == "recovered\n"
+
+        // Pipelines across built-ins (sort -u | head -n 2 | wc -l)
+        let r3 = shell_eval(mut sh, "cat notes.txt | sort -u | head -n 2", 5_000_000_000)
+        assert r3.ok
+        assert r3.stdout == "apple\nbanana\n"
+
+        // Wildcard globbing + grep -n + wc -l
+        let r4 = shell_eval(mut sh, "cd src && grep -n alpha *.blood | wc -l", 5_000_000_000)
+        assert r4.ok
+        assert r4.stdout.trim() == "2"
+        assert sh.cwd == "src"
+
+        // Persistent cd and sandbox escape rejection
+        let r_esc = shell_eval(mut sh, "cd ../..", 5_000_000_000)
+        assert !r_esc.ok
+        assert r_esc.stderr.contains("escapes workspace root")
+
+        // cd - returns to workspace root
+        let r_back = shell_eval(mut sh, "cd - && pwd", 5_000_000_000)
+        assert r_back.ok
+        assert sh.cwd == ""
+
+        // Redirections > and >> and < and command substitution $(...)
+        let r_redir = shell_eval(mut sh, r#"echo line1 > out.txt && echo line2 >> out.txt && COUNT=$(wc -l < out.txt) && echo "lines=$COUNT""#, 5_000_000_000)
+        assert r_redir.ok
+        assert r_redir.stdout.trim() == "lines=2"
+
+        // File ops: mkdir, cp, mv, test, rm
+        let r_fs = shell_eval(mut sh, "mkdir -p tmp/sub && cp out.txt tmp/sub/copy.txt && test -f tmp/sub/copy.txt && mv tmp/sub/copy.txt tmp/moved.txt && rm -rf tmp && ! test -e tmp", 5_000_000_000)
+        assert r_fs.ok
+
+        // tr character range expansion
+        let r_tr = shell_eval(mut sh, "echo hello | tr a-z A-Z", 5_000_000_000)
+        assert r_tr.ok
+        assert r_tr.stdout == "HELLO\n"
+
+        // Read-only mode blocks mutations cleanly while allowing reads
+        sh.read_only = true
+        let r_ro_read = shell_eval(mut sh, "cat out.txt | head -n 1", 5_000_000_000)
+        assert r_ro_read.ok
+        assert r_ro_read.stdout == "line1\n"
+        let r_ro_write = shell_eval(mut sh, "echo nope > blocked.txt", 5_000_000_000)
+        assert !r_ro_write.ok
+        assert r_ro_write.stderr.contains("read-only")
+    }
+}
+
+test "crsh power replacement control flow math aliases functions json sha256 tree du" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        std.sys.Fs.make_dir_all("proj/sub")?
+        std.sys.write_text("proj/data.json", "{\"user\":{\"name\":\"Crimson\",\"roles\":[\"admin\",\"dev\"]}}\n")?
+        std.sys.write_text("proj/sub/hello.txt", "alpha 10\nbeta 20\n")?
+
+        let sh = ShellState.new_sandboxed(".")
+
+        // Arithmetic $(( ... ))
+        let r_math = shell_eval(mut sh, r#"X=6; echo $((X * 7 + 0))"#, 5_000_000_000)
+        assert r_math.ok
+        assert r_math.stdout.trim() == "42"
+
+        // Control flow: if/then/else/fi + for/in/do/done + seq
+        let r_loop = shell_eval(mut sh, r#"SUM=0; for n in $(seq 1 4); do SUM=$((SUM + n)); done; if test $SUM -eq 10; then echo OK_$SUM; else echo BAD; fi"#, 5_000_000_000)
+        assert r_loop.ok
+        assert r_loop.stdout.trim() == "OK_10"
+
+        // User-defined function with positional arg $1
+        let r_fn = shell_eval(mut sh, r#"fn greet() {
+  echo "Hi $1"
+}
+greet Blood"#, 5_000_000_000)
+        assert r_fn.ok
+        assert r_fn.stdout.trim() == "Hi Blood"
+
+        // User alias + PowerShell muscle-memory aliases (gc, sls, dir)
+        let r_al = shell_eval(mut sh, "alias hi='echo aliased'\nhi && gc proj/sub/hello.txt | sls beta | cols 2", 5_000_000_000)
+        assert r_al.ok
+        assert r_al.stdout.contains("aliased")
+        assert r_al.stdout.contains("20")
+
+        // Pure-Blood json query + keys + len
+        let r_json = shell_eval(mut sh, "json .user.name proj/data.json && json --len .user.roles proj/data.json", 5_000_000_000)
+        assert r_json.ok
+        assert r_json.stdout == "Crimson\n2\n"
+
+        // Pure-Blood sha256 + tree + du + replace
+        let r_sha = shell_eval(mut sh, "printf 'abc' | sha256", 5_000_000_000)
+        assert r_sha.ok
+        assert r_sha.stdout.starts_with("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        let r_tree = shell_eval(mut sh, "tree proj && du proj", 5_000_000_000)
+        assert r_tree.ok
+        assert r_tree.stdout.contains("data.json")
+        assert r_tree.stdout.contains("hello.txt")
+
+        let r_rep = shell_eval(mut sh, "echo hello world | replace world Blood", 5_000_000_000)
+        assert r_rep.ok
+        assert r_rep.stdout.trim() == "hello Blood"
+
+        // elif chain + nested for/while loops + echo -e
+        let r_elif = shell_eval(mut sh, r#"V=2; if test $V -eq 1; then echo one; elif test $V -eq 2; then echo two; else echo other; fi"#, 5_000_000_000)
+        assert r_elif.ok
+        assert r_elif.stdout.trim() == "two"
+
+        let r_nested = shell_eval(mut sh, r#"TOT=0; for a in 1 2; do B=0; while test $B -lt 2; do TOT=$((TOT + 1)); B=$((B + 1)); done; done; echo $TOT"#, 5_000_000_000)
+        assert r_nested.ok
+        assert r_nested.stdout.trim() == "4"
+
+        let r_echo_e = shell_eval(mut sh, r#"echo -e "a\nb""#, 5_000_000_000)
+        assert r_echo_e.ok
+        assert r_echo_e.stdout == "a\nb\n"
+    }
+}
+
+test "crsh readline completion ghost suggestions reverse search and word delete" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/main.blood", "fn main() {}\n")?
+        std.sys.write_text("src/shell.blood", "fn sh() {}\n")?
+
+        let sh = ShellState.new_sandboxed(".")
+        sh.aliases.push(ShellEnvVar { key: "ll", value: "ls -la" })
+
+        let (s1, c1) = complete_shell_token(sh, "sha", 3u64)
+        assert s1 == 0u64
+        assert c1.len() >= 2
+        assert c1[0] == "sha1"
+        assert c1[1] == "sha256"
+
+        let (s2, c2) = complete_shell_token(sh, "cat src/m", 9u64)
+        assert s2 == 4u64
+        assert c2 == ["src/main.blood"]
+
+        let hist: Vec<str> = ["blood check", "git status", "blood test --all"]
+        assert find_ghost_suggestion(hist, "blood t") == "est --all"
+        assert find_reverse_history_match(hist, "stat") == "git status"
+
+        let (t3, p3) = delete_prev_word("git commit -m", 13u64)
+        assert t3 == "git commit "
+        assert p3 == 11u64
+    }
+}
+
+test "crsh platform routing preserves argv and selects WSL only on request" {
+    let sh = ShellState.new_host(".")
+    assert wsl_options("", "").is_empty()
+    assert platform_argv(sh, [], ["win"], false).is_err()
+    assert platform_argv(sh, [], ["linux"], false).is_err()
+    assert platform_argv(sh, [], ["linux", ""], false).is_err()
+    assert platform_argv(sh, [], ["winpath", "a", "b"], false).is_err()
+    if std.os.target() is .Windows {
+        let extra: Vec<ShellEnvVar> = [
+            ShellEnvVar { key: "CRSH_WSL_DISTRO", value: "My Distro" },
+            ShellEnvVar { key: "CRSH_WSL_USER", value: "dev" },
+        ]
+        let exe = wsl_program("C:\\Windows")
+        let args = platform_argv(sh, extra, ["linux", "printf", "%s", "a b|c", ""], false).ok() ?? []
+        assert args == [exe.clone(), "--distribution", "My Distro", "--user", "dev", "--exec", "printf", "%s", "a b|c", ""]
+        assert (platform_argv(sh, [], ["linux"], true).ok() ?? []) == [exe.clone()]
+        assert (platform_argv(sh, [], ["win", "curl", "a b"], false).ok() ?? []) == ["curl", "a b"]
+        assert (platform_argv(sh, [], ["linuxpath"], false).ok() ?? []) == [exe.clone(), "--exec", "wslpath", "-a", "-u", "."]
+        assert (platform_argv(sh, [], ["winpath", "/tmp/a b"], false).ok() ?? []) == [exe, "--exec", "wslpath", "-a", "-w", "/tmp/a b"]
+    }
+}
+
+test "crsh platform commands respect sandbox and read-only mode" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sandbox = ShellState.new_sandboxed(".")
+        let restricted = ShellState.new_host(".")
+        restricted.read_only = true
+        for name in ["win", "linux", "linuxpath", "winpath"] {
+            assert is_shell_builtin(name)
+            let denied = shell_eval(mut sandbox, "$name echo", 0)
+            assert !denied.ok && denied.stderr.contains("unrestricted")
+            let ro = shell_eval(mut restricted, "$name echo", 0)
+            assert !ro.ok && ro.stderr.contains("unrestricted")
+        }
+    }
+}

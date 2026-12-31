@@ -1,0 +1,227 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// PowerShell Muscle-Memory Aliases & User Aliases / Functions
+// ---------------------------------------------------------------------------
+
+/// Maps PowerShell cmdlet muscle-memory names to Pure-Blood `crsh` built-ins.
+pub fn resolve_powershell_builtin_alias(cmd: str) -> Option<Vec<str>> {
+    let low = std.text.ascii_lower_str(cmd.trim())
+    if low == "dir" || low == "gci" || low == "get-childitem" {
+        .Some(["ls", "-l"])
+    } else if low == "gc" || low == "get-content" {
+        .Some(["cat"])
+    } else if low == "gl" || low == "get-location" {
+        .Some(["pwd"])
+    } else if low == "del" || low == "ri" || low == "remove-item" {
+        .Some(["rm"])
+    } else if low == "copy" || low == "copy-item" {
+        .Some(["cp"])
+    } else if low == "move" || low == "move-item" {
+        .Some(["mv"])
+    } else if low == "md" || low == "new-item" {
+        .Some(["mkdir"])
+    } else if low == "cls" || low == "clear-host" {
+        .Some(["clear"])
+    } else if low == "gcm" || low == "get-command" || low == "where" {
+        .Some(["which"])
+    } else if low == "sls" || low == "select-string" {
+        .Some(["grep"])
+    } else if low == "get-filehash" {
+        .Some(["sha256"])
+    } else if low == "get-process" || low == "gps" {
+        .Some(["ps"])
+    } else if low == "stop-process" || low == "spps" {
+        .Some(["kill"])
+    } else if low == "invoke-restmethod" || low == "invoke-webrequest" || low == "irm" || low == "iwr" {
+        .Some(["fetch"])
+    } else if low == "start-process" {
+        .Some(["open"])
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PowerShell-Replacement Pure-Blood Built-ins (ZERO powershell.exe!)
+// ---------------------------------------------------------------------------
+
+pub fn is_power_shell_builtin(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == "fetch" || low == "curl" || low == "irm" || low == "iwr"
+        || low == "json" || low == "sha256" || low == "sha1" || low == "hash"
+        || low == "tree" || low == "du" || low == "replace" || low == "cols"
+        || low == "xargs" || low == "time" || low == "date" || low == "sleep"
+        || low == "seq" || low == "uname" || low == "sysinfo" || low == "path"
+        || low == "open" || low == "start" || low == "ps" || low == "kill"
+        || low == "alias" || low == "unalias" || low == "source" || low == "."
+        || low == "install-shell" || low == "uninstall-shell"
+        || (resolve_powershell_builtin_alias(low) is .Some(_))
+}
+
+/// Dispatcher for all new Pure-Blood PowerShell-replacement built-ins.
+pub fn run_power_shell_builtin(
+    mut s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    stdin_data: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> Option<StageResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let low = std.text.ascii_lower_str(args[0])
+
+    // Built-in PowerShell muscle-memory aliases (dir, gc, gl, del, copy, move, md, cls, gcm, sls, irm, gps...)
+    if resolve_powershell_builtin_alias(low) is .Some(mapped) {
+        let expanded: Vec<str> = []
+        for m in mapped { expanded.push(m.clone()) }
+        for i in 1..args.len() { expanded.push(args[i].clone()) }
+        if is_power_shell_builtin(expanded[0]) && expanded[0] != args[0] {
+            return run_power_shell_builtin(mut s, extra, expanded, stdin_data, timeout_ns, depth)
+        }
+        return .Some(run_shell_builtin(mut s, extra, expanded, stdin_data, timeout_ns))
+    }
+
+    if low == "fetch" || low == "curl" {
+        return .Some(builtin_fetch(s, args, stdin_data))
+    }
+    if low == "json" {
+        return .Some(builtin_json(s, args, stdin_data))
+    }
+    if low == "sha256" || low == "hash" {
+        return .Some(builtin_hash(s, args, stdin_data, false))
+    }
+    if low == "sha1" {
+        return .Some(builtin_hash(s, args, stdin_data, true))
+    }
+    if low == "tree" {
+        return .Some(builtin_tree(s, args))
+    }
+    if low == "du" {
+        return .Some(builtin_du(s, args))
+    }
+    if low == "replace" {
+        return .Some(builtin_replace(s, args, stdin_data))
+    }
+    if low == "cols" {
+        return .Some(builtin_cols(args, stdin_data))
+    }
+    if low == "seq" {
+        return .Some(builtin_seq(args))
+    }
+    if low == "date" {
+        return .Some(builtin_date(args))
+    }
+    if low == "sleep" {
+        return .Some(builtin_sleep(args))
+    }
+    if low == "uname" {
+        let os_s = match std.os.target() {
+            .Windows => "Windows_NT"
+            .MacOs => "Darwin"
+            .Linux => "Linux"
+            _ => "Unknown"
+        }
+        return .Some(StageResult { code: 0, stdout: "$os_s\n", stderr: "" })
+    }
+    if low == "sysinfo" {
+        return .Some(builtin_sysinfo(s))
+    }
+    if low == "path" {
+        return .Some(builtin_path(mut s, args))
+    }
+    if low == "open" || low == "start" {
+        return .Some(builtin_open(s, args))
+    }
+    if low == "ps" {
+        return .Some(builtin_ps(args))
+    }
+    if low == "kill" {
+        return .Some(builtin_kill(s, args))
+    }
+    if low == "install-shell" {
+        return .Some(match install_crsh_as_windows_default(s) {
+            .Ok(msg) => StageResult { code: 0, stdout: msg, stderr: "" }
+            .Err(e) => StageResult { code: 1, stdout: "", stderr: "install-shell: $e\n" }
+        })
+    }
+    if low == "uninstall-shell" {
+        return .Some(match uninstall_crsh_windows_default(s) {
+            .Ok(msg) => StageResult { code: 0, stdout: msg, stderr: "" }
+            .Err(e) => StageResult { code: 1, stdout: "", stderr: "uninstall-shell: $e\n" }
+        })
+    }
+    if low == "alias" {
+        if args.len() == 1u64 {
+            let b = std.bytes.Bytes.new()
+            for kv in s.aliases {
+                b.push_str("alias ${kv.key}='${kv.value}'\n")
+            }
+            return .Some(StageResult { code: 0, stdout: b.to_str() ?? "", stderr: "" })
+        }
+        for i in 1..args.len() {
+            let a = args[i]
+            if (try a.find("=")) is .Ok(eq) {
+                let kv: view str = a[0..eq]
+                let k = kv.to_owned().trim()
+                let vv: view str = a[(eq + 1u64)..]
+                let v = vv.to_owned().trim()
+                if !k.is_empty() { shell_set_alias(mut s, k, v) }
+            }
+        }
+        return .Some(StageResult { code: 0, stdout: "", stderr: "" })
+    }
+    if low == "unalias" {
+        for i in 1..args.len() { let _ = shell_unset_alias(mut s, args[i]) }
+        return .Some(StageResult { code: 0, stdout: "", stderr: "" })
+    }
+    if low == "source" || low == "." {
+        if args.len() < 2u64 {
+            return .Some(StageResult { code: 1, stdout: "", stderr: "Usage: source <script.crsh>\n" })
+        }
+        let body = match read_file_or_err(s, args[1]) {
+            .Ok(t) => t
+            .Err(e) => return .Some(StageResult { code: 1, stdout: "", stderr: "source: $e\n" })
+        }
+        let r = shell_eval_depth(mut s, body, timeout_ns, depth + 1u64)
+        return .Some(StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr })
+    }
+    if low == "time" {
+        if args.len() < 2u64 {
+            return .Some(StageResult { code: 1, stdout: "", stderr: "Usage: time <command...>\n" })
+        }
+        let cmd_b = std.bytes.Bytes.new()
+        for i in 1..args.len() {
+            if i > 1u64 { cmd_b.push_byte(' ') }
+            cmd_b.push_str(args[i])
+        }
+        let t0 = std.perf.now_ns()
+        let r = shell_eval_depth(mut s, cmd_b.to_str() ?? "", timeout_ns, depth + 1u64)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        return .Some(StageResult { code: r.exit_code, stdout: r.stdout, stderr: "${r.stderr}[time: ${ms}ms]\n" })
+    }
+    if low == "xargs" {
+        let base_cmd = if args.len() >= 2u64 {
+            let b = std.bytes.Bytes.new()
+            for i in 1..args.len() {
+                if i > 1u64 { b.push_byte(' ') }
+                b.push_str(args[i])
+            }
+            b.to_str() ?? "echo"
+        } else {
+            "echo"
+        }
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let last_code: u64 = 0
+        for line in stdin_data.lines() {
+            let item = line.trim()
+            if item.is_empty() { continue }
+            let r = shell_eval_depth(mut s, "${base_cmd} ${item}", timeout_ns, depth + 1u64)
+            out.push_str(r.stdout)
+            err.push_str(r.stderr)
+            last_code = r.exit_code
+        }
+        return .Some(StageResult { code: last_code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" })
+    }
+    .None
+}

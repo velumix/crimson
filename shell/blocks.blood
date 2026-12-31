@@ -1,0 +1,324 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Structured Scripting Control Flow (`if/then/else/fi`, `for/in/do/done`, `while/do/done`, `fn`)
+// ---------------------------------------------------------------------------
+
+priv fn strip_line_comment(line: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '\'' && !in_dq { in_sq = !in_sq }
+        else if b == '"' && !in_sq { in_dq = !in_dq }
+        else if b == '#' && !in_sq && !in_dq && (i == 0u64 || line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') {
+            let hv: view str = line[0..i]
+            return hv.to_owned().trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn push_control_stmt(mut out: Vec<str>, raw_stmt: str) {
+    let s = raw_stmt.trim()
+    if s.is_empty() { return }
+    if s.starts_with("do ") {
+        out.push("do")
+        let rest_v: view str = s[3..]
+        push_control_stmt(mut out, rest_v.to_owned())
+    } else if s.starts_with("then ") {
+        out.push("then")
+        let rest_v: view str = s[5..]
+        push_control_stmt(mut out, rest_v.to_owned())
+    } else if s.starts_with("else ") {
+        out.push("else")
+        let rest_v: view str = s[5..]
+        push_control_stmt(mut out, rest_v.to_owned())
+    } else {
+        out.push(s)
+    }
+}
+
+priv fn split_control_statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in script.replace("\r\n", "\n").lines() {
+        let clean = strip_line_comment(raw_line)
+        if clean.is_empty() { continue }
+        // Split top-level semicolons outside quotes so single-line `for x in a b; do echo $x; done` works!
+        let cur = std.bytes.Bytes.new()
+        let in_sq = false
+        let in_dq = false
+        let paren_d: u64 = 0
+        for i in 0..clean.len() {
+            let b = clean.byte(i)
+            if b == '\'' && !in_dq { in_sq = !in_sq; cur.push_byte(b) }
+            else if b == '"' && !in_sq { in_dq = !in_dq; cur.push_byte(b) }
+            else if !in_sq && !in_dq && b == '(' { paren_d += 1; cur.push_byte(b) }
+            else if !in_sq && !in_dq && b == ')' && paren_d > 0u64 { paren_d -= 1; cur.push_byte(b) }
+            else if !in_sq && !in_dq && paren_d == 0u64 && b == ';' {
+                let s = (cur.to_str() ?? "").trim()
+                if !s.is_empty() { push_control_stmt(mut out, s) }
+                cur.clear()
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        let tail = (cur.to_str() ?? "").trim()
+        if !tail.is_empty() { push_control_stmt(mut out, tail) }
+    }
+    out
+}
+
+/// Returns `true` when `script` uses structured control flow (`if`/`for`/`while`/`fn ... {`) or comments.
+pub fn script_needs_block_evaluator(script: str) -> bool {
+    for raw_line in script.lines() {
+        let t = raw_line.trim()
+        if t.starts_with("#") || t.starts_with("if ") || t.starts_with("for ") || t.starts_with("while ") || t.starts_with("fn ") {
+            return true
+        }
+        if t.contains("() {") || t.contains("; then") || t.contains("; do") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_lines_vec(lines: Vec<str>, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in start..end {
+        if i > start { b.push_byte('\n') }
+        b.push_str(lines[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn find_matching_block_end(stmts: Vec<str>, start_idx: u64, open_kw: str, close_kw: str) -> Option<u64> {
+    let nesting: u64 = 1
+    let i = start_idx + 1u64
+    let is_loop = close_kw == "done"
+    while i < stmts.len() {
+        let t = stmts[i]
+        let opens_nested = if is_loop {
+            t.starts_with("for ") || t == "for" || t.starts_with("while ") || t == "while"
+        } else {
+            t.starts_with("${open_kw} ") || t == open_kw
+        }
+        if opens_nested {
+            nesting += 1
+        } else if t == close_kw {
+            nesting -= 1
+            if nesting == 0u64 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Evaluates structured Pure-Blood shell blocks (`if`/`for`/`while`/`fn`) while delegating simple pipelines
+/// back into `shell_eval_pipeline_chunk`.
+pub fn eval_structured_shell_blocks(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    if depth > 12u64 {
+        return ShellResult { ok: false, exit_code: 1, stdout: "", stderr: "crsh: maximum recursion depth reached\n", elapsed_ms: 0, exit_requested: false }
+    }
+    let stmts = split_control_statements(script)
+    let t0 = std.perf.now_ns()
+    let out_acc = std.bytes.Bytes.new()
+    let err_acc = std.bytes.Bytes.new()
+    let i: u64 = 0
+
+    while i < stmts.len() {
+        let st = stmts[i]
+
+        // 1. User function definition: `fn name() {` or `name() {`
+        if (st.starts_with("fn ") || st.contains("() {")) && st.ends_with("{") {
+            let hdr = if st.starts_with("fn ") {
+                let v: view str = st[3..]
+                v.to_owned().trim()
+            } else {
+                st.clone()
+            }
+            let fname = if (try hdr.find("(")) is .Ok(lp) {
+                let nv: view str = hdr[0..lp]
+                nv.to_owned().trim()
+            } else {
+                ""
+            }
+            let end_i = find_matching_block_end(stmts, i, "fn", "}")
+            let close_idx = match end_i {
+                .Some(ci) => ci
+                .None => {
+                    let found_r: Option<u64> = .None
+                    for k in (i + 1u64)..stmts.len() {
+                        if stmts[k] == "}" { found_r = .Some(k); break }
+                    }
+                    match found_r {
+                        .Some(k) => k
+                        .None => {
+                            err_acc.push_str("crsh: unclosed function '$fname' (missing '}')\n")
+                            s.last_status = 2
+                            break
+                        }
+                    }
+                }
+            }
+            if !fname.is_empty() {
+                shell_set_func(mut s, fname, join_lines_vec(stmts, i + 1u64, close_idx))
+            }
+            i = close_idx + 1u64
+            continue
+        }
+
+        // 2. `for <var> in <items...>; do ... done`
+        if st.starts_with("for ") {
+            let rest_v: view str = st[4..]
+            let rest = rest_v.to_owned().trim()
+            let .Ok(in_pos) = try rest.find(" in ") else {
+                err_acc.push_str("crsh: invalid 'for' syntax (expected: for VAR in ITEMS; do ... done)\n")
+                s.last_status = 2
+                break
+            }
+            let var_v: view str = rest[0..in_pos]
+            let var_name = var_v.to_owned().trim()
+            let items_v: view str = rest[(in_pos + 4u64)..]
+            let items_raw = items_v.to_owned().trim()
+
+            let .Some(done_idx) = find_matching_block_end(stmts, i, "for", "done") else {
+                err_acc.push_str("crsh: unclosed 'for' loop (missing 'done')\n")
+                s.last_status = 2
+                break
+            }
+            let body_start = if i + 1u64 < done_idx && stmts[i + 1u64] == "do" { i + 2u64 } else { i + 1u64 }
+            let body_src = join_lines_vec(stmts, body_start, done_idx)
+
+            // Expand items list via shell_eval echo so $(seq ...), $VAR, and *.glob all expand natively!
+            let exp_res = shell_eval_pipeline_chunk(mut s, "echo ${items_raw}", timeout_ns, depth + 1u64)
+            let iter_items: Vec<str> = []
+            for tok in exp_res.stdout.replace("\n", " ").split(" ") {
+                let tt = tok.trim()
+                if !tt.is_empty() { iter_items.push(tt) }
+            }
+            for item in iter_items {
+                shell_set_var(mut s, var_name, item)
+                let br = eval_structured_shell_blocks(mut s, body_src, timeout_ns, depth + 1u64)
+                out_acc.push_str(br.stdout)
+                err_acc.push_str(br.stderr)
+                if s.exit_requested { break }
+            }
+            i = done_idx + 1u64
+            continue
+        }
+
+        // 3. `while <cond>; do ... done`
+        if st.starts_with("while ") {
+            let cond_v: view str = st[6..]
+            let cond_cmd = cond_v.to_owned().trim()
+            let .Some(done_idx) = find_matching_block_end(stmts, i, "while", "done") else {
+                err_acc.push_str("crsh: unclosed 'while' loop (missing 'done')\n")
+                s.last_status = 2
+                break
+            }
+            let body_start = if i + 1u64 < done_idx && stmts[i + 1u64] == "do" { i + 2u64 } else { i + 1u64 }
+            let body_src = join_lines_vec(stmts, body_start, done_idx)
+            let iters: u64 = 0
+            while iters < 5000u64 {
+                let cr = shell_eval_pipeline_chunk(mut s, cond_cmd, timeout_ns, depth + 1u64)
+                if !cr.ok { break }
+                let br = eval_structured_shell_blocks(mut s, body_src, timeout_ns, depth + 1u64)
+                out_acc.push_str(br.stdout)
+                err_acc.push_str(br.stderr)
+                if s.exit_requested { break }
+                iters += 1
+            }
+            i = done_idx + 1u64
+            continue
+        }
+
+        // 4. `if <cond>; then ... [elif <cond>; then ...] [else ...] fi`
+        if st.starts_with("if ") {
+            let cond_v: view str = st[3..]
+            let first_cond = cond_v.to_owned().trim()
+            let .Some(fi_idx) = find_matching_block_end(stmts, i, "if", "fi") else {
+                err_acc.push_str("crsh: unclosed 'if' block (missing 'fi')\n")
+                s.last_status = 2
+                break
+            }
+            let first_body_start = if i + 1u64 < fi_idx && stmts[i + 1u64] == "then" { i + 2u64 } else { i + 1u64 }
+
+            // Collect top-level `elif` and `else` clause boundaries inside this `if ... fi`.
+            let branch_conds: Vec<str> = [first_cond]
+            let branch_starts: Vec<u64> = [first_body_start]
+            let branch_ends: Vec<u64> = []
+            let else_opt: Option<u64> = .None
+            let nest: u64 = 0
+            let k = first_body_start
+            while k < fi_idx {
+                let sk = stmts[k]
+                if sk.starts_with("if ") || sk == "if" {
+                    nest += 1
+                } else if sk == "fi" && nest > 0u64 {
+                    nest -= 1
+                } else if nest == 0u64 && else_opt is .None && sk.starts_with("elif ") {
+                    branch_ends.push(k)
+                    let ev: view str = sk[5..]
+                    branch_conds.push(ev.to_owned().trim())
+                    let next_bs = if k + 1u64 < fi_idx && stmts[k + 1u64] == "then" { k + 2u64 } else { k + 1u64 }
+                    branch_starts.push(next_bs)
+                    k = next_bs
+                    continue
+                } else if nest == 0u64 && else_opt is .None && sk == "else" {
+                    branch_ends.push(k)
+                    else_opt = .Some(k)
+                }
+                k += 1
+            }
+            if else_opt is .None {
+                branch_ends.push(fi_idx)
+            }
+
+            let chosen_body = ""
+            let matched_branch = for bi in 0..branch_conds.len() {
+                let cr = shell_eval_pipeline_chunk(mut s, branch_conds[bi], timeout_ns, depth + 1u64)
+                if cr.ok {
+                    chosen_body = join_lines_vec(stmts, branch_starts[bi], branch_ends[bi])
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched_branch {
+                if else_opt is .Some(ei) {
+                    chosen_body = join_lines_vec(stmts, ei + 1u64, fi_idx)
+                }
+            }
+            if !chosen_body.is_empty() {
+                let br = eval_structured_shell_blocks(mut s, chosen_body, timeout_ns, depth + 1u64)
+                out_acc.push_str(br.stdout)
+                err_acc.push_str(br.stderr)
+            }
+            i = fi_idx + 1u64
+            continue
+        }
+
+        // 5. Normal pipeline/list statement
+        let r = shell_eval_pipeline_chunk(mut s, st, timeout_ns, depth)
+        out_acc.push_str(r.stdout)
+        err_acc.push_str(r.stderr)
+        if s.exit_requested { break }
+        i += 1
+    }
+
+    let dt_ns = std.perf.now_ns() - t0
+    ShellResult {
+        ok: s.last_status == 0u64,
+        exit_code: s.last_status,
+        stdout: out_acc.to_str() ?? "",
+        stderr: err_acc.to_str() ?? "",
+        elapsed_ms: dt_ns / 1_000_000u64,
+        exit_requested: s.exit_requested,
+    }
+}

@@ -1,0 +1,629 @@
+namespace crimson
+
+priv fn count_words(text: str) -> u64 {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let d = raw.view_of()
+    let in_word = false
+    let words: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            words += 1
+        }
+    }
+    words
+}
+
+priv fn count_newlines(text: str) -> u64 {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let d = raw.view_of()
+    let n: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == '\n' { n += 1 }
+    }
+    n
+}
+
+priv fn builtin_wc(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let opt_l = false
+    let opt_w = false
+    let opt_c = false
+    let files: Vec<str> = []
+    for i in 1..args.len() {
+        let a = args[i]
+        if a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'l' { opt_l = true }
+                else if c == 'w' { opt_w = true }
+                else if c == 'c' || c == 'm' { opt_c = true }
+            }
+        } else {
+            files.push(a.clone())
+        }
+    }
+    if !opt_l && !opt_w && !opt_c {
+        opt_l = true
+        opt_w = true
+        opt_c = true
+    }
+
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    let tot_l: u64 = 0
+    let tot_w: u64 = 0
+    let tot_c: u64 = 0
+
+    let targets: Vec<(str, str)> = []
+    if files.is_empty() {
+        targets.push(("", stdin_data.clone()))
+    } else {
+        for f in files {
+            match read_file_or_err(s, f) {
+                .Ok(t) => targets.push((f.clone(), t))
+                .Err(e) => {
+                    err.push_str("wc: $e\n")
+                    code = 1
+                }
+            }
+        }
+    }
+
+    for (label, text) in targets {
+        let l = count_newlines(text)
+        let w = count_words(text)
+        let c = text.len()
+        tot_l += l
+        tot_w += w
+        tot_c += c
+        let parts: Vec<str> = []
+        if opt_l { parts.push("$l") }
+        if opt_w { parts.push("$w") }
+        if opt_c { parts.push("$c") }
+        for pi in 0..parts.len() {
+            if pi > 0 { out.push_byte(' ') }
+            out.push_str(parts[pi])
+        }
+        if !label.is_empty() {
+            out.push_byte(' ')
+            out.push_str(label)
+        }
+        out.push_byte('\n')
+    }
+    if targets.len() > 1 {
+        let parts: Vec<str> = []
+        if opt_l { parts.push("$tot_l") }
+        if opt_w { parts.push("$tot_w") }
+        if opt_c { parts.push("$tot_c") }
+        for pi in 0..parts.len() {
+            if pi > 0 { out.push_byte(' ') }
+            out.push_str(parts[pi])
+        }
+        out.push_str(" total\n")
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv struct GrepOpts {
+    pattern: str
+    ignore_case: bool
+    line_num: bool
+    invert: bool
+    count_only: bool
+    files_only: bool
+    fixed: bool
+    re_opt: Option<regex.Matcher>
+}
+
+priv fn grep_line_matches(opts: GrepOpts, line: str) -> bool {
+    let raw_match = if opts.fixed {
+        if opts.ignore_case {
+            std.text.ascii_lower_str(line).contains(std.text.ascii_lower_str(opts.pattern))
+        } else {
+            line.contains(opts.pattern)
+        }
+    } else {
+        match opts.re_opt {
+            .Some(m) => {
+                let target = if opts.ignore_case { std.text.ascii_lower_str(line) } else { line.clone() }
+                let lb = std.bytes.Bytes.new()
+                lb.push_str(target)
+                m.find_bytes_at(lb.view_of(), 0) is .Some(_)
+            }
+            .None => line.contains(opts.pattern)
+        }
+    }
+    if opts.invert { !raw_match } else { raw_match }
+}
+
+priv fn grep_one_text(
+    opts: GrepOpts,
+    label: str,
+    show_label: bool,
+    text: str,
+    mut total_hits: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let lines = text.lines()
+    let file_hits: u64 = 0
+    for i in 0..lines.len() {
+        if grep_line_matches(opts, lines[i]) {
+            file_hits += 1
+            total_hits += 1
+            if opts.files_only {
+                out.push_str(label)
+                out.push_byte('\n')
+                return
+            }
+            if !opts.count_only {
+                if show_label && !label.is_empty() {
+                    out.push_str(label)
+                    out.push_byte(':')
+                }
+                if opts.line_num {
+                    out.push_u64(i + 1)
+                    out.push_byte(':')
+                }
+                out.push_str(lines[i])
+                out.push_byte('\n')
+            }
+        }
+    }
+    if opts.count_only {
+        if show_label && !label.is_empty() {
+            out.push_str(label)
+            out.push_byte(':')
+        }
+        out.push_u64(file_hits)
+        out.push_byte('\n')
+    }
+}
+
+priv fn grep_collect_recursive(dir: str, prefix: str, depth: u64, mut files: Vec<(str, str)>) needs { std.sys.Fs } {
+    if depth > 7 || files.len() >= 600 { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        if files.len() >= 600 { return }
+        if e.name == ".git" || e.name == "node_modules" || e.name == "target" || e.name == ".blood" { continue }
+        let full = std.path.join_in(flavor, dir, e.name)
+        let shown = if prefix.is_empty() || prefix == "." { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => grep_collect_recursive(full, shown, depth + 1, mut files)
+            .File => {
+                if !is_likely_binary_name(e.name) {
+                    if (try std.sys.Fs.stat(full)) is .Ok(st) {
+                        if st.len <= 2_097_152u64 {
+                            files.push((full, shown))
+                        }
+                    } else {
+                        files.push((full, shown))
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn builtin_grep(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let ignore_case = false
+    let line_num = false
+    let invert = false
+    let count_only = false
+    let files_only = false
+    let recursive = false
+    let fixed = false
+    let pattern: str = ""
+    let has_pat = false
+    let paths: Vec<str> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-e" && i + 1 < args.len() {
+            i += 1
+            pattern = args[i].clone()
+            has_pat = true
+        } else if !has_pat && a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'i' { ignore_case = true }
+                else if c == 'n' { line_num = true }
+                else if c == 'v' { invert = true }
+                else if c == 'c' { count_only = true }
+                else if c == 'l' { files_only = true }
+                else if c == 'r' || c == 'R' { recursive = true }
+                else if c == 'F' { fixed = true }
+                else if c == 'E' { fixed = false }
+            }
+        } else if !has_pat {
+            pattern = a.clone()
+            has_pat = true
+        } else {
+            paths.push(a.clone())
+        }
+        i += 1
+    }
+
+    if !has_pat {
+        return StageResult { code: 2, stdout: "", stderr: "grep: missing search pattern\n" }
+    }
+
+    let re_opt: Option<regex.Matcher> = if fixed {
+        .None
+    } else {
+        let pat_compiled = if ignore_case { std.text.ascii_lower_str(pattern) } else { pattern.clone() }
+        match try regex.Matcher.compile(pat_compiled, regex.CompileOptions {}) {
+            .Ok(m) => .Some(m)
+            .Err(err) => return StageResult { code: 2, stdout: "", stderr: "grep: invalid regex '$pattern': $err\n" }
+        }
+    }
+
+    let opts = GrepOpts {
+        pattern,
+        ignore_case,
+        line_num,
+        invert,
+        count_only,
+        files_only,
+        fixed,
+        re_opt,
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let total_hits: u64 = 0
+
+    if paths.is_empty() && !recursive {
+        grep_one_text(opts, "(stdin)", false, stdin_data, mut total_hits, mut out)
+        return StageResult {
+            code: if total_hits > 0 { 0 } else { 1 },
+            stdout: out.to_str() ?? "",
+            stderr: "",
+        }
+    }
+
+    if paths.is_empty() && recursive {
+        paths.push(".")
+    }
+
+    let targets: Vec<(str, str)> = []
+    for p in paths {
+        match shell_resolve_path(s, p) {
+            .Err(e) => err.push_str("grep: $e\n")
+            .Ok((host, _)) => {
+                if (try std.sys.Fs.stat(host)) is .Ok(st) {
+                    if st.kind == .Dir {
+                        if recursive {
+                            grep_collect_recursive(host, p, 0, mut targets)
+                        } else {
+                            err.push_str("grep: '$p' is a directory (use -r)\n")
+                        }
+                    } else {
+                        targets.push((host, p.clone()))
+                    }
+                } else {
+                    err.push_str("grep: '$p': not found\n")
+                }
+            }
+        }
+    }
+
+    let show_label = targets.len() > 1 || recursive
+    for (host, label) in targets {
+        let text = std.sys.Fs.read_text(host) ?? ""
+        if text.is_empty() { continue }
+        grep_one_text(opts, label, show_label, text, mut total_hits, mut out)
+    }
+
+    StageResult {
+        code: if total_hits > 0 { 0 } else { 1 },
+        stdout: out.to_str() ?? "",
+        stderr: err.to_str() ?? "",
+    }
+}
+
+priv fn builtin_sort(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let reverse = false
+    let unique = false
+    let numeric = false
+    let files: Vec<str> = []
+    for i in 1..args.len() {
+        let a = args[i]
+        if a.starts_with("-") && a.len() > 1 {
+            for k in 1..a.len() {
+                let c = a.byte(k)
+                if c == 'r' { reverse = true }
+                else if c == 'u' { unique = true }
+                else if c == 'n' { numeric = true }
+            }
+        } else {
+            files.push(a.clone())
+        }
+    }
+    let lines: Vec<str> = []
+    if files.is_empty() {
+        for l in stdin_data.lines() { lines.push(l.clone()) }
+    } else {
+        for f in files {
+            match read_file_or_err(s, f) {
+                .Ok(t) => {
+                    for l in t.lines() { lines.push(l.clone()) }
+                }
+                .Err(e) => return StageResult { code: 1, stdout: "", stderr: "sort: $e\n" }
+            }
+        }
+    }
+    // Insertion sort with numeric / reverse comparator
+    for i in 1..lines.len() {
+        let cur = lines[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = lines[j - 1]
+            let gt = if numeric {
+                let a = parse_i64_digits(prev) ?? 0i64
+                let b = parse_i64_digits(cur) ?? 0i64
+                if reverse { a < b } else { a > b }
+            } else {
+                if reverse { prev < cur } else { prev > cur }
+            }
+            if !gt { break }
+            lines[j] = lines[j - 1].clone()
+            j -= 1
+        }
+        lines[j] = cur
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if unique && i > 0 && lines[i] == lines[i - 1] { continue }
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_uniq(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let show_count = false
+    let file_arg = ""
+    for i in 1..args.len() {
+        if args[i] == "-c" { show_count = true }
+        else if !args[i].starts_with("-") && file_arg.is_empty() { file_arg = args[i].clone() }
+    }
+    let text = if file_arg.is_empty() {
+        stdin_data.clone()
+    } else {
+        match read_file_or_err(s, file_arg) {
+            .Ok(t) => t
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "uniq: $e\n" }
+        }
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        let cur = lines[i]
+        let cnt: u64 = 1
+        while i + cnt < lines.len() && lines[i + cnt] == cur {
+            cnt += 1
+        }
+        if show_count {
+            out.push_str("  $cnt $cur\n")
+        } else {
+            out.push_str("$cur\n")
+        }
+        i += cnt
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_cut(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let delim = "\t"
+    let fields: Vec<u64> = []
+    let files: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-d" && i + 1 < args.len() {
+            i += 1
+            delim = args[i].clone()
+        } else if a.starts_with("-d") && a.len() > 2 {
+            let dv: view str = a[2..]
+            delim = dv.to_owned()
+        } else if a == "-f" && i + 1 < args.len() {
+            i += 1
+            for tok in args[i].split(",") {
+                if parse_u64_digits(tok) is .Some(n) {
+                    if n > 0 { fields.push(n) }
+                }
+            }
+        } else if a.starts_with("-f") && a.len() > 2 {
+            let fv: view str = a[2..]
+            for tok in fv.to_owned().split(",") {
+                if parse_u64_digits(tok) is .Some(n) {
+                    if n > 0 { fields.push(n) }
+                }
+            }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1
+    }
+    let text = if files.is_empty() {
+        stdin_data.clone()
+    } else {
+        match read_file_or_err(s, files[0]) {
+            .Ok(t) => t
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "cut: $e\n" }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let cols = line.split(delim)
+        for fi in 0..fields.len() {
+            if fi > 0 { out.push_str(delim) }
+            let idx = fields[fi] - 1
+            if idx < cols.len() {
+                out.push_str(cols[idx])
+            }
+        }
+        out.push_byte('\n')
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn expand_tr_set(spec: str) -> std.bytes.Bytes {
+    let unesc = unescape_c_escapes(spec)
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(unesc)
+    let d = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if i + 2 < d.len() && d[i + 1] == '-' && d[i] <= d[i + 2] {
+            let start = d[i].to_u64()
+            let end = d[i + 2].to_u64()
+            for ch in start..(end + 1u64) {
+                out.push_byte(ch.to_u8())
+            }
+            i += 3
+        } else {
+            out.push_byte(d[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn builtin_tr(args: Vec<str>, stdin_data: str) -> StageResult {
+    let del_mode = false
+    let pos: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-d" { del_mode = true }
+        else { pos.push(args[i].clone()) }
+    }
+    if pos.is_empty() {
+        return StageResult { code: 1, stdout: "", stderr: "tr: missing operand\n" }
+    }
+    let b1 = expand_tr_set(pos[0])
+    let b2 = if pos.len() >= 2 { expand_tr_set(pos[1]) } else { std.bytes.Bytes.new() }
+    let inp = std.bytes.Bytes.new()
+    inp.push_str(stdin_data)
+    let d1 = b1.view_of()
+    let d2 = b2.view_of()
+    let din = inp.view_of()
+    let out = std.bytes.Bytes.with_capacity(din.len())
+
+    for i in 0..din.len() {
+        let ch = din[i]
+        let found: Option<u64> = .None
+        for k in 0..d1.len() {
+            if d1[k] == ch {
+                found = .Some(k)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => {
+                if !del_mode && !d2.is_empty() {
+                    let rep_idx = if idx < d2.len() { idx } else { d2.len() - 1 }
+                    out.push_byte(d2[rep_idx])
+                }
+            }
+            .None => out.push_byte(ch)
+        }
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_replace(s: ShellState, args: Vec<str>, stdin_data: str) -> StageResult needs { std.sys.Fs } {
+    let pos: Vec<str> = []
+    for i in 1..args.len() {
+        pos.push(args[i].clone())
+    }
+    if pos.len() < 2u64 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: replace <target> <replacement> [file...]\n" }
+    }
+    let target = pos[0]
+    let repl = pos[1]
+    if pos.len() == 2u64 {
+        return StageResult { code: 0, stdout: stdin_data.replace(target, repl), stderr: "" }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    for i in 2..pos.len() {
+        match read_file_or_err(s, pos[i]) {
+            .Ok(txt) => out.push_str(txt.replace(target, repl))
+            .Err(e) => { err.push_str("replace: $e\n"); code = 1 }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+priv fn builtin_cols(args: Vec<str>, stdin_data: str) -> StageResult {
+    let delim = ""
+    let col_spec = "1"
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "-d" && i + 1 < args.len() {
+            i += 1
+            delim = args[i].clone()
+        } else {
+            col_spec = args[i].clone()
+        }
+        i += 1
+    }
+    let indices: Vec<u64> = []
+    for tok in col_spec.split(",") {
+        if parse_u64_digits(tok) is .Some(n) && n >= 1u64 {
+            indices.push(n - 1u64)
+        }
+    }
+    if indices.is_empty() { indices.push(0u64) }
+    let out = std.bytes.Bytes.new()
+    for line in stdin_data.lines() {
+        let fields: Vec<str> = []
+        if delim.is_empty() {
+            for p in line.split(" ") {
+                let t = p.trim()
+                if !t.is_empty() { fields.push(t) }
+            }
+        } else {
+            for p in line.split(delim) { fields.push(p.clone()) }
+        }
+        let emitted: u64 = 0
+        for idx in indices {
+            if idx < fields.len() {
+                if emitted > 0u64 { out.push_byte('\t') }
+                out.push_str(fields[idx])
+                emitted += 1
+            }
+        }
+        if emitted > 0u64 { out.push_byte('\n') }
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_seq(args: Vec<str>) -> StageResult {
+    if args.len() < 2u64 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: seq [start] <end>\n" }
+    }
+    let start: i64 = if args.len() >= 3u64 { parse_i64_digits(args[1]) ?? 1i64 } else { 1i64 }
+    let end: i64 = if args.len() >= 3u64 { parse_i64_digits(args[2]) ?? 1i64 } else { parse_i64_digits(args[1]) ?? 1i64 }
+    let out = std.bytes.Bytes.new()
+    let cur = start
+    let guard: u64 = 0
+    while cur <= end && guard < 10_000u64 {
+        out.push_str("$cur\n")
+        cur += 1
+        guard += 1
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}

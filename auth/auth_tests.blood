@@ -1,0 +1,37 @@
+namespace crimson
+
+test "pkce s256 matches rfc 7636 appendix b test vector" {
+    // RFC 7636 Appendix B official test vector
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert pkce_challenge_s256(verifier) == expected
+}
+
+test "oauth callback parser and auth store roundtrip" {
+    provide { std.sys.MemFs } {
+        let req = "GET /callback?code=abc123&state=xyz987 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        let (path, code, state, err) = parse_oauth_callback_request(req)
+        assert path == "/callback"
+        assert code == "abc123"
+        assert state == "xyz987"
+        assert err == ""
+
+        let profiles: Vec<AuthProfile> = []
+        upsert_auth_profile(mut profiles, AuthProfile {
+            name: "openrouter",
+            provider: .OpenAiCompat,
+            auth_kind: .ApiKey,
+            access_token: "sk-or-test-123",
+            base_url: "https://openrouter.ai/api/v1",
+            model: "anthropic/claude-sonnet-4",
+            account_label: "OpenRouter OAuth",
+        })
+        let saved = save_auth_store(".crimson/auth.json", profiles)
+        assert saved is .Ok(_)
+
+        let loaded = load_auth_store(".crimson/auth.json")
+        assert loaded.len() == 1
+        assert loaded[0].name == "openrouter"
+        assert loaded[0].access_token == "sk-or-test-123"
+    }
+}

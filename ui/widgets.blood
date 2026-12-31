@@ -1,0 +1,467 @@
+namespace crimson
+
+priv fn tone_color(tone: syntax.Tone, pal: ThemePalette) -> ui.tokens.PackedColor {
+    match tone {
+        .Keyword => pal.crimson
+        .StringLit => pal.ok
+        .Comment => pal.muted
+        .Number | .Constant => pal.orange
+        .Type => pal.warn
+        .Function => pal.info
+        .Property | .Parameter => pal.purple
+        .Addition => pal.ok
+        .Deletion => pal.danger
+        .Info => pal.info
+        _ => pal.text
+    }
+}
+
+/// Renders one syntax-highlighted code line via Blood's first-party `syntax` lexer.
+priv fn draw_syntax_code_line(mut v: tui.View<AppMsg>, mut lexer: syntax.Lexer, line: str, pal: ThemePalette) {
+    if line.is_empty() {
+        v.text(" ", .{ background: pal.code_bg, width: .Fill })
+        return
+    }
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    if spans.is_empty() {
+        v.text(line, .{ foreground: pal.text, background: pal.code_bg, width: .Fill, wrap: true })
+        return
+    }
+    v.rich(.{ background: pal.code_bg, width: .Fill, wrap: true }) { mut v =>
+        let pos: u64 = 0
+        for sp in spans {
+            if sp.start > pos && sp.start <= line.len() && line.is_char_boundary(pos) && line.is_char_boundary(sp.start) {
+                let gap: view str = line[pos..sp.start]
+                v.span(gap.to_owned(), .{ foreground: pal.text, background: pal.code_bg })
+            }
+            if sp.end > sp.start && sp.end <= line.len() && line.is_char_boundary(sp.start) && line.is_char_boundary(sp.end) {
+                let seg: view str = line[sp.start..sp.end]
+                let is_kw = sp.tone == .Keyword
+                let is_cmt = sp.tone == .Comment
+                v.span(seg.to_owned(), .{
+                    foreground: tone_color(sp.tone, pal),
+                    background: pal.code_bg,
+                    bold: is_kw,
+                    italic: is_cmt,
+                })
+                pos = sp.end
+            }
+        }
+        if pos < line.len() && line.is_char_boundary(pos) {
+            let tail: view str = line[pos..]
+            v.span(tail.to_owned(), .{ foreground: pal.text, background: pal.code_bg })
+        }
+    }
+}
+
+/// Renders Markdown assistant output with syntax-highlighted fenced code blocks and headings.
+priv fn draw_markdown_lines(mut v: tui.View<AppMsg>, text: str, pal: ThemePalette) {
+    let lines = text.lines()
+    let in_code = false
+    let lexer = syntax.start("text")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            if in_code {
+                let lang_v: view str = trimmed[3..]
+                let lang = lang_v.to_owned().trim()
+                let header = if lang.is_empty() { "code" } else { lang.clone() }
+                lexer = syntax.start(if lang.is_empty() { "blood" } else { lang })
+                v.text("─── $header ───", .{ foreground: pal.crimson, dim: true })
+            } else {
+                v.text("──────────────", .{ foreground: pal.border, dim: true })
+            }
+            continue
+        }
+        if in_code {
+            draw_syntax_code_line(mut v, mut lexer, line, pal)
+        } else if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            v.text(line, .{ foreground: pal.crimson, bold: true, wrap: true })
+        } else if trimmed.starts_with("> ") {
+            v.text(line, .{ foreground: pal.muted, italic: true, wrap: true })
+        } else {
+            v.text(line, .{ foreground: pal.text, wrap: true })
+        }
+    }
+}
+
+/// Renders tool output with colorized unified diffs when `+`/`-`/`@@` lines are present.
+priv fn draw_tool_output_body(mut v: tui.View<AppMsg>, text: str, expanded: bool, pal: ThemePalette) {
+    let lines = text.lines()
+    let limit: u64 = if expanded { 80 } else { 10 }
+    let shown: u64 = 0
+    for i in 0..lines.len() {
+        if shown >= limit {
+            let rem = lines.len() - shown
+            v.text("... (+$rem more lines; press Ctrl+T to toggle full tool output)", .{ foreground: pal.muted, dim: true })
+            break
+        }
+        let line = lines[i]
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            v.text(line, .{ foreground: pal.text, bold: true, background: pal.code_bg, width: .Fill })
+        } else if line.starts_with("@@ ") {
+            v.text(line, .{ foreground: pal.info, background: pal.code_bg, width: .Fill })
+        } else if line.starts_with("+") {
+            v.text(line, .{ foreground: pal.ok, background: pal.diff_add_bg, width: .Fill, wrap: true })
+        } else if line.starts_with("-") {
+            v.text(line, .{ foreground: pal.danger, background: pal.diff_del_bg, width: .Fill, wrap: true })
+        } else {
+            v.text(line, .{ foreground: pal.muted, wrap: true })
+        }
+        shown += 1
+    }
+}
+
+priv fn tui_braille_spinner(tick: u64) -> str {
+    let f = tick % 10u64
+    if f == 0u64 { "⠋" }
+    else if f == 1u64 { "⠙" }
+    else if f == 2u64 { "⠹" }
+    else if f == 3u64 { "⠸" }
+    else if f == 4u64 { "⠼" }
+    else if f == 5u64 { "⠴" }
+    else if f == 6u64 { "⠦" }
+    else if f == 7u64 { "⠧" }
+    else if f == 8u64 { "⠇" }
+    else { "⠏" }
+}
+
+priv fn tui_pulse_wave(tick: u64) -> str {
+    // Smooth bouncing 6-cell kinetic bar (period 10 ticks)
+    let p = tick % 10u64
+    let pos = if p <= 5u64 { p } else { 10u64 - p }
+    if pos == 0u64 { "▰▱▱▱▱▱" }
+    else if pos == 1u64 { "▱▰▱▱▱▱" }
+    else if pos == 2u64 { "▱▱▰▱▱▱" }
+    else if pos == 3u64 { "▱▱▱▰▱▱" }
+    else if pos == 4u64 { "▱▱▱▱▰▱" }
+    else { "▱▱▱▱▱▰" }
+}
+
+priv fn tui_ember_diamond(tick: u64) -> str {
+    let f = (tick / 3u64) % 4u64
+    if f == 0u64 { "◆" }
+    else if f == 1u64 { "◈" }
+    else if f == 2u64 { "◇" }
+    else { "◈" }
+}
+
+priv fn tui_ember_color(tick: u64, phase: u64, crimson_theme: bool, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
+    if !crimson_theme { return fallback }
+    // Smooth 16-step crimson-to-rose ember shimmer wave
+    let step = (tick + phase) % 16u64
+    let level = if step <= 8u64 { step } else { 16u64 - step }
+    let r = (184u64 + level * 8u64).to_u8()
+    let g = (24u64 + level * 12u64).to_u8()
+    let b = (52u64 + level * 11u64).to_u8()
+    ui.tokens.PackedColor.rgb(r, g, b)
+}
+
+priv fn tui_pulse_border_color(tick: u64, streaming: bool, crimson_theme: bool, pal: ThemePalette) -> ui.tokens.PackedColor {
+    if !crimson_theme {
+        return if streaming { pal.border } else { pal.crimson }
+    }
+    if streaming {
+        let step = tick % 16u64
+        let level = if step <= 8u64 { step } else { 16u64 - step }
+        let r = (54u64 + level * 14u64).to_u8()
+        let g = (34u64 + level * 4u64).to_u8()
+        let b = (52u64 + level * 6u64).to_u8()
+        ui.tokens.PackedColor.rgb(r, g, b)
+    } else {
+        let step = (tick / 2u64) % 16u64
+        let level = if step <= 8u64 { step } else { 16u64 - step }
+        let r = (198u64 + level * 6u64).to_u8()
+        let g = (28u64 + level * 5u64).to_u8()
+        let b = (56u64 + level * 6u64).to_u8()
+        ui.tokens.PackedColor.rgb(r, g, b)
+    }
+}
+
+priv fn format_elapsed_tenths(now_ns: u64, start_ns: u64) -> str {
+    if start_ns == 0u64 || now_ns <= start_ns { return "" }
+    let tenths = (now_ns - start_ns) / 100_000_000u64
+    let secs = tenths / 10u64
+    let frac = tenths % 10u64
+    "${secs}.${frac}s"
+}
+
+priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: ThemePalette, tick: u64) {
+    v.col(tui.Box { padding: .xy(2, 1), gap: 1, width: .Fill }) { mut v =>
+        v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
+            v.text("◆", .{ foreground: fx_pack(fx_gem_color(tick)), bold: true })
+            fx_wicked_title(mut v, "C R I M S O N  v0.3", tick, pal.bg)
+            v.text("(Pi Core in Pure Blood)", .{ foreground: pal.muted })
+        }
+        v.text("100% Pure-Blood Agent Harness  •  Multi-CLI  •  Anthropic/OpenAI/Gemini  •  BM25 Blood Code Mode", .{ foreground: pal.muted })
+        v.row(tui.Box { width: .Fill, justify: .Center }) { mut v =>
+            fx_gradient_rule(mut v, tick, 46u64, pal.bg)
+        }
+        let branch_str = if s.git_branch.is_empty() { "" } else { "  •  git:${s.git_branch}" }
+        v.button("model_chip_welcome", "Model: ${provider_label(s.cfg.provider)} / ${s.cfg.model}${branch_str}   [click to change ▾]", .OpenModelPicker, .{
+            foreground: pal.text,
+            background: pal.code_bg,
+            bold: true,
+        })
+        v.text("Endpoint: ${s.cfg.base_url}  •  Thinking: ${thinking_level_label(s.cfg.thinking_level)}  •  Theme: ${s.cfg.theme_name}", .{ foreground: pal.muted, wrap: true })
+        v.text("Workspace: ${s.cfg.workspace} (${s.workspace_files.len()} files, ${s.skills.len()} skills, ${s.templates.len()} templates, ${s.ext_reg.hooks.len()} hooks)", .{ foreground: pal.muted })
+        v.divider(.{ foreground: pal.border })
+        fx_shimmer_ascii(mut v, "Power features:", tick, pal.bg, true)
+        v.text("  • Multi-CLI & Unified AI: /setup (OpenCode first)  •  /cli opencode|antigravity|muse|chatgpt  •  /models", .{ foreground: pal.text })
+        v.text("  • Pi Harness in Blood: /tree & /fork (branching sessions), /skills & /skill:<name>, /templates, /tasks, /theme, /thinking, /reload", .{ foreground: pal.text })
+        v.text("  • Ranked Blood Code Mode (${code_mode_label(s.cfg.code_mode)}): ALL CLIs + APIs + /blood <code> + /sdk + /codemode sync + `crimson mcp-serve`", .{ foreground: pal.text })
+        v.text("  • Type !cmd or /sh <cmd> for crsh shell  •  @file (Ctrl+P)  •  /steer <msg> mid-run  •  Esc stop", .{ foreground: pal.text })
+        v.text("  • Tab = BUILD/PLAN   Ctrl+A = AUTO/ASK   Ctrl+K = Palette   Ctrl+O = Thinking   Ctrl+T = Tool diffs", .{ foreground: pal.muted })
+    }
+}
+
+priv fn draw_message_card(mut v: tui.View<AppMsg>, idx: u64, m: ChatMessage, s: AppState, pal: ThemePalette) {
+    v.indexed(idx) { mut v =>
+        match m.role {
+            .User => {
+                v.col(tui.Box {
+                    background: pal.card,
+                    border: .LeftThick,
+                    border_color: pal.crimson,
+                    padding: .xy(2, 0),
+                    width: .Fill,
+                }) { mut v =>
+                    v.text("YOU", .{ foreground: pal.crimson, bold: true })
+                    v.text(m.content, .{ foreground: pal.text, wrap: true })
+                }
+            }
+            .Assistant => {
+                if !m.thinking.is_empty() {
+                    v.col(tui.Box {
+                        background: pal.think_bg,
+                        border: .LeftThin,
+                        border_color: pal.purple,
+                        padding: .xy(2, 0),
+                        width: .Fill,
+                    }) { mut v =>
+                        if s.cfg.show_thinking {
+                            v.text("◈ THINKING", .{ foreground: pal.purple, bold: true })
+                            v.text(m.thinking, .{ foreground: pal.muted, italic: true, wrap: true })
+                        } else {
+                            v.text("◈ Thinking (${m.thinking.len()} bytes — press Ctrl+O to expand)", .{ foreground: pal.purple, dim: true })
+                        }
+                    }
+                }
+                if !m.content.is_empty() {
+                    v.col(tui.Box {
+                        border: .LeftThin,
+                        border_color: pal.border,
+                        padding: .xy(2, 0),
+                        width: .Fill,
+                    }) { mut v =>
+                        v.text("CRIMSON", .{ foreground: pal.muted, bold: true })
+                        draw_markdown_lines(mut v, m.content, pal)
+                    }
+                }
+            }
+            .Tool => {
+                let border_col = if m.content.starts_with("✗") { pal.danger } else { pal.info }
+                v.col(tui.Box {
+                    background: pal.code_bg,
+                    border: .LeftThin,
+                    border_color: border_col,
+                    padding: .xy(2, 0),
+                    width: .Fill,
+                }) { mut v =>
+                    v.text("⚙ ${m.tool_name}", .{ foreground: border_col, bold: true })
+                    draw_tool_output_body(mut v, m.content, s.cfg.expand_tools, pal)
+                }
+            }
+            .System => {
+                v.col(tui.Box { padding: .xy(2, 0), width: .Fill }) { mut v =>
+                    v.text(m.content, .{ foreground: pal.warn, wrap: true })
+                }
+            }
+        }
+    }
+}
+
+priv fn cli_is_installed_in_list(clis: Vec<CliBackendInfo>, cid: str) -> bool {
+    for c in clis {
+        if c.id == cid { return c.installed }
+    }
+    false
+}
+
+priv fn draw_onboarding_modal(s: AppState, mut v: tui.View<AppMsg>, pal: ThemePalette) {
+    let title = if s.onboarding_step == 2u8 {
+        "◆ Crimson Setup — Running OpenCode Bootstrap..."
+    } else if s.onboarding_step == 1u8 {
+        "◆ Crimson Setup — Step 2: Switch Active AI CLI Backend"
+    } else {
+        "◆ Crimson Setup & Onboarding — Step 1: OpenCode First"
+    }
+    tui.kit.modal(mut v, "onboarding_modal", title, tui.Overlay {
+        background: pal.card,
+        border: .Rounded,
+        border_color: pal.crimson,
+        padding: .all(1),
+        gap: 1,
+        width: .Fixed(78),
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        if s.onboarding_step == 2u8 {
+            let st_text = if s.onboarding_status.is_empty() {
+                "Initializing OpenCode setup & Blood Code Mode SDK..."
+            } else {
+                s.onboarding_status.clone()
+            }
+            v.text("● $st_text", .{ foreground: pal.ok, bold: true, wrap: true })
+            v.text("OpenCode is inspecting this workspace while Crimson configures Blood Code Mode and multi-CLI routing.", .{ foreground: pal.muted, wrap: true })
+            v.row(tui.Box { gap: 2, justify: .End, width: .Fill }) { mut v =>
+                v.button("onb_cancel", "[Esc] Cancel Setup", .CancelRequest, .{
+                    foreground: pal.bg,
+                    background: pal.danger,
+                    bold: true,
+                })
+            }
+            return
+        }
+
+        if s.onboarding_step == 1u8 {
+            v.text("Choose which installed AI CLI drives Crimson right now (uses each CLI's existing login):", .{ foreground: pal.text, wrap: true })
+            let items: Vec<(str, str, str)> = [
+                ("1", "opencode", "OpenCode (opencode) — Primary setup & coding agent"),
+                ("2", "antigravity", "Antigravity (agy) — Google Antigravity agent CLI"),
+                ("3", "muse", "Muse (muse) — Meta Muse coding agent CLI"),
+                ("4", "chatgpt", "ChatGPT (codex) — OpenAI Codex CLI"),
+            ]
+            for idx in 0..items.len() {
+                let (key_lbl, cid, desc) = items[idx]
+                let inst = cli_is_installed_in_list(s.detected_clis, cid)
+                let badge = if inst { "[✓ READY]" } else { "[NOT ON PATH]" }
+                let preset_id = cid.clone()
+                v.indexed(idx) { mut v =>
+                    v.button("pick_cli", "[$key_lbl] $badge  $desc", .SelectCliBackend { preset: preset_id.clone() }, .{
+                        foreground: if inst { pal.text } else { pal.muted },
+                        background: if inst { pal.code_bg } else { pal.card },
+                        width: .Fill,
+                        bold: inst,
+                    })
+                }
+            }
+            v.text("Tip: Switch anytime with /cli <name>, Ctrl+K, or cli_run(...) in Blood Code Mode.", .{ foreground: pal.muted, italic: true })
+            v.row(tui.Box { gap: 2, justify: .SpaceBetween, width: .Fill }) { mut v =>
+                v.button("onb_back", "[B] Back to Step 1 (OpenCode)", .SetupSelectStep { step: 0u8 }, .{
+                    foreground: pal.text,
+                    background: pal.sidebar,
+                    bold: true,
+                })
+                v.button("onb_skip1", "[Esc] Close", .CloseSetupWizard, .{
+                    foreground: pal.muted,
+                    background: pal.sidebar,
+                })
+            }
+            return
+        }
+
+        // Step 0: OpenCode-First Guided Setup
+        v.text("Step 1: Use OpenCode to bootstrap Crimson & Blood Code Mode, then use Antigravity, Muse, or ChatGPT anytime.", .{ foreground: pal.text, bold: true, wrap: true })
+
+        v.col(tui.Box {
+            background: pal.code_bg,
+            border: .LeftThin,
+            border_color: pal.info,
+            padding: .xy(1, 0),
+            width: .Fill,
+        }) { mut v =>
+            v.text("Detected AI CLIs on this PC:", .{ foreground: pal.info, bold: true })
+            if s.detected_clis.is_empty() {
+                v.text("  (scanning PATH...)", .{ foreground: pal.muted, dim: true })
+            } else {
+                for i in 0..s.detected_clis.len() {
+                    let c = s.detected_clis[i]
+                    let mark = if c.installed { "[✓]" } else { "[○]" }
+                    let st = if c.installed { "installed" } else { "not on PATH" }
+                    v.indexed(i) { mut v =>
+                        v.text("  $mark ${c.label} (${c.binary}) — ${c.role_hint} [$st]", .{
+                            foreground: if c.installed { pal.ok } else { pal.muted },
+                        })
+                    }
+                }
+            }
+        }
+
+        v.button("onb_oc_full", "[1 / Enter] Setup with OpenCode (Recommended — inspect workspace + Blood Code Mode)", .StartOpenCodeSetup { with_ai: true }, .{
+            foreground: pal.text,
+            background: pal.crimson_dim,
+            width: .Fill,
+            bold: true,
+        })
+        v.button("onb_oc_quick", "[2] Quick-Start with OpenCode (Instant — init Blood Code Mode & enable all CLIs)", .StartOpenCodeSetup { with_ai: false }, .{
+            foreground: pal.text,
+            background: pal.code_bg,
+            width: .Fill,
+            bold: true,
+        })
+        v.button("onb_other_cli", "[3] Pick Another CLI First (Antigravity / Muse / ChatGPT)", .SetupSelectStep { step: 1u8 }, .{
+            foreground: pal.info,
+            background: pal.code_bg,
+            width: .Fill,
+        })
+        v.row(tui.Box { gap: 2, justify: .SpaceBetween, width: .Fill }) { mut v =>
+            v.button("onb_api", "[4] Cloud API / OAuth / Local (Ctrl+K)", .OpenPalette, .{
+                foreground: pal.muted,
+                background: pal.sidebar,
+            })
+            v.button("onb_skip", "[Esc] Skip Setup", .CloseSetupWizard, .{
+                foreground: pal.muted,
+                background: pal.sidebar,
+            })
+        }
+    }
+}
+
+priv fn session_age(now_s: i64, updated_s: i64) -> str {
+    if updated_s <= 0 { return "—" }
+    if now_s <= updated_s { return "now" }
+    let elapsed = now_s - updated_s
+    if elapsed < 60 { "now" }
+    else if elapsed < 3_600 { "${elapsed / 60}m" }
+    else if elapsed < 86_400 { "${elapsed / 3_600}h" }
+    else { "${elapsed / 86_400}d" }
+}
+
+/// One keyboard and mouse target, including the trailing marker and both endcaps.
+priv fn draw_session_pill(
+    mut v: tui.View<AppMsg>,
+    item: SessionSummary,
+    active: bool,
+    now_s: i64,
+    pal: ThemePalette,
+    crimson_theme: bool,
+) {
+    v.row_keyed("sess", tui.Box {
+        width: .Fill, height: .Fixed(1), background: pal.sidebar, focusable: true, selected: active,
+    }) { mut v =>
+        let focus = v.is_focused(v.scope_id())
+        let raised = active || focus || v.scope_hovered()
+        let bg = if active && crimson_theme { ui.tokens.PackedColor.rgb(32, 32, 36) }
+            else if raised { pal.card }
+            else { pal.sidebar }
+        let dot = if crimson_theme { ui.tokens.PackedColor.rgb(50, 122, 241) } else { pal.info }
+        v.text(if raised { "◖" } else { " " }, .{ foreground: bg, background: pal.sidebar })
+        v.text_untrusted(item.title, .{
+            foreground: if raised { pal.text } else { pal.muted },
+            background: bg,
+            width: .Fill,
+            height: .Fixed(1),
+            cut: .Right,
+            underline: focus,
+        })
+        let suffix = if active { " ●" } else { " ${session_age(now_s, item.updated_at)}" }
+        v.text(suffix, .{ foreground: if active { dot } else { pal.muted }, background: bg })
+        v.text(if raised { "◗" } else { " " }, .{ foreground: bg, background: pal.sidebar })
+    }
+    v.on_click(.SelectSession { id: item.id })
+}

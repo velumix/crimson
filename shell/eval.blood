@@ -1,0 +1,490 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// External Command Execution (Native .exe + Windows .cmd/.bat + Piped Stdin)
+// ---------------------------------------------------------------------------
+
+priv fn win_quote_cmd_arg(a: str) -> str {
+    if !a.contains(" ") && !a.contains("\t") && !a.contains("\"") && !a.contains("&") && !a.contains("|") && !a.contains("<") && !a.contains(">") {
+        return a.clone()
+    }
+    let esc = a.replace("\"", "\"\"")
+    "\"$esc\""
+}
+
+priv fn build_external_command(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> std.sys.Command needs { std.sys.Fs } {
+    let prog = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+
+    let cmd = if std.os.target() is .Windows {
+        let low = std.text.ascii_lower_str(prog)
+        let explicit_batch = low.ends_with(".cmd") || low.ends_with(".bat")
+        if !explicit_batch && (shell_which(s, extra, prog, false) is .Some(bin_path)) {
+            let c = std.sys.command(bin_path)
+            c.args = rest
+            c
+        } else if explicit_batch || (shell_which(s, extra, prog, true) is .Some(_)) {
+            let resolved_prog = if explicit_batch {
+                prog.clone()
+            } else {
+                shell_which(s, extra, prog, true) ?? prog.clone()
+            }
+            let rlow = std.text.ascii_lower_str(resolved_prog)
+            if rlow.ends_with(".cmd") || rlow.ends_with(".bat") {
+                let comspec = shell_get_var(s, extra, "ComSpec") ?? "cmd.exe"
+                let line = std.bytes.Bytes.new()
+                line.push_str(win_quote_cmd_arg(resolved_prog))
+                for a in rest {
+                    line.push_byte(' ')
+                    line.push_str(win_quote_cmd_arg(a))
+                }
+                std.sys.Command.win_shell(comspec, line.to_str() ?? "")
+            } else {
+                let c = std.sys.command(resolved_prog)
+                c.args = rest
+                c
+            }
+        } else {
+            let c = std.sys.command(prog)
+            c.args = rest
+            c
+        }
+    } else {
+        let c = std.sys.command(prog)
+        c.args = rest
+        c
+    }
+
+    cmd.cwd = s.host_cwd()
+    cmd.env = shell_build_child_env(s, extra)
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+priv fn run_external_stage(
+    s: ShellState,
+    extra: Vec<ShellEnvVar>,
+    args: Vec<str>,
+    stdin_data: str,
+    has_stdin: bool,
+    inherit_tty: bool,
+    timeout_ns: u64,
+) -> StageResult needs { std.sys.Fs, std.sys.Process } {
+    if s.read_only {
+        return StageResult {
+            code: 1,
+            stdout: "",
+            stderr: "crsh: external command '${args[0]}' blocked in read-only mode\n",
+        }
+    }
+    let cmd = build_external_command(s, extra, args, timeout_ns)
+
+    // Interactive TTY passthrough in standalone REPL (allows live colors + interactive tools like crimson/git/vim)
+    if inherit_tty && !has_stdin {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        match try std.sys.spawn_io(cmd, opts) {
+            .Ok(child) => {
+                match try child.wait() {
+                    .Ok(st) => {
+                        let code = match st {
+                            .Code { code } => code.to_u64()
+                            _ => 1
+                        }
+                        return StageResult { code, stdout: "", stderr: "" }
+                    }
+                    .Err(std.sys.IoError { path, kind }) => return StageResult {
+                        code: 1,
+                        stdout: "",
+                        stderr: "crsh: '$path': $kind\n",
+                    }
+                }
+            }
+            .Err(std.sys.IoError { path, kind }) => return StageResult {
+                code: 127,
+                stdout: "",
+                stderr: "crsh: command not found or failed ('$path'): $kind\n",
+            }
+        }
+    }
+
+    // Piped stdin execution via spawn_io
+    if has_stdin {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        let child = match try std.sys.spawn_io(cmd, opts) {
+            .Ok(c) => c
+            .Err(std.sys.IoError { path, kind }) => return StageResult {
+                code: 127,
+                stdout: "",
+                stderr: "crsh: command not found or failed ('$path'): $kind\n",
+            }
+        }
+        let stdin_err: str = if !stdin_data.is_empty() {
+            let in_buf = std.bytes.Bytes.new()
+            in_buf.push_str(stdin_data)
+            try {
+                child.write_all(in_buf.view_of())?
+                ""
+            } catch {
+                std.sys.IoError { kind, .. } => if kind == .BrokenPipe {
+                    ""
+                } else {
+                    "crsh: stdin write error: $kind\n"
+                }
+            }
+        } else {
+            ""
+        }
+        return match try child.close() {
+            .Ok(out) => {
+                let code = match out.status {
+                    .Code { code } => code.to_u64()
+                    _ => 1
+                }
+                StageResult { code, stdout: out.stdout, stderr: "${stdin_err}${out.stderr}" }
+            }
+            .Err(std.sys.IoError { path, kind }) => StageResult {
+                code: 1,
+                stdout: "",
+                stderr: "${stdin_err}crsh: '$path': $kind\n",
+            }
+        }
+    }
+
+    // Fast captured execution without stdin pipe
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let code = match out.status {
+                .Code { code } => code.to_u64()
+                _ => 1
+            }
+            StageResult { code, stdout: out.stdout, stderr: out.stderr }
+        }
+        .Err(std.sys.IoError { path, kind }) => StageResult {
+            code: 127,
+            stdout: "",
+            stderr: "crsh: command not found or failed ('$path'): $kind\n",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline & List Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn eval_pipeline(
+    mut s: ShellState,
+    pipe: Pipeline,
+    timeout_ns: u64,
+    depth: u64,
+) -> StageResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let stage_count = pipe.stages.len()
+    let prev_out: str = ""
+    let has_prev = false
+    let all_err = std.bytes.Bytes.new()
+    let last_code: u64 = 0
+    let final_out: str = ""
+
+    for si in 0..stage_count {
+        let cmd = pipe.stages[si]
+        let is_last = si + 1 == stage_count
+
+        // Expand inline assignments
+        let extra: Vec<ShellEnvVar> = []
+        for asgn in cmd.assigns {
+            let (val, _) = expand_word_single(mut s, extra, asgn.val, depth, timeout_ns)
+            extra.push(ShellEnvVar { key: asgn.key.clone(), value: val })
+        }
+
+        // Bare variable assignment (`FOO=bar`) updates persistent shell state
+        if cmd.words.is_empty() {
+            for kv in extra {
+                shell_set_var(mut s, kv.key, kv.value)
+            }
+            last_code = 0
+            final_out = ""
+            continue
+        }
+
+        // Expand words + unquoted globs
+        let argv: Vec<str> = []
+        for w in cmd.words {
+            let (expanded, can_glob) = expand_word_single(mut s, extra, w, depth, timeout_ns)
+            if can_glob {
+                let globs = expand_glob_arg(s, expanded)
+                for g in move globs { argv.push(move g) }
+            } else {
+                argv.push(expanded)
+            }
+        }
+
+        // Resolve redirections for this stage
+        let stage_stdin = if has_prev { prev_out.clone() } else { "" }
+        let stage_has_stdin = has_prev
+        let out_file: Option<(str, bool)> = .None
+        let err_file: Option<(str, bool)> = .None
+        let err_to_out = false
+        let redir_err = for r in cmd.redirs {
+            match r.kind {
+                .ErrToOut => { err_to_out = true }
+                .In => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    match read_file_or_err(s, target) {
+                        .Ok(content) => {
+                            stage_stdin = content
+                            stage_has_stdin = true
+                        }
+                        .Err(e) => {
+                            all_err.push_str("crsh: < $e\n")
+                            last_code = 1
+                            break true
+                        }
+                    }
+                }
+                .Out => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, false))
+                }
+                .Append => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, true))
+                }
+                .ErrOut => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    err_file = .Some((target, false))
+                }
+                .ErrAppend => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    err_file = .Some((target, true))
+                }
+                .BothOut => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, false))
+                    err_to_out = true
+                }
+                .BothAppend => {
+                    let (target, _) = expand_word_single(mut s, extra, r.target, depth, timeout_ns)
+                    out_file = .Some((target, true))
+                    err_to_out = true
+                }
+            }
+        } else {
+            false
+        }
+        if redir_err {
+            final_out = ""
+            break
+        }
+
+        let inherit_tty = s.interactive_inherit && stage_count == 1 && cmd.redirs.is_empty() && depth == 0
+        let res = if depth < 6u64 && (shell_get_alias(s, argv[0]) is .Some(alias_val)) {
+            let ab = std.bytes.Bytes.new()
+            ab.push_str(alias_val)
+            for ai in 1..argv.len() {
+                ab.push_byte(' ')
+                if argv[ai].contains(" ") {
+                    ab.push_byte('"')
+                    ab.push_str(argv[ai].replace("\"", "\\\""))
+                    ab.push_byte('"')
+                } else {
+                    ab.push_str(argv[ai])
+                }
+            }
+            let r = shell_eval_depth(mut s, ab.to_str() ?? alias_val, timeout_ns, depth + 1u64)
+            StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr }
+        } else if depth < 8u64 && (shell_get_func(s, argv[0]) is .Some(fn_body)) {
+            let saved_pos = s.pos_args.clone()
+            let call_pos: Vec<str> = []
+            for ai in 1..argv.len() { call_pos.push(argv[ai].clone()) }
+            s.pos_args = call_pos
+            let r = shell_eval_depth(mut s, fn_body, timeout_ns, depth + 1u64)
+            s.pos_args = saved_pos
+            StageResult { code: r.exit_code, stdout: r.stdout, stderr: r.stderr }
+        } else if is_platform_command(argv[0]) {
+            match platform_argv(s, extra, argv, inherit_tty && !stage_has_stdin) {
+                .Ok(program) => run_external_stage(s, extra, program, stage_stdin, stage_has_stdin, inherit_tty, timeout_ns)
+                .Err(msg) => StageResult { code: 2, stdout: "", stderr: msg }
+            }
+        } else if is_power_shell_builtin(argv[0]) {
+            match run_power_shell_builtin(mut s, extra, argv, stage_stdin, timeout_ns, depth) {
+                .Some(pr) => pr
+                .None => run_shell_builtin(mut s, extra, argv, stage_stdin, timeout_ns)
+            }
+        } else if is_shell_builtin(argv[0]) {
+            run_shell_builtin(mut s, extra, argv, stage_stdin, timeout_ns)
+        } else {
+            run_external_stage(s, extra, argv, stage_stdin, stage_has_stdin, inherit_tty, timeout_ns)
+        }
+
+        last_code = res.code
+        let st_out = res.stdout
+        let st_err = res.stderr
+
+        if err_to_out && !st_err.is_empty() {
+            st_out = "${st_out}${st_err}"
+            st_err = ""
+        }
+
+        if err_file is .Some((epath, eapp)) {
+            if write_file_mode(s, epath, st_err, eapp) is .Err(e) {
+                all_err.push_str("crsh: 2> $e\n")
+                last_code = 1
+            }
+            st_err = ""
+        }
+        if !st_err.is_empty() {
+            all_err.push_str(st_err)
+        }
+
+        if out_file is .Some((opath, oapp)) {
+            if write_file_mode(s, opath, st_out, oapp) is .Err(e) {
+                all_err.push_str("crsh: > $e\n")
+                last_code = 1
+            }
+            st_out = ""
+        }
+
+        if is_last {
+            final_out = st_out
+        } else {
+            prev_out = st_out
+            has_prev = true
+        }
+
+        if s.exit_requested { break }
+    }
+
+    let final_code = if pipe.negate {
+        if last_code == 0 { 1 } else { 0 }
+    } else {
+        last_code
+    }
+    StageResult {
+        code: final_code,
+        stdout: final_out,
+        stderr: all_err.to_str() ?? "",
+    }
+}
+
+priv fn shell_eval_pipeline_chunk(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let trimmed = script.trim()
+    if trimmed.is_empty() {
+        return ShellResult {
+            ok: true,
+            exit_code: s.last_status,
+            stdout: "",
+            stderr: "",
+            elapsed_ms: 0,
+            exit_requested: false,
+        }
+    }
+
+    let tokens = match lex_shell(script) {
+        .Ok(t) => t
+        .Err(err) => {
+            s.last_status = 2
+            return ShellResult {
+                ok: false,
+                exit_code: 2,
+                stdout: "",
+                stderr: "crsh: $err\n",
+                elapsed_ms: 0,
+                exit_requested: false,
+            }
+        }
+    }
+    let items = match parse_shell(tokens) {
+        .Ok(it) => it
+        .Err(err) => {
+            s.last_status = 2
+            return ShellResult {
+                ok: false,
+                exit_code: 2,
+                stdout: "",
+                stderr: "crsh: $err\n",
+                elapsed_ms: 0,
+                exit_requested: false,
+            }
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let out_acc = std.bytes.Bytes.new()
+    let err_acc = std.bytes.Bytes.new()
+
+    for item in items {
+        let should_run = match item.op_before {
+            .Seq => true
+            .And => s.last_status == 0
+            .Or => s.last_status != 0
+        }
+        if !should_run { continue }
+
+        let res = eval_pipeline(mut s, item.pipeline, timeout_ns, depth)
+        s.last_status = res.code
+        if !res.stdout.is_empty() { out_acc.push_str(res.stdout) }
+        if !res.stderr.is_empty() { err_acc.push_str(res.stderr) }
+        if s.exit_requested { break }
+    }
+
+    let dt_ns = std.perf.now_ns() - t0
+    ShellResult {
+        ok: s.last_status == 0,
+        exit_code: s.last_status,
+        stdout: out_acc.to_str() ?? "",
+        stderr: err_acc.to_str() ?? "",
+        elapsed_ms: dt_ns / 1_000_000u64,
+        exit_requested: s.exit_requested,
+    }
+}
+
+priv fn shell_eval_depth(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+    depth: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    if script_needs_block_evaluator(script) {
+        eval_structured_shell_blocks(mut s, script, timeout_ns, depth)
+    } else {
+        shell_eval_pipeline_chunk(mut s, script, timeout_ns, depth)
+    }
+}
+
+/// Evaluates a full shell script (control flow, functions, aliases, arithmetic, pipelines,
+/// redirects, vars, globs, Pure-Blood PowerShell-replacing built-ins, external commands).
+pub fn shell_eval(
+    mut s: ShellState,
+    script: str,
+    timeout_ns: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let trimmed = script.trim()
+    if !trimmed.is_empty() {
+        s.history.push(trimmed)
+    }
+    shell_eval_depth(mut s, script, timeout_ns, 0)
+}

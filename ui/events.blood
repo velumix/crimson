@@ -1,0 +1,410 @@
+namespace crimson
+
+/// Handles raw keyboard, paste, and mouse events forwarded from `tui.run`.
+pub fn handle_app_event(
+    mut s: AppState,
+    ev: terminal.Event,
+    raw_bytes: [u8],
+    dispatch: (move WorkerJob) -> (),
+    on_approve: bool -> (),
+    on_cancel: u64 -> (),
+    on_steer: str -> (),
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match ev {
+        .Resize { cols, rows, .. } => {
+            if cols > 0u32 { s.term_cols = if cols > 65535u32 { 65535u16 } else { cols.to_u16() } }
+            if rows > 0u32 { s.term_rows = if rows > 65535u32 { 65535u16 } else { rows.to_u16() } }
+            clamp_scroll_states(mut s)
+            .Redraw
+        }
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end <= raw_bytes.len() {
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(raw_bytes[start..end])
+                let pasted = (b.to_str() ?? "").replace("\r\n", "\n").replace("\r", "\n")
+                if s.show_palette {
+                    s.palette_query.push(pasted.replace("\n", " "))
+                    s.palette_selected = 0
+                } else if s.show_file_picker {
+                    s.file_query.push(pasted.replace("\n", " "))
+                    s.file_selected = 0
+                } else if s.show_model_picker {
+                    s.model_query.push(pasted.replace("\n", " "))
+                    s.model_selected = 0
+                } else {
+                    s.editor.insert_text(pasted)
+                }
+                return .Redraw
+            }
+            .None
+        }
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+
+            // OAuth modal captures Esc / Ctrl+C
+            if s.oauth_prompt is .Some(_) {
+                if code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .CancelRequest, dispatch, on_approve, on_cancel)
+                } else if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C') {
+                    return .Quit
+                }
+                return .None
+            }
+
+            // Interactive tool approval modal captures keys first
+            if s.pending_approval is .Some(_) {
+                if code == 'y' || code == 'Y' || code == terminal.KEY_ENTER {
+                    return handle_app_msg(mut s, .ApproveTool { approved: true }, dispatch, on_approve, on_cancel)
+                } else if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .ApproveTool { approved: false }, dispatch, on_approve, on_cancel)
+                } else if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C') {
+                    return .Quit
+                }
+                return .None
+            }
+
+            // Guided Onboarding Wizard modal captures keys cleanly
+            if s.show_onboarding {
+                if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C') {
+                    return .Quit
+                }
+                if s.onboarding_step == 2u8 {
+                    if code == terminal.KEY_ESCAPE {
+                        return handle_app_msg(mut s, .CancelRequest, dispatch, on_approve, on_cancel)
+                    }
+                    return .None
+                }
+                if code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .CloseSetupWizard, dispatch, on_approve, on_cancel)
+                }
+                if s.onboarding_step == 0u8 {
+                    if code == '1' || code == terminal.KEY_ENTER {
+                        return handle_app_msg(mut s, .StartOpenCodeSetup { with_ai: true }, dispatch, on_approve, on_cancel)
+                    } else if code == '2' {
+                        return handle_app_msg(mut s, .StartOpenCodeSetup { with_ai: false }, dispatch, on_approve, on_cancel)
+                    } else if code == '3' {
+                        return handle_app_msg(mut s, .SetupSelectStep { step: 1u8 }, dispatch, on_approve, on_cancel)
+                    } else if code == '4' {
+                        return handle_app_msg(mut s, .OpenPalette, dispatch, on_approve, on_cancel)
+                    }
+                    return .None
+                }
+                // Step 1: Choose active CLI backend
+                if code == '1' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "opencode" }, dispatch, on_approve, on_cancel)
+                } else if code == '2' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "antigravity" }, dispatch, on_approve, on_cancel)
+                } else if code == '3' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "muse" }, dispatch, on_approve, on_cancel)
+                } else if code == '4' {
+                    return handle_app_msg(mut s, .SelectCliBackend { preset: "chatgpt" }, dispatch, on_approve, on_cancel)
+                } else if code == 'b' || code == 'B' || code == terminal.KEY_BACKSPACE {
+                    return handle_app_msg(mut s, .SetupSelectStep { step: 0u8 }, dispatch, on_approve, on_cancel)
+                }
+                return .None
+            }
+
+            // Global Ctrl shortcuts
+            if (mods & terminal.MOD_CTRL) != 0 {
+                if code == 'c' || code == 'C' {
+                    return .Quit
+                } else if code == 'k' || code == 'K' {
+                    if s.show_palette {
+                        s.show_palette = false
+                    } else {
+                        s.show_file_picker = false
+                        s.show_model_picker = false
+                        s.show_palette = true
+                        s.palette_query = ""
+                        s.palette_selected = 0
+                    }
+                    return .Redraw
+                } else if code == 'p' || code == 'P' {
+                    if s.show_file_picker {
+                        s.show_file_picker = false
+                        return .Redraw
+                    } else {
+                        return handle_app_msg(mut s, .OpenFilePicker, dispatch, on_approve, on_cancel)
+                    }
+                } else if code == 'b' || code == 'B' {
+                    return handle_app_msg(mut s, .ToggleSidebar, dispatch, on_approve, on_cancel)
+                } else if code == 'a' || code == 'A' {
+                    return handle_app_msg(mut s, .ToggleApproval, dispatch, on_approve, on_cancel)
+                } else if code == 'o' || code == 'O' {
+                    return handle_app_msg(mut s, .ToggleThinking, dispatch, on_approve, on_cancel)
+                } else if code == 't' || code == 'T' {
+                    return handle_app_msg(mut s, .ToggleExpandTools, dispatch, on_approve, on_cancel)
+                } else if code == 'n' || code == 'N' {
+                    return handle_app_msg(mut s, .NewSession, dispatch, on_approve, on_cancel)
+                } else if code == 'u' || code == 'U' {
+                    s.editor.clear()
+                    return .Redraw
+                } else if code == terminal.KEY_HOME || code == terminal.KEY_PAGE_UP {
+                    let tail_m = compute_transcript_metrics_for(s, false)
+                    if tail_m.max_scroll == 0u32 {
+                        s.follow_tail = true
+                        s.scroll_y = 0u32
+                        return .None
+                    }
+                    let changed = s.follow_tail || s.scroll_y != 0u32
+                    s.scroll_y = 0u32
+                    s.follow_tail = false
+                    return if changed { .Redraw } else { .None }
+                } else if code == terminal.KEY_END || code == terminal.KEY_PAGE_DOWN {
+                    let tail_m = compute_transcript_metrics_for(s, false)
+                    let changed = !s.follow_tail || s.scroll_y != tail_m.max_scroll
+                    s.follow_tail = true
+                    s.scroll_y = tail_m.max_scroll
+                    return if changed { .Redraw } else { .None }
+                } else if code == terminal.KEY_UP {
+                    let step = if (mods & terminal.MOD_SHIFT) != 0 { 4i32 } else { 1i32 }
+                    return if scroll_transcript_by(mut s, -step) { .Redraw } else { .None }
+                } else if code == terminal.KEY_DOWN {
+                    let step = if (mods & terminal.MOD_SHIFT) != 0 { 4i32 } else { 1i32 }
+                    return if scroll_transcript_by(mut s, step) { .Redraw } else { .None }
+                }
+                return .None
+            }
+
+            // Model picker modal keys (mouse clicks are handled by the row buttons)
+            if s.show_model_picker {
+                if code == terminal.KEY_ESCAPE {
+                    return handle_app_msg(mut s, .CloseModelPicker, dispatch, on_approve, on_cancel)
+                } else if code == terminal.KEY_UP {
+                    if s.model_selected > 0 { s.model_selected -= 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_DOWN {
+                    let rows = model_picker_filtered(s.opencode_models, s.model_catalog, s.model_query)
+                    if s.model_selected + 1 < rows.len() { s.model_selected += 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_ENTER {
+                    let rows = model_picker_filtered(s.opencode_models, s.model_catalog, s.model_query)
+                    if s.model_selected < rows.len() {
+                        let chosen = rows[s.model_selected]
+                        return handle_app_msg(mut s, .SelectModelEntry {
+                            provider: chosen.provider.clone(),
+                            model: chosen.id.clone(),
+                            base_url: chosen.base_url.clone(),
+                        }, dispatch, on_approve, on_cancel)
+                    }
+                    return .Redraw
+                } else if code == terminal.KEY_BACKSPACE {
+                    if !s.model_query.is_empty() {
+                        let ed = PromptEditor { text: s.model_query.clone(), cursor: s.model_query.len() }
+                        ed.backspace()
+                        s.model_query = ed.text
+                        s.model_selected = 0
+                    }
+                    return .Redraw
+                } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                    let ed = PromptEditor { text: s.model_query.clone(), cursor: s.model_query.len() }
+                    ed.insert_scalar(code)
+                    s.model_query = ed.text
+                    s.model_selected = 0
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // File picker modal keys
+            if s.show_file_picker {
+                if code == terminal.KEY_ESCAPE {
+                    s.show_file_picker = false
+                    return .Redraw
+                } else if code == terminal.KEY_UP {
+                    if s.file_selected > 0 { s.file_selected -= 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_DOWN {
+                    let matches = filtered_file_indices(s.workspace_files, s.file_query)
+                    if s.file_selected + 1 < matches.len() { s.file_selected += 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_ENTER {
+                    let matches = filtered_file_indices(s.workspace_files, s.file_query)
+                    if s.file_selected < matches.len() {
+                        let chosen = s.workspace_files[matches[s.file_selected]]
+                        s.editor.insert_text("@${chosen} ")
+                    }
+                    s.show_file_picker = false
+                    return .Redraw
+                } else if code == terminal.KEY_BACKSPACE {
+                    if !s.file_query.is_empty() {
+                        let ed = PromptEditor { text: s.file_query.clone(), cursor: s.file_query.len() }
+                        ed.backspace()
+                        s.file_query = ed.text
+                        s.file_selected = 0
+                    }
+                    return .Redraw
+                } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                    let ed = PromptEditor { text: s.file_query.clone(), cursor: s.file_query.len() }
+                    ed.insert_scalar(code)
+                    s.file_query = ed.text
+                    s.file_selected = 0
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Command palette modal keys
+            if s.show_palette {
+                if code == terminal.KEY_ESCAPE {
+                    s.show_palette = false
+                    return .Redraw
+                } else if code == terminal.KEY_UP {
+                    if s.palette_selected > 0 { s.palette_selected -= 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_DOWN {
+                    let matches = filtered_palette_indices(s.palette_query)
+                    if s.palette_selected + 1 < matches.len() { s.palette_selected += 1 }
+                    return .Redraw
+                } else if code == terminal.KEY_ENTER {
+                    let matches = filtered_palette_indices(s.palette_query)
+                    if s.palette_selected < matches.len() {
+                        let entries = default_palette_entries()
+                        let chosen = entries[matches[s.palette_selected]].msg.clone()
+                        return handle_app_msg(mut s, move chosen, dispatch, on_approve, on_cancel)
+                    }
+                    s.show_palette = false
+                    return .Redraw
+                } else if code == terminal.KEY_BACKSPACE {
+                    if !s.palette_query.is_empty() {
+                        let ed = PromptEditor { text: s.palette_query.clone(), cursor: s.palette_query.len() }
+                        ed.backspace()
+                        s.palette_query = ed.text
+                        s.palette_selected = 0
+                    }
+                    return .Redraw
+                } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                    let ed = PromptEditor { text: s.palette_query.clone(), cursor: s.palette_query.len() }
+                    ed.insert_scalar(code)
+                    s.palette_query = ed.text
+                    s.palette_selected = 0
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Esc cancels active streaming request
+            if code == terminal.KEY_ESCAPE {
+                if s.streaming {
+                    return handle_app_msg(mut s, .CancelRequest, dispatch, on_approve, on_cancel)
+                }
+                return .None
+            }
+
+            // Main prompt & navigation keys
+            if code == terminal.KEY_TAB {
+                return handle_app_msg(mut s, .ToggleMode, dispatch, on_approve, on_cancel)
+            } else if code == terminal.KEY_F1 {
+                return handle_app_msg(mut s, .OpenPalette, dispatch, on_approve, on_cancel)
+            } else if code == terminal.KEY_ENTER {
+                if (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0 {
+                    s.editor.insert_newline()
+                    return .Redraw
+                }
+                return submit_prompt(mut s, dispatch, on_approve, on_cancel, on_steer)
+            } else if code == terminal.KEY_BACKSPACE {
+                s.editor.backspace()
+                return .Redraw
+            } else if code == terminal.KEY_DELETE {
+                s.editor.delete_forward()
+                return .Redraw
+            } else if code == terminal.KEY_LEFT {
+                s.editor.move_left()
+                return .Redraw
+            } else if code == terminal.KEY_RIGHT {
+                s.editor.move_right()
+                return .Redraw
+            } else if code == terminal.KEY_HOME {
+                s.editor.move_home()
+                return .Redraw
+            } else if code == terminal.KEY_END {
+                s.editor.move_end()
+                return .Redraw
+            } else if code == terminal.KEY_UP {
+                if (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0 {
+                    return if scroll_transcript_by(mut s, -2i32) { .Redraw } else { .None }
+                }
+                s.editor.history_prev()
+                return .Redraw
+            } else if code == terminal.KEY_DOWN {
+                if (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0 {
+                    return if scroll_transcript_by(mut s, 2i32) { .Redraw } else { .None }
+                }
+                s.editor.history_next()
+                return .Redraw
+            } else if code == terminal.KEY_PAGE_UP {
+                let step = transcript_page_step(s)
+                return if scroll_transcript_by(mut s, -step) { .Redraw } else { .None }
+            } else if code == terminal.KEY_PAGE_DOWN {
+                let step = transcript_page_step(s)
+                return if scroll_transcript_by(mut s, step) { .Redraw } else { .None }
+            } else if code >= 32u32 && code < 0xE000u32 && (mods & terminal.MOD_ALT) == 0 {
+                s.editor.insert_scalar(code)
+                return .Redraw
+            }
+            .None
+        }
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE {
+                if s.dragging_scrollbar {
+                    s.dragging_scrollbar = false
+                }
+                return .None
+            }
+            if s.oauth_prompt is .Some(_) || s.pending_approval is .Some(_) || s.show_onboarding {
+                return .None
+            }
+            if s.show_palette {
+                if kind == terminal.MOUSE_SCROLL_UP {
+                    if s.palette_selected > 0 { s.palette_selected -= 1; return .Redraw }
+                } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                    let matches = filtered_palette_indices(s.palette_query)
+                    if s.palette_selected + 1 < matches.len() { s.palette_selected += 1; return .Redraw }
+                }
+                return .None
+            }
+            if s.show_file_picker {
+                if kind == terminal.MOUSE_SCROLL_UP {
+                    if s.file_selected > 0 { s.file_selected -= 1; return .Redraw }
+                } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                    let matches = filtered_file_indices(s.workspace_files, s.file_query)
+                    if s.file_selected + 1 < matches.len() { s.file_selected += 1; return .Redraw }
+                }
+                return .None
+            }
+            if s.show_model_picker {
+                if kind == terminal.MOUSE_SCROLL_UP {
+                    if s.model_selected > 0 { s.model_selected -= 1; return .Redraw }
+                } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                    let rows = model_picker_filtered(s.opencode_models, s.model_catalog, s.model_query)
+                    if s.model_selected + 1 < rows.len() { s.model_selected += 1; return .Redraw }
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                let m = compute_transcript_metrics(s)
+                if m.has_scrollbar && col >= m.bar_col && col <= m.bar_col + 1u32 && row >= m.top_row && row < m.bottom_row {
+                    s.dragging_scrollbar = true
+                    return if scroll_transcript_to_scrollbar_row(mut s, row) { .Redraw } else { .None }
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_DRAG && s.dragging_scrollbar {
+                return if scroll_transcript_to_scrollbar_row(mut s, row) { .Redraw } else { .None }
+            }
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                let step = wheel_step_rows(s)
+                let delta = if kind == terminal.MOUSE_SCROLL_UP { -step } else { step }
+                let in_sidebar = s.show_sidebar && col < 28u32 && row >= 2u32 && row + 1u32 < s.term_rows.to_u32()
+                if in_sidebar {
+                    return if scroll_sidebar_by(mut s, delta) { .Redraw } else { .None }
+                }
+                return if scroll_transcript_by(mut s, delta) { .Redraw } else { .None }
+            }
+            .None
+        }
+        _ => .None
+    }
+}

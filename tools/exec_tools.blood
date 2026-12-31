@@ -1,0 +1,240 @@
+namespace crimson
+
+priv fn run_shell_tool(
+    workspace: str,
+    mode: AgentMode,
+    use_host_shell: bool,
+    mut shell: ShellState,
+    args: std.json.Cursor,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    if mode == .Plan {
+        return ToolOutput {
+            ok: false,
+            summary: "run_command blocked in PLAN mode",
+            body: "PLAN mode is read-only. Switch to BUILD mode (Tab or /mode build) to run shell commands.",
+        }
+    }
+    let script = args.str_or("command", "") ?? ""
+    let timeout_sec = args.u64_or("timeout_sec", 45) ?? 45
+    let shell_override = std.text.ascii_lower_str(args.str_or("shell", "") ?? "")
+    if script.is_empty() {
+        return ToolOutput { ok: false, summary: "run_command missing command", body: "Missing required argument 'command'." }
+    }
+    let timeout_ns = (if timeout_sec > 300 { 300 } else { timeout_sec }) * 1_000_000_000
+    let want_host = if shell_override == "host" || shell_override == "powershell" || shell_override == "sh" {
+        true
+    } else if shell_override == "crsh" || shell_override == "crimson" {
+        false
+    } else {
+        use_host_shell
+    }
+
+    if !want_host {
+        let res = shell_eval(mut shell, script, timeout_ns)
+        let combined = "${res.stdout}${res.stderr}"
+        if !res.ok {
+            return ToolOutput {
+                ok: false,
+                summary: "run_command exited ${res.exit_code} (crsh, ${res.elapsed_ms}ms)",
+                body: trunc_output("Exit code: ${res.exit_code}\n$combined", 20_000),
+            }
+        }
+        return ToolOutput {
+            ok: true,
+            summary: "run_command ok (crsh, ${res.elapsed_ms}ms)",
+            body: if combined.is_empty() { "(command succeeded with no output)" } else { trunc_output(combined, 20_000) },
+        }
+    }
+
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("powershell.exe")
+        c.args = ["-NoProfile", "-Command", script]
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", script]
+        c
+    }
+    cmd.cwd = if shell.cwd.is_empty() { workspace.clone() } else { shell.host_cwd() }
+    cmd.timeout_ns = timeout_ns
+    let result = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            let code = match output.status {
+                .Code { code } => code.to_u64()
+                _ => 1
+            }
+            let combined = "${output.stdout}${output.stderr}"
+            return ToolOutput {
+                ok: false,
+                summary: "run_command exited $code (host, ${output.elapsed_ms}ms)",
+                body: trunc_output("Exit code: $code\n$combined", 20_000),
+            }
+        }
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "run_command error",
+            body: "Failed to execute '$path': $kind",
+        }
+    }
+    let combined = "${result.stdout}${result.stderr}"
+    ToolOutput {
+        ok: true,
+        summary: "run_command ok (host, ${result.elapsed_ms}ms)",
+        body: if combined.is_empty() { "(command succeeded with no output)" } else { trunc_output(combined, 20_000) },
+    }
+}
+
+priv fn run_git_status(workspace: str, args: std.json.Cursor) -> ToolOutput needs { std.sys.Process } {
+    let show_diff = args.bool_or("show_diff", false) ?? false
+    let st_cmd = std.sys.command("git")
+    st_cmd.args = ["status", "--short", "--branch"]
+    st_cmd.cwd = workspace.clone()
+    st_cmd.timeout_ns = 10_000_000_000
+    let st = try {
+        std.sys.Process.run(st_cmd)?
+    } catch {
+        std.sys.Nonzero { output, .. } => return ToolOutput {
+            ok: false,
+            summary: "git_status failed",
+            body: "${output.stdout}${output.stderr}",
+        }
+        std.sys.IoError { path, kind } => return ToolOutput {
+            ok: false,
+            summary: "git_status error",
+            body: "Failed to run '$path': $kind",
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(st.stdout)
+    if show_diff {
+        let diff_cmd = std.sys.command("git")
+        diff_cmd.args = ["diff"]
+        diff_cmd.cwd = workspace.clone()
+        diff_cmd.timeout_ns = 10_000_000_000
+        try {
+            let d = std.sys.Process.run(diff_cmd)?
+            if !d.stdout.is_empty() {
+                out.push_str("\n--- git diff ---\n")
+                out.push_str(d.stdout)
+            }
+        } catch {
+            std.sys.Nonzero { output, .. } => {
+                if !output.stdout.is_empty() {
+                    out.push_str("\n--- git diff ---\n")
+                    out.push_str(output.stdout)
+                }
+            }
+            std.sys.IoError { path, kind } => {
+                out.push_str("\n--- git diff unavailable ($path: $kind) ---\n")
+            }
+        }
+    }
+    let body = out.to_str() ?? ""
+    ToolOutput {
+        ok: true,
+        summary: if show_diff { "git_status + diff" } else { "git_status" },
+        body: if body.trim().is_empty() { "(clean git working tree)" } else { trunc_output(body, 20_000) },
+    }
+}
+
+priv fn run_web_fetch(args: std.json.Cursor) -> ToolOutput needs { http.Client } {
+    let url = args.str_or("url", "") ?? ""
+    if url.is_empty() {
+        return ToolOutput { ok: false, summary: "web_fetch missing url", body: "Missing required argument 'url'." }
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return ToolOutput { ok: false, summary: "web_fetch invalid url", body: "URL must start with http:// or https://." }
+    }
+    let req = http.ClientRequest.get(url)
+    let res = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return ToolOutput {
+            ok: false,
+            summary: "web_fetch failed",
+            body: "HTTP fetch failed for '$url': ${err.describe()}",
+        }
+    }
+    let text = res.text() ?? ""
+    let cleaned = if text.contains("<html") || text.contains("<HTML") || text.contains("<body") {
+        html_to_readable_text(text)
+    } else {
+        text
+    }
+    ToolOutput {
+        ok: res.is_ok(),
+        summary: "web_fetch($url) -> HTTP ${res.status}",
+        body: trunc_output(cleaned, 20_000),
+    }
+}
+
+/// Builds a concise preview string for the interactive approval modal.
+pub fn describe_tool_call(call: ToolCall) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(if call.args_json.is_empty() { "{}" } else { call.args_json })
+    let args = std.json.Cursor.new(raw.view_of())
+    if call.name == "run_command" {
+        let cmd = args.str_or("command", "") ?? ""
+        "command: $cmd"
+    } else if call.name == "run_blood" {
+        let desc = args.str_or("description", "") ?? ""
+        let code = args.str_or("code", "") ?? ""
+        if !desc.is_empty() {
+            "blood code: $desc\n${trunc_output(code, 220)}"
+        } else {
+            "blood code:\n${trunc_output(code, 240)}"
+        }
+    } else if call.name == "sdk_docs" {
+        let flt = args.str_or("filter", "") ?? ""
+        "sdk_docs filter: $flt"
+    } else if call.name == "write_file" || call.name == "edit_file" || call.name == "delete_file" {
+        let p = args.str_or("path", "") ?? ""
+        "path: $p"
+    } else {
+        trunc_output(call.args_json, 120)
+    }
+}
+
+/// Dispatches any of Crimson's 10 coding agent tools using a persistent `ShellState`.
+pub fn execute_tool_with_shell(
+    workspace: str,
+    mode: AgentMode,
+    use_host_shell: bool,
+    mut shell: ShellState,
+    call: ToolCall,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(if call.args_json.is_empty() { "{}" } else { call.args_json })
+    let args = std.json.Cursor.new(raw.view_of())
+
+    if call.name == "list_files" {
+        run_list_files(workspace, args)
+    } else if call.name == "glob_files" {
+        run_glob_files(workspace, args)
+    } else if call.name == "read_file" {
+        run_read_file(workspace, args)
+    } else if call.name == "search_files" {
+        run_search_files(workspace, args)
+    } else if call.name == "write_file" {
+        run_write_file(workspace, mode, args)
+    } else if call.name == "edit_file" {
+        run_edit_file(workspace, mode, args)
+    } else if call.name == "delete_file" {
+        run_delete_file(workspace, mode, args)
+    } else if call.name == "run_command" {
+        run_shell_tool(workspace, mode, use_host_shell, mut shell, args)
+    } else if call.name == "git_status" {
+        run_git_status(workspace, args)
+    } else if call.name == "web_fetch" {
+        run_web_fetch(args)
+    } else {
+        ToolOutput {
+            ok: false,
+            summary: "unknown tool '${call.name}'",
+            body: "Unknown tool '${call.name}'. Available: list_files, glob_files, read_file, search_files, write_file, edit_file, delete_file, run_command, git_status, web_fetch.",
+        }
+    }
+}

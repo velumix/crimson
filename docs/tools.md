@@ -3,7 +3,7 @@
 Crimson supports two tool execution modes — switchable anytime via `/codemode on|off`, `--code-mode` / `--classic-tools`, or `Ctrl+K`:
 
 1. **Blood Code Mode (default, `CODE` badge):** Exposes only **2 tools** (`run_blood` and `sdk_docs`) across all HTTP APIs **and** all 4 CLI backends (`opencode`, `antigravity`, `muse`, `chatgpt`), executing capability-sandboxed Blood scripts against all built-in tools, multi-CLI delegation, durable tasks, and synced MCP servers. See [Blood Code Mode & MCP Bridge](./codemode.md).
-2. **Classic 10-Tool Mode (`TOOLS` badge):** Exposes Crimson's **10 pure-Blood workspace tools** (`tools.blood`) directly via native multi-turn function calling (OpenAI `tool_calls`, Anthropic `tool_use`, Gemini `functionCall`).
+2. **Classic 10-Tool Mode (`TOOLS` badge):** Exposes Crimson's **10 pure-Blood workspace tools** (`tools/`) directly via native multi-turn function calling (OpenAI `tool_calls`, Anthropic `tool_use`, Gemini `functionCall`).
 
 ## Tool Reference
 

@@ -1,0 +1,326 @@
+namespace crimson
+
+priv fn builtin_date(args: Vec<str>) -> StageResult needs { std.sys.Clock } {
+    if args.len() >= 2 && (args[1] == "--unix" || args[1] == "+%s") {
+        let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+        return StageResult { code: 0, stdout: "$now_s\n", stderr: "" }
+    }
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    StageResult { code: 0, stdout: "$ts\n", stderr: "" }
+}
+
+priv fn builtin_sleep(args: Vec<str>) -> StageResult needs { std.sys.Clock } {
+    if args.len() < 2 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: sleep <seconds | Nms>\n" }
+    }
+    let a = std.text.ascii_lower_str(args[1].trim())
+    let ms: i64 = if a.ends_with("ms") && a.len() > 2 {
+        let nv: view str = a[0..(a.len() - 2)]
+        (parse_u64_digits(nv.to_owned()) ?? 0u64).to_i64()
+    } else {
+        ((parse_u64_digits(a) ?? 0u64) * 1000u64).to_i64()
+    }
+    if ms > 0i64 && ms <= 60_000i64 {
+        std.sys.Clock.sleep(std.time.millis(ms))
+    }
+    StageResult { code: 0, stdout: "", stderr: "" }
+}
+
+priv fn builtin_sysinfo(s: ShellState) -> StageResult needs { std.sys.Fs } {
+    let os_name = match std.os.target() {
+        .Windows => "Windows"
+        .MacOs => "macOS"
+        .Linux => "Linux"
+        _ => "Other"
+    }
+    let path_str = shell_get_var(s, [], "PATH") ?? ""
+    let dirs = std.path.split_paths_in(std.path.host_flavor(), path_str)
+    let has_blood = shell_which(s, [], "blood", true) ?? "(not on PATH)"
+    let has_crimson = shell_which(s, [], "crimson", true) ?? "(not on PATH)"
+    let out = std.bytes.Bytes.new()
+    out.push_str("Crimson Shell (crsh) 1.0 — 100% Pure-Blood PowerShell Replacement\n")
+    out.push_str("  OS:         $os_name\n")
+    out.push_str("  CWD:        ${s.display_cwd()}\n")
+    out.push_str("  Home:       ${s.home_dir}\n")
+    out.push_str("  Sandbox:    ${if s.sandbox { "workspace-sandboxed" } else { "full host" }}\n")
+    out.push_str("  PATH dirs:  ${dirs.len()}\n")
+    out.push_str("  Aliases:    ${s.aliases.len()} user (+ PowerShell compat)\n")
+    out.push_str("  Functions:  ${s.funcs.len()}\n")
+    out.push_str("  blood:      $has_blood\n")
+    out.push_str("  crimson:    $has_crimson\n")
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_path(mut s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let sep = if std.os.target() is .Windows { ";" } else { ":" }
+    if args.len() >= 3 && std.text.ascii_lower_str(args[1]) == "add" {
+        let cur = shell_get_var(s, [], "PATH") ?? ""
+        let next = if cur.is_empty() { args[2].clone() } else { "${args[2]}${sep}${cur}" }
+        shell_set_var(mut s, "PATH", next)
+        return StageResult { code: 0, stdout: "Prepended '${args[2]}' to session PATH.\n", stderr: "" }
+    }
+    let path_str = shell_get_var(s, [], "PATH") ?? ""
+    let dirs = std.path.split_paths_in(flavor, path_str)
+    let out = std.bytes.Bytes.new()
+    for d in dirs {
+        if d.is_empty() { continue }
+        let ok = if (try std.sys.Fs.stat(d)) is .Ok(st) { st.kind == .Dir } else { false }
+        let mark = if ok { "[✓]" } else { "[✗]" }
+        out.push_str("  $mark $d\n")
+    }
+    StageResult { code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_open(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Fs, std.sys.Process } {
+    if args.len() < 2 {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: open <file | folder | url>\n" }
+    }
+    if s.read_only {
+        return StageResult { code: 1, stdout: "", stderr: "open: blocked in read-only mode\n" }
+    }
+    let target = args[1]
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let ok = open_system_browser(target)
+        return StageResult { code: if ok { 0 } else { 1 }, stdout: if ok { "Opened $target\n" } else { "" }, stderr: if ok { "" } else { "open: failed to launch browser\n" } }
+    }
+    let host_target = match shell_resolve_path(s, target) {
+        .Ok((h, _)) => h
+        .Err(e) => return StageResult { code: 1, stdout: "", stderr: "open: $e\n" }
+    }
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("explorer.exe")
+        c.args = [host_target]
+        c
+    } else if std.os.target() is .MacOs {
+        let c = std.sys.command("open")
+        c.args = [host_target]
+        c
+    } else {
+        let c = std.sys.command("xdg-open")
+        c.args = [host_target]
+        c
+    }
+    cmd.timeout_ns = 5_000_000_000u64
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(_) => StageResult { code: 0, stdout: "Opened $target\n", stderr: "" }
+        .Err(std.sys.IoError { path, kind }) => StageResult { code: 1, stdout: "", stderr: "open: '$path': $kind\n" }
+    }
+}
+
+priv fn builtin_ps(args: Vec<str>) -> StageResult needs { std.sys.Process } {
+    let filter = ""
+    for i in 1..args.len() {
+        if !args[i].starts_with("-") && filter.is_empty() {
+            filter = std.text.ascii_lower_str(args[i])
+        }
+    }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("tasklist.exe")
+        cmd.args = ["/FO", "CSV", "/NH"]
+        cmd.timeout_ns = 8_000_000_000u64
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("PID\tMEM\tNAME\n")
+                for line in out.stdout.lines() {
+                    let t = line.trim()
+                    if t.is_empty() { continue }
+                    if !filter.is_empty() && !std.text.ascii_lower_str(t).contains(filter) { continue }
+                    let parts = t.split("\",\"")
+                    if parts.len() >= 5u64 {
+                        let name = parts[0].replace("\"", "")
+                        let pid = parts[1].replace("\"", "")
+                        let mem = parts[4].replace("\"", "")
+                        b.push_str("$pid\t$mem\t$name\n")
+                    }
+                }
+                StageResult { code: 0, stdout: b.to_str() ?? "", stderr: "" }
+            }
+            .Err(std.sys.IoError { path, kind }) => StageResult { code: 1, stdout: "", stderr: "ps: '$path': $kind\n" }
+        }
+    } else {
+        let cmd = std.sys.command("ps")
+        cmd.args = ["-eo", "pid,comm"]
+        cmd.timeout_ns = 5_000_000_000u64
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => StageResult { code: 0, stdout: out.stdout, stderr: out.stderr }
+            .Err(std.sys.IoError { path, kind }) => StageResult { code: 1, stdout: "", stderr: "ps: '$path': $kind\n" }
+        }
+    }
+}
+
+priv fn builtin_kill(s: ShellState, args: Vec<str>) -> StageResult needs { std.sys.Process } {
+    if s.read_only {
+        return StageResult { code: 1, stdout: "", stderr: "kill: blocked in read-only mode\n" }
+    }
+    let force = false
+    let pids: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "-9" || args[i] == "-f" || args[i] == "--force" {
+            force = true
+        } else if !args[i].starts_with("-") {
+            pids.push(args[i].clone())
+        }
+    }
+    if pids.is_empty() {
+        return StageResult { code: 1, stdout: "", stderr: "Usage: kill [-9|-f] <pid...>\n" }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: u64 = 0
+    for pid in pids {
+        let cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("taskkill.exe")
+            c.args = if force { ["/F", "/PID", pid.clone()] } else { ["/PID", pid.clone()] }
+            c
+        } else {
+            let c = std.sys.command("kill")
+            c.args = if force { ["-9", pid.clone()] } else { [pid.clone()] }
+            c
+        }
+        cmd.timeout_ns = 5_000_000_000u64
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(r) => {
+                if !r.stdout.is_empty() { out.push_str(r.stdout) }
+                if !r.stderr.is_empty() { err.push_str(r.stderr) }
+                let rc = match r.status {
+                    .Code { code: c } => c.to_u64()
+                    _ => 1u64
+                }
+                if rc != 0u64 { code = rc }
+            }
+            .Err(std.sys.IoError { path, kind }) => { err.push_str("kill: '$path': $kind\n"); code = 1 }
+        }
+    }
+    StageResult { code, stdout: out.to_str() ?? "", stderr: err.to_str() ?? "" }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Windows Terminal Default Shell Installer (Zero PowerShell!)
+// ---------------------------------------------------------------------------
+
+priv const CRSH_WT_GUID: str = "{c71a5001-b100-4c75-9a11-000000000001}"
+priv const WIN_PS_GUID: str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}"
+
+priv fn find_windows_terminal_settings(s: ShellState) -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return .None }
+    let local_app = shell_get_var(s, [], "LOCALAPPDATA") ?? ""
+    if local_app.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    let pkgs_dir = std.path.join_in(flavor, local_app, "Packages")
+    let entries = std.sys.Fs.list(pkgs_dir) ?? []
+    for e in entries {
+        if e.name.starts_with("Microsoft.WindowsTerminal") {
+            let cand = std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, pkgs_dir, e.name), "LocalState"), "settings.json")
+            if std.sys.Fs.exists(cand) ?? false {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+priv fn replace_json_string_field(raw: str, field_name: str, new_val: str) -> str {
+    let needle = "\"${field_name}\""
+    let .Ok(pos) = try raw.find(needle) else { return raw.clone() }
+    let .Ok(col) = try raw.find_from(":", pos + needle.len()) else { return raw.clone() }
+    let .Ok(q1) = try raw.find_from("\"", col + 1u64) else { return raw.clone() }
+    let .Ok(q2) = try raw.find_from("\"", q1 + 1u64) else { return raw.clone() }
+    let head_v: view str = raw[0..q1]
+    let head = head_v.to_owned()
+    let tail_v: view str = raw[(q2 + 1u64)..]
+    let tail = tail_v.to_owned()
+    let jb = std.bytes.Bytes.new()
+    std.json.push_str(mut jb, new_val)
+    "${head}${jb.to_str() ?? "\"\""}${tail}"
+}
+
+/// Registers Crimson Shell (`crsh`) as the default profile in Windows Terminal & writes `~/.crshrc` (100% Pure Blood).
+pub fn install_crsh_as_windows_default(s: ShellState) -> Result<str, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let crsh_bin = shell_which(s, [], "crsh", true) ?? std.path.join_in(flavor, std.path.join_in(flavor, s.home_dir, ".local/bin"), "crsh.exe")
+    let log = std.bytes.Bytes.new()
+
+    // 1. Ensure starter ~/.crshrc exists
+    if !s.home_dir.is_empty() && s.home_dir != "." {
+        let rc_path = std.path.join_in(flavor, s.home_dir, ".crshrc")
+        if !(std.sys.Fs.exists(rc_path) ?? false) {
+            let starter = "# Crimson Shell (crsh) startup profile — 100% Pure Blood\nalias ll='ls -la'\nalias gs='git status'\nalias bc='blood check'\nalias bt='blood test'\n"
+            match try std.sys.write_text(rc_path, starter) {
+                .Ok(_) => log.push_str("Created starter profile: $rc_path\n")
+                .Err(e) => log.push_str("Warning creating profile '$rc_path': $e\n")
+            }
+        } else {
+            log.push_str("Kept existing profile: $rc_path\n")
+        }
+    }
+
+    // 2. Patch Windows Terminal settings.json cleanly (preserving backup)
+    let .Some(wt_path) = find_windows_terminal_settings(s) else {
+        log.push_str("Windows Terminal settings.json not found — standalone `crsh.exe` is ready on PATH.\n")
+        return .Ok(log.to_str() ?? "")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(wt_path)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed reading '$path': $kind")
+        std.Malformed { .. } => return .Err("Windows Terminal settings.json is not valid UTF-8")
+    }
+    let bak_path = "${wt_path}.crsh.bak"
+    if !(std.sys.Fs.exists(bak_path) ?? false) {
+        match try std.sys.write_text(bak_path, raw) {
+            .Ok(_) => log.push_str("Backed up Windows Terminal settings -> $bak_path\n")
+            .Err(e) => log.push_str("Warning creating backup '$bak_path': $e\n")
+        }
+    }
+
+    let has_profile = raw.contains("\"Crimson Shell (crsh)\"")
+    let updated = replace_json_string_field(raw, "defaultProfile", CRSH_WT_GUID)
+    if !has_profile {
+        if (try updated.find("\"profiles\"")) is .Ok(prof_pos) {
+            if (try updated.find_from("\"list\"", prof_pos)) is .Ok(list_pos) {
+                if (try updated.find_from("[", list_pos)) is .Ok(br) {
+                    let cmdline = "${crsh_bin} --repl"
+                    let cb = std.bytes.Bytes.new()
+                    std.json.push_str(mut cb, cmdline)
+                    let entry = "\n            {\n                \"commandline\": ${cb.to_str() ?? "\"crsh.exe --repl\""},\n                \"cursorColor\": \"#E11D48\",\n                \"background\": \"#0F1116\",\n                \"foreground\": \"#F1F5F9\",\n                \"guid\": \"${CRSH_WT_GUID}\",\n                \"hidden\": false,\n                \"name\": \"Crimson Shell (crsh)\",\n                \"startingDirectory\": \"%USERPROFILE%\"\n            },"
+                    let head_v: view str = updated[0..(br + 1u64)]
+                    let head = head_v.to_owned()
+                    let tail_v: view str = updated[(br + 1u64)..]
+                    let tail = tail_v.to_owned()
+                    updated = "${head}${entry}${tail}"
+                }
+            }
+        }
+    }
+
+    try {
+        std.sys.write_text(wt_path, updated)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed writing '$path': $kind")
+    }
+    log.push_str("Registered 'Crimson Shell (crsh)' and set as Windows Terminal defaultProfile ($wt_path).\n")
+    log.push_str("Run `crsh uninstall-shell` anytime to restore Windows PowerShell as default.\n")
+    .Ok(log.to_str() ?? "")
+}
+
+/// Restores Windows PowerShell as Windows Terminal's defaultProfile.
+pub fn uninstall_crsh_windows_default(s: ShellState) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(wt_path) = find_windows_terminal_settings(s) else {
+        return .Ok("Windows Terminal settings.json not found.\n")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(wt_path)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed reading '$path': $kind")
+        std.Malformed { .. } => return .Err("Invalid UTF-8 in settings.json")
+    }
+    let updated = replace_json_string_field(raw, "defaultProfile", WIN_PS_GUID)
+    try {
+        std.sys.write_text(wt_path, updated)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("Failed writing '$path': $kind")
+    }
+    .Ok("Restored Windows PowerShell as Windows Terminal defaultProfile ($wt_path).\n")
+}

@@ -1,0 +1,175 @@
+namespace crimson
+
+test "cli provider aliases argv builders ansi strip and prompt formatting" {
+    assert normalize_cli_id("OpenCode") == .Some("opencode")
+    assert normalize_cli_id("agy") == .Some("antigravity")
+    assert normalize_cli_id("Antigravity") == .Some("antigravity")
+    assert normalize_cli_id("muse") == .Some("muse")
+    assert normalize_cli_id("codex") == .Some("chatgpt")
+    assert normalize_cli_id("ChatGPT") == .Some("chatgpt")
+    assert normalize_cli_id("unknown") == .None
+
+    assert is_cli_provider(.CliOpenCode)
+    assert is_cli_provider(.CliAntigravity)
+    assert is_cli_provider(.CliMuse)
+    assert is_cli_provider(.CliChatGpt)
+    assert !is_cli_provider(.OpenAiCompat)
+
+    // archived:true must NOT emit the removed `--archived` flag (regression: opencode 1.18 exits 1).
+    let oc_args = build_cli_argv(CliRunSpec {
+        cli_id: "opencode",
+        model: "anthropic/claude-sonnet-4",
+        mode: .Build,
+        auto_approve: true,
+        prompt: "hello",
+        archived: true,
+    })
+    assert oc_args == .Ok(["opencode", "run", "--auto", "--model", "anthropic/claude-sonnet-4", "hello"])
+
+    let agy_args = build_cli_argv(CliRunSpec {
+        cli_id: "agy",
+        mode: .Plan,
+        prompt: "inspect",
+    })
+    assert agy_args == .Ok(["agy", "--output-format", "text", "--mode", "plan", "--print", "inspect"])
+
+    let muse_args = build_cli_argv(CliRunSpec {
+        cli_id: "muse",
+        model: "default",
+        mode: .Build,
+        prompt: "check tests",
+    })
+    assert muse_args == .Ok(["muse", "exec", "check tests"])
+
+    let codex_args = build_cli_argv(CliRunSpec {
+        cli_id: "chatgpt",
+        mode: .Plan,
+        workspace: "repo",
+        prompt: "audit",
+    })
+    assert codex_args == .Ok(["codex", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral", "-s", "read-only", "-C", "repo", "audit"])
+
+    assert strip_ansi_escapes("\x1b[32mOK\x1b[0m\r\n") == "OK\n"
+
+    let cfg = Config { provider: .CliOpenCode, mode: .Build, workspace: "." }
+    let hist: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "first question" },
+        ChatMessage { role: .Assistant, content: "first answer" },
+        ChatMessage { role: .User, content: "follow up" },
+    ]
+    let p = build_cli_chat_prompt(cfg, hist, "", "main")
+    assert p.contains("Crimson Blood Code Mode is ACTIVE")
+    assert p.contains("<run_blood>")
+    assert p.contains("first question")
+    assert p.contains("Current request:\nfollow up")
+
+    // Verify multi-turn Blood Code Mode XML call extraction & backtick-prose immunity
+    let (clean_prose, no_calls) = extract_cli_codemode_calls("You can use `<run_blood>` or `<sdk_docs>` in Crimson.")
+    assert no_calls.is_empty()
+    assert clean_prose.contains("`<run_blood>`")
+
+    let (clean_txt, extracted) = extract_cli_codemode_calls(
+        "Checking SDK first.\n<sdk_docs>github</sdk_docs>\n<run_blood timeout_sec=\"30\">\nlet r = fs_glob(\"*.blood\", \".\")\nprintln(r.summary)\n</run_blood>",
+    )
+    assert clean_txt == "Checking SDK first."
+    assert extracted.len() == 2
+    assert extracted[0].name == "sdk_docs"
+    assert extracted[0].args_json.contains("\"github\"")
+    assert extracted[1].name == "run_blood"
+    assert extracted[1].args_json.contains("fs_glob")
+    assert extracted[1].args_json.contains("\"timeout_sec\":30")
+
+    // Verify self-closing <sdk_docs/> and tool-result follow-up prompt
+    let (_, self_calls) = extract_cli_codemode_calls("<sdk_docs filter=\"task\" />")
+    assert self_calls.len() == 1
+    assert self_calls[0].name == "sdk_docs"
+    assert self_calls[0].args_json.contains("\"task\"")
+
+    let tool_hist: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "list blood files" },
+        ChatMessage { role: .Assistant, content: "", tool_calls_json: encode_tool_calls_json(extracted) },
+        ChatMessage { role: .Tool, content: "22 files found", tool_name: "run_blood" },
+    ]
+    let follow_p = build_cli_chat_prompt(cfg, tool_hist, "", "main")
+    assert follow_p.contains("[Crimson Blood Code Mode Result (run_blood)]:")
+    assert follow_p.contains("22 files found")
+
+    // Verify warm OpenCode model parsing, prompt JSON, delta prompt, and SSE event parser
+    assert parse_opencode_model_spec("opencode/big-pickle") == ("opencode", "big-pickle")
+    assert parse_opencode_model_spec("default") == ("", "")
+    assert parse_opencode_model_spec("big-pickle") == ("opencode", "big-pickle")
+
+    let oc_body = build_opencode_prompt_body("Say hi", "opencode/big-pickle", .Build)
+    assert oc_body.contains("\"agent\":\"build\"")
+    assert oc_body.contains("\"providerID\":\"opencode\"")
+    assert oc_body.contains("\"modelID\":\"big-pickle\"")
+    assert oc_body.contains("\"text\":\"Say hi\"")
+
+    let oc_plan = build_opencode_prompt_body("Check", "default", .Plan)
+    assert oc_plan.contains("\"agent\":\"plan\"")
+    assert !oc_plan.contains("\"model\"")
+
+    assert build_opencode_delta_prompt(cfg, hist) == "follow up"
+    let delta_tool = build_opencode_delta_prompt(cfg, tool_hist)
+    assert delta_tool.contains("[Crimson Blood Code Mode Result (run_blood)]:")
+    assert delta_tool.contains("22 files found")
+
+    let sse_st = OpenCodeSseState {}
+    let sse_deltas: Vec<str> = []
+    let sse_thoughts: Vec<str> = []
+    process_opencode_sse_payload(
+        r#"{"type":"message.updated","properties":{"sessionID":"ses_1","info":{"id":"msg_a1","role":"assistant","sessionID":"ses_1"}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_r1","messageID":"msg_a1","sessionID":"ses_1","type":"reasoning","text":""}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.delta","properties":{"sessionID":"ses_1","messageID":"msg_a1","partID":"prt_r1","field":"text","delta":"Thinking..."}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_t1","messageID":"msg_a1","sessionID":"ses_1","type":"text","text":""}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.delta","properties":{"sessionID":"ses_1","messageID":"msg_a1","partID":"prt_t1","field":"text","delta":"Hello!"}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_sf","messageID":"msg_a1","sessionID":"ses_1","type":"step-finish","tokens":{"input":100,"output":12,"reasoning":8,"total":120}}}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    process_opencode_sse_payload(
+        r#"{"type":"session.idle","properties":{"sessionID":"ses_1"}}"#,
+        "ses_1",
+        mut sse_st,
+        { d => sse_deltas.push(d.clone()) },
+        { t => sse_thoughts.push(t.clone()) },
+    )
+    assert sse_st.done
+    assert sse_st.full_thinking == "Thinking..."
+    assert sse_st.full_text == "Hello!"
+    assert sse_thoughts.len() == 1
+    assert sse_deltas.len() == 1
+    assert sse_st.usage.total_tokens == 120
+}

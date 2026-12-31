@@ -1,0 +1,94 @@
+namespace crimson
+
+test "desktop Linux shortcut and split tab cycling keep the active pane visible" {
+    let state = DesktopState { shell_only_binary: true }
+    let key = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 10u32, a: 76i32, b: 0i32, t_ns: 0u64 }
+    assert !try_handle_chrome_shortcut(mut state, key)
+    state.wsl_exe = "wsl.exe"
+    assert try_handle_chrome_shortcut(mut state, key)
+    assert state.pending_tab == .Some(.Linux)
+    for id in 0..3 {
+        state.tabs.push(DesktopTab {
+            id, kind: .Shell, title: "test",
+            pane: ui.terminal.PaneState.new(24, 80, ui.terminal.ThemeKind.Dark),
+            tracker: ui.terminal.InputTracker.new(), exited: false,
+        })
+    }
+    state.active_idx = 1
+    state.split_view = true
+    key.a = ui.engine.HOST_KEY_TAB
+    key.mods = 8u32
+    assert try_handle_chrome_shortcut(mut state, key)
+    assert state.active_idx == 2 && state.split_right_idx == 2 && state.split_left_idx == 0
+}
+
+test "desktop pills route clicks, hover close, and pane tools independently" {
+    let s = DesktopState { win_w: 1320.0, win_h: 860.0, shader_ready: true }
+    for id in 1..3 {
+        s.tabs.push(DesktopTab {
+            id, kind: .Shell, title: "crsh / development",
+            pane: ui.terminal.PaneState.new(24, 80, ui.terminal.ThemeKind.Dark),
+            tracker: ui.terminal.InputTracker.new(), exited: false,
+        })
+    }
+    let scene = ui.Scene.open<DesktopMsg>(1024, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let root = ui.key("desktop_root")
+    // AGENT / grid-size labels are intentionally removed from the bottom toolbar.
+    assert scene.rect_of(root.child("tools").child("host")) is .None
+    assert scene.rect_of(root.child("tools").child("grid")) is .None
+    let .Some(sky) = scene.rect_of(root.child("tools").child("dusk")) else { assert false; return }
+    assert sky.h == DT_TOOLS_H && sky.w <= 420.0 && sky.y == s.win_h - DT_TOOLS_H
+    let .Some(hbar) = scene.rect_of(root.child("bar_fx")) else { assert false; return }
+    assert hbar.h == 2.0
+    let .Some(vfx) = scene.rect_of(root.child("viewport_stack").child("viewport_fx")) else { assert false; return }
+    assert vfx.w == s.win_w
+    let strip = root.child("tab_bar").child("tabs_left")
+    let .Some(dot) = scene.rect_of(strip.child("pill").index(1).child("halo").child("dot")) else { assert false; return }
+    assert dot.w == 6.0 && dot.h == 6.0
+    let .Some(pill) = scene.rect_of(strip.child("pill").index(2)) else { assert false; return }
+    assert pill.h == 31.0
+    scene.input_with(mut s, .Down { x: pill.x + 12.0, y: 20.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: pill.x + 12.0, y: 20.0 }, draw_desktop, on_desktop_msg)
+    assert s.active_idx == 1
+    assert s.tab_flash > 0.0
+    scene.input_with(mut s, .Move { x: pill.x + 10.0, y: 20.0 }, draw_desktop, on_desktop_msg)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let .Some(close) = scene.rect_of(strip.child("pill").index(2).child("close")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: close.x + 10.0, y: 20.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: close.x + 10.0, y: 20.0 }, draw_desktop, on_desktop_msg)
+    assert s.pending_close_idx == .Some(1u64)
+    let .Some(find) = scene.rect_of(root.child("tools").child("find")) else { assert false; return }
+    assert !inside_terminal(s, find.y)
+    scene.input_with(mut s, .Down { x: find.x + 5.0, y: find.y + 5.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: find.x + 5.0, y: find.y + 5.0 }, draw_desktop, on_desktop_msg)
+    assert s.pending_tool == .Some(.Find)
+}
+
+test "desktop retro mode, terminal hit area and tab ages use the same geometry and clock" {
+    let s = DesktopState { win_w: 1100.0, win_h: 720.0 }
+    assert landscape_width(s) == 0.0
+    s.shader_ready = true
+    let top = DT_TAB_BAR_H
+    let (_, h) = pane_viewport_dims(s, false)
+    assert top + h + 26.0 == s.win_h
+    assert !inside_terminal(s, top - 1.0) && inside_terminal(s, top)
+    assert !inside_terminal(s, top + h)
+    cycle_retro_mode(mut s)
+    assert s.fx == .Still && !s.pending_resize_all
+    cycle_retro_mode(mut s)
+    assert s.fx == .Off && !s.pending_resize_all && landscape_width(s) == 0.0
+    let (_, without_fx) = pane_viewport_dims(s, false)
+    assert without_fx == h
+    cycle_retro_mode(mut s)
+    assert s.fx == .Motion && !s.pending_resize_all
+    s.win_h = 460.0
+    s.win_w = 720.0
+    assert landscape_width(s) == 290.0
+    assert tab_age(0, 0) == "now"
+    assert tab_age(47 * DT_MINUTE_NS, DT_MINUTE_NS) == "46m"
+    assert tab_age(120 * DT_MINUTE_NS, 0) == "2h"
+}

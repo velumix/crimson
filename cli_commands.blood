@@ -1,0 +1,573 @@
+namespace crimson
+
+priv fn run_cli_auth_login(
+    mut cfg: Config,
+    provider: str,
+    client_id: str,
+    client_secret: str,
+) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let ocfg = match resolve_oauth_provider(OAuthLookup {
+        provider: provider.clone(),
+        clients_path: cfg.oauth_clients_path.clone(),
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+    }) {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Stdio.eprintln("crimson auth login: $e")
+            return 1u8
+        }
+    }
+    print_out("Starting OAuth login for '${ocfg.name}'...\n")
+    let res = run_oauth_login(
+        ocfg,
+        { info =>
+            print_out("${info.message}\n")
+            if !info.user_code.is_empty() {
+                print_out("Verification code: ${info.user_code}\n")
+            }
+            if !info.auth_url.is_empty() {
+                print_out("Open URL: ${info.auth_url}\n")
+            }
+        },
+        { => false },
+    )
+    match res {
+        .Ok(profile) => {
+            let profiles = load_auth_store(cfg.auth_path)
+            upsert_auth_profile(mut profiles, profile.clone())
+            match save_auth_store(cfg.auth_path, profiles) {
+                .Ok(_) => ()
+                .Err(e) => std.sys.Stdio.eprintln("crimson auth login: warning saving store: $e")
+            }
+            apply_auth_profile_to_config(mut cfg, profile)
+            let _ = save_config_file(cfg)
+            print_out("Signed in to '${profile.name}' (${auth_kind_to_str(profile.auth_kind)}). Credentials saved to ${cfg.auth_path}\n")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("crimson auth login failed: $e")
+            1u8
+        }
+    }
+}
+
+priv fn run_cli_codemode(cfg: Config, args: Vec<str>) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let sh = ShellState.new_sandboxed(cfg.workspace)
+    sh.load_host_env()
+    let flavor = std.path.host_flavor()
+    let cm_dir = if cfg.workspace == "." || cfg.workspace.is_empty() {
+        cfg.codemode_dir.clone()
+    } else {
+        std.path.join_in(flavor, cfg.workspace, cfg.codemode_dir)
+    }
+    let mcp_path = if cfg.workspace == "." || cfg.workspace.is_empty() {
+        cfg.mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, cfg.workspace, cfg.mcp_config_path)
+    }
+    let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+
+    let sub = if args.is_empty() { "sdk" } else { std.text.ascii_lower_str(args[0]) }
+
+    if sub == "init" {
+        let servers = load_mcp_config(mcp_path)
+        let exists = std.sys.Fs.exists(mcp_path) ?? false
+        if !exists {
+            let _ = save_mcp_config(mcp_path, servers)
+        }
+        let tools = load_mcp_catalog(cat_path)
+        match ensure_codemode_sdk_files(cm_dir, tools) {
+            .Ok(_) => {
+                print_out("Initialized Blood Code Mode in ${cm_dir} (caps: [.Net, .Stdio, .Env]) and ${mcp_path}.\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson codemode init: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if sub == "sync" {
+        let (tools, logs) = mcp_sync_all_servers(mcp_path, cat_path, sh.base_env, cfg.workspace)
+        for line in logs { print_out("$line\n") }
+        match ensure_codemode_sdk_files(cm_dir, tools) {
+            .Ok(_) => {
+                print_out("Generated typed Blood SDK: ${cm_dir}/sdk.blood (${tools.len()} MCP tool(s)).\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson codemode sync: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if sub == "sdk" || sub == "docs" {
+        let filter = if args.len() >= 2 { args[1].clone() } else { "" }
+        let servers = load_mcp_config(mcp_path)
+        let tools = load_mcp_catalog(cat_path)
+        print_out(format_sdk_docs(tools, servers, filter))
+        return 0u8
+    }
+
+    if sub == "run" {
+        let code = ""
+        let mode = cfg.mode
+        let read_stdin = false
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if (a == "-e" || a == "--eval") && i + 1 < args.len() {
+                i += 1
+                code = args[i].clone()
+            } else if a == "-" || a == "--stdin" {
+                read_stdin = true
+            } else if a == "--plan" {
+                mode = .Plan
+            } else if a == "--build" {
+                mode = .Build
+            } else if !a.starts_with("-") && code.is_empty() {
+                code = try {
+                    std.sys.Fs.read_text(a)?
+                } catch {
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("crimson codemode run: cannot read '$path': $kind")
+                        return 1u8
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("crimson codemode run: '$a' is not valid UTF-8")
+                        return 1u8
+                    }
+                }
+            }
+            i += 1
+        }
+        if read_stdin {
+            let in_buf = std.bytes.Bytes.new()
+            loop {
+                let n = try {
+                    std.sys.Stdio.read_in(mut in_buf)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                if n == 0u64 { break }
+                if in_buf.len() > 2_000_000u64 { break }
+            }
+            code = in_buf.to_str() ?? ""
+        }
+        if code.trim().is_empty() {
+            std.sys.Stdio.eprintln("Usage: crimson codemode run [-e \"<blood code>\" | <script.blood> | -] [--plan|--build]")
+            return 1u8
+        }
+        let res = run_blood_codemode(
+            cfg.workspace,
+            cfg.codemode_dir,
+            cfg.mcp_config_path,
+            mode,
+            cfg.use_host_shell,
+            mut sh,
+            code,
+            60,
+        )
+        print_out("${res.body}\n")
+        if !res.ok {
+            std.sys.Stdio.eprintln("[${res.summary}]")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    print_out("Usage:\n  crimson codemode init\n  crimson codemode sync\n  crimson codemode sdk [filter]\n  crimson codemode run [-e \"<blood code>\" | <script.blood> | -] [--plan|--build]\n")
+    0u8
+}
+
+priv fn run_cli_mcp(cfg: Config, args: Vec<str>) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let flavor = std.path.host_flavor()
+    let mcp_path = if cfg.workspace == "." || cfg.workspace.is_empty() {
+        cfg.mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, cfg.workspace, cfg.mcp_config_path)
+    }
+    let sub = if args.is_empty() { "list" } else { std.text.ascii_lower_str(args[0]) }
+
+    if sub == "sync" {
+        return run_cli_codemode(cfg, ["sync"])
+    }
+    if sub == "serve" {
+        let serve_cfg = cfg.clone()
+        let j: u64 = 1
+        while j < args.len() {
+            if args[j] == "--plan" {
+                serve_cfg.mode = .Plan
+            } else if args[j] == "--build" {
+                serve_cfg.mode = .Build
+            } else if args[j] == "--workspace" && j + 1 < args.len() {
+                j += 1
+                serve_cfg.workspace = args[j].clone()
+            }
+            j += 1
+        }
+        return run_mcp_stdio_server(serve_cfg)
+    }
+    if sub == "list" {
+        let servers = load_mcp_config(mcp_path)
+        let cm_dir = if cfg.workspace == "." || cfg.workspace.is_empty() {
+            cfg.codemode_dir.clone()
+        } else {
+            std.path.join_in(flavor, cfg.workspace, cfg.codemode_dir)
+        }
+        let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+        let tools = load_mcp_catalog(cat_path)
+        print_out(format_sdk_docs(tools, servers, ""))
+        return 0u8
+    }
+    if sub == "add" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: crimson mcp add <name> <command> [args...]")
+            return 1u8
+        }
+        let name = args[1].clone()
+        let command = args[2].clone()
+        let srv_args: Vec<str> = []
+        for k in 3..args.len() { srv_args.push(args[k].clone()) }
+        let servers = load_mcp_config(mcp_path)
+        upsert_mcp_server(mut servers, McpServerConfig { name: name.clone(), command, args: srv_args })
+        match save_mcp_config(mcp_path, servers) {
+            .Ok(_) => {
+                print_out("Added stdio MCP server '$name' to $mcp_path. Run 'crimson codemode sync' to generate typed Blood SDK.\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson mcp add: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "add-url" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: crimson mcp add-url <name> <url>")
+            return 1u8
+        }
+        let name = args[1].clone()
+        let url = args[2].clone()
+        let servers = load_mcp_config(mcp_path)
+        upsert_mcp_server(mut servers, McpServerConfig { name: name.clone(), url })
+        match save_mcp_config(mcp_path, servers) {
+            .Ok(_) => {
+                print_out("Added HTTP MCP server '$name' to $mcp_path. Run 'crimson codemode sync' to generate typed Blood SDK.\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson mcp add-url: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "remove" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: crimson mcp remove <name>")
+            return 1u8
+        }
+        let servers = load_mcp_config(mcp_path)
+        if remove_mcp_server(mut servers, args[1]) {
+            let _ = save_mcp_config(mcp_path, servers)
+            print_out("Removed MCP server '${args[1]}'. Run 'crimson codemode sync' to refresh SDK.\n")
+        } else {
+            print_out("No MCP server named '${args[1]}' found.\n")
+        }
+        return 0u8
+    }
+
+    print_out("Usage:\n  crimson mcp list\n  crimson mcp sync\n  crimson mcp serve [--plan | --workspace DIR]\n  crimson mcp add <name> <command> [args...]\n  crimson mcp add-url <name> <url>\n  crimson mcp remove <name>\n")
+    0u8
+}
+
+priv fn run_cli_setup(mut cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let sh = ShellState.new_sandboxed(cfg.workspace)
+    sh.load_host_env()
+
+    let status_only = false
+    let run_ai = true
+    let explicit_cli = ""
+    let timeout_s: u64 = 90
+    let i: u64 = 0
+    while i < args.len() {
+        let a = std.text.ascii_lower_str(args[i])
+        if a == "--status" || a == "status" {
+            status_only = true
+        } else if a == "--quick" || a == "--no-ai" || a == "quick" {
+            run_ai = false
+        } else if a == "--opencode" || a == "--ai" {
+            run_ai = true
+        } else if a == "--cli" && i + 1 < args.len() {
+            i += 1
+            explicit_cli = args[i].clone()
+        } else if a == "--timeout" && i + 1 < args.len() {
+            i += 1
+            timeout_s = parse_u64_digits(args[i]) ?? 90u64
+        }
+        i += 1
+    }
+
+    if status_only {
+        let clis = detect_installed_clis(sh.base_env)
+        print_out("Crimson Setup Status:\n")
+        print_out("  onboarded: ${if cfg.onboarded { "yes" } else { "no" }}\n")
+        print_out("  active provider: ${provider_label(cfg.provider)} (model: ${cfg.model})\n")
+        print_out("  blood code mode: ${if cfg.code_mode { "on" } else { "off" }}\n")
+        print_out("  config file: ${cfg.config_path}\n\n")
+        print_out(format_cli_status_table(clis, cfg.provider))
+        return 0u8
+    }
+
+    if !explicit_cli.is_empty() {
+        let .Some(cid) = normalize_cli_id(explicit_cli) else {
+            std.sys.Stdio.eprintln("crimson setup: unknown CLI '$explicit_cli' (expected opencode, antigravity, muse, or chatgpt)")
+            return 1u8
+        }
+        let clis = detect_installed_clis(sh.base_env)
+        let enabled: Vec<str> = []
+        for c in clis {
+            if c.installed { enabled.push(c.id.clone()) }
+        }
+        let _ = apply_provider_preset(mut cfg, cid)
+        cfg.onboarded = true
+        cfg.enabled_clis = enabled
+        let flavor = std.path.host_flavor()
+        let cm_dir = if cfg.workspace == "." || cfg.workspace.is_empty() {
+            cfg.codemode_dir.clone()
+        } else {
+            std.path.join_in(flavor, cfg.workspace, cfg.codemode_dir)
+        }
+        let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+        let _ = ensure_codemode_sdk_files(cm_dir, load_mcp_catalog(cat_path))
+        match save_config_file(cfg) {
+            .Ok(_) => {
+                print_out("Configured Crimson with ${cli_display_name(cid)} and saved ${cfg.config_path}.\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson setup: failed to save config: $e")
+                return 1u8
+            }
+        }
+    }
+
+    let report = run_opencode_onboarding_setup(
+        OnboardingOptions {
+            workspace: cfg.workspace.clone(),
+            codemode_dir: cfg.codemode_dir.clone(),
+            mcp_config_path: cfg.mcp_config_path.clone(),
+            run_opencode_ai: run_ai,
+            timeout_sec: timeout_s,
+        },
+        sh.base_env,
+        { msg => print_out("[setup] $msg\n") },
+        { => false },
+    )
+    let _ = apply_provider_preset(mut cfg, report.primary_preset)
+    if !report.primary_model.is_empty() && report.primary_model != "default" {
+        cfg.model = report.primary_model
+    }
+    cfg.onboarded = true
+    cfg.enabled_clis = report.enabled_clis
+    match save_config_file(cfg) {
+        .Ok(_) => ()
+        .Err(e) => std.sys.Stdio.eprintln("crimson setup: warning saving config: $e")
+    }
+    print_out("\n${report.details}\n")
+    print_out("Saved configuration to ${cfg.config_path}.\n")
+    if report.ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_cli_tools(mut cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let sh = ShellState.new_sandboxed(cfg.workspace)
+    sh.load_host_env()
+
+    let sub = if args.is_empty() { "list" } else { std.text.ascii_lower_str(args[0]) }
+    if sub == "list" || sub == "status" {
+        let clis = detect_installed_clis(sh.base_env)
+        print_out(format_cli_status_table(clis, cfg.provider))
+        return 0u8
+    }
+
+    if sub == "use" || sub == "select" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: crimson cli use <opencode|antigravity|muse|chatgpt>")
+            return 1u8
+        }
+        let .Some(cid) = normalize_cli_id(args[1]) else {
+            std.sys.Stdio.eprintln("crimson cli use: unknown CLI '${args[1]}' (expected opencode, antigravity, muse, or chatgpt)")
+            return 1u8
+        }
+        let _ = apply_provider_preset(mut cfg, cid)
+        cfg.onboarded = true
+        match save_config_file(cfg) {
+            .Ok(_) => {
+                print_out("Switched Crimson default provider to ${cli_display_name(cid)} (saved to ${cfg.config_path}).\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson cli use: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if sub == "run" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: crimson cli run <opencode|antigravity|muse|chatgpt> \"<prompt>\" [--model <id>] [--plan|--build] [--timeout <sec>]")
+            return 1u8
+        }
+        let cli_name = args[1].clone()
+        let model = ""
+        let mode = cfg.mode
+        let timeout_s: u64 = 120
+        let prompt_parts: Vec<str> = []
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--model" || a == "-m") && i + 1 < args.len() {
+                i += 1
+                model = args[i].clone()
+            } else if a == "--plan" {
+                mode = .Plan
+            } else if a == "--build" {
+                mode = .Build
+            } else if a == "--timeout" && i + 1 < args.len() {
+                i += 1
+                timeout_s = parse_u64_digits(args[i]) ?? 120u64
+            } else {
+                prompt_parts.push(a.clone())
+            }
+            i += 1
+        }
+        let pb = std.bytes.Bytes.new()
+        for pi in 0..prompt_parts.len() {
+            if pi > 0 { pb.push_byte(' ') }
+            pb.push_str(prompt_parts[pi])
+        }
+        let prompt = pb.to_str() ?? ""
+        let res = run_cli_oneshot(
+            CliRunSpec {
+                cli_id: cli_name,
+                model,
+                mode,
+                auto_approve: cfg.auto_approve,
+                show_thinking: cfg.show_thinking,
+                workspace: cfg.workspace.clone(),
+                prompt,
+                archived: true,
+            },
+            sh.base_env,
+            timeout_s,
+        )
+        print_out("${res.body}\n")
+        if !res.ok {
+            std.sys.Stdio.eprintln("[${res.summary}]")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    print_out("Usage:\n  crimson cli list\n  crimson cli use <opencode|antigravity|muse|chatgpt>\n  crimson cli run <opencode|antigravity|muse|chatgpt> \"<prompt>\" [--model <id>] [--plan|--build]\n")
+    0u8
+}
+
+priv fn run_cli_task(cfg: Config, raw_args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let db_path = cfg.db_path.clone()
+    let args: Vec<str> = []
+    let k: u64 = 0
+    while k < raw_args.len() {
+        if raw_args[k] == "--db" && k + 1 < raw_args.len() {
+            k += 1
+            db_path = raw_args[k].clone()
+        } else {
+            args.push(raw_args[k].clone())
+        }
+        k += 1
+    }
+    let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+    try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            init_session_db()?
+            init_pi_durable_db()?
+            let sub = if args.is_empty() { "list" } else { std.text.ascii_lower_str(args[0]) }
+            if sub == "list" {
+                let tasks = durable_list_tasks()?
+                print_out(format_durable_tasks(tasks))
+                return 0u8
+            }
+            if sub == "ready" {
+                let ready = durable_ready_tasks(durable_list_tasks()?)
+                print_out(format_durable_tasks(ready))
+                return 0u8
+            }
+            if sub == "add" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("Usage: crimson task add \"<title>\" [--after IDs] [--cli NAME] [--prompt \"...\"]")
+                    return 1u8
+                }
+                let title = args[1].clone()
+                let deps = ""
+                let cli = ""
+                let prompt = ""
+                let i: u64 = 2
+                while i < args.len() {
+                    if (args[i] == "--after" || args[i] == "--depends") && i + 1 < args.len() {
+                        i += 1
+                        deps = args[i].clone()
+                    } else if args[i] == "--cli" && i + 1 < args.len() {
+                        i += 1
+                        cli = args[i].clone()
+                    } else if args[i] == "--prompt" && i + 1 < args.len() {
+                        i += 1
+                        prompt = args[i].clone()
+                    }
+                    i += 1
+                }
+                let tid = durable_create_task(NewDurableTask {
+                    title: title.clone(),
+                    prompt,
+                    depends_on: deps,
+                    assigned_cli: cli,
+                }, now_s)?
+                print_out("Created durable task #$tid: $title\n")
+                return 0u8
+            }
+            if sub == "done" || sub == "fail" || sub == "block" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("Usage: crimson task $sub <id> [summary]")
+                    return 1u8
+                }
+                let tid = (parse_u64_digits(args[1].replace("#", "")) ?? 0u64).to_i64()
+                let note = if args.len() >= 3 { args[2].clone() } else { "" }
+                let st = if sub == "fail" { "failed" } else if sub == "block" { "blocked" } else { "done" }
+                durable_update_task_status(tid, st, note, false, now_s)?
+                print_out("Updated durable task #$tid -> $st\n")
+                return 0u8
+            }
+            print_out("Usage:\n  crimson task list\n  crimson task ready\n  crimson task add \"<title>\" [--after 1,2] [--cli opencode|antigravity|muse|chatgpt]\n  crimson task done|fail|block <id> [summary]\n")
+            0u8
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("crimson task error: $err")
+            1u8
+        }
+    }
+}

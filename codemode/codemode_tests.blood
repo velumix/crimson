@@ -1,0 +1,280 @@
+namespace crimson
+
+test "blood code mode generates typed mcp sdk wraps scripts and checks auth" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let tools: Vec<McpToolDef> = [
+            McpToolDef {
+                server: "github",
+                name: "list-issues",
+                description: "List issues for a repository",
+                params: [
+                    McpToolParam { name: "owner", param_type: "string", required: true },
+                    McpToolParam { name: "repo", param_type: "string", required: true },
+                    McpToolParam { name: "limit", param_type: "integer", required: false },
+                    McpToolParam { name: "type", param_type: "string", required: false },
+                ],
+            },
+        ]
+        let sdk = generate_blood_sdk(tools)
+        assert sdk.contains("pub struct McpGithubListIssuesArgs")
+        assert sdk.contains("pub fn mcp_github_list_issues(args: McpGithubListIssuesArgs)")
+        assert sdk.contains("pub type_val: Option<str> = .None")
+        assert sdk.contains("pub fn fs_glob(")
+        assert sdk.contains("pub fn shell(")
+        assert sdk.contains("pub fn cli_list(")
+        assert sdk.contains("pub fn cli_run(")
+        assert sdk.contains("pub fn search_tools(")
+        assert sdk.contains("pub fn task_create(")
+
+        // Verify Pi-CodeMode Okapi BM25 ranking: multi-term coverage beats single-term repetition
+        let docs: Vec<ToolSearchDoc> = [
+            ToolSearchDoc { name: "window_move", text: "window window window window resize", namespace_text: "ui" },
+            ToolSearchDoc { name: "capture_screen", text: "take a screenshot of a window", namespace_text: "desktop" },
+            ToolSearchDoc { name: "screenshot", text: "screenshot helper", namespace_text: "desktop" },
+        ]
+        let ranked = rank_codemode_tools("screenshot window", docs, 3u64)
+        assert ranked.len() == 3
+        assert ranked[0] == 1u64
+
+        // Verify @options header parsing
+        let opts = parse_codemode_options_header("// @options: {\"timeout_ms\": 15000, \"max_output_chars\": 4096}\nprintln(\"ok\")", 60u64)
+        assert opts.timeout_sec == 15u64
+        assert opts.max_output_chars == 4096u64
+
+        assert ensure_codemode_sdk_files(".crimson/codemode", tools) is .Ok(_)
+        let pkg = std.sys.Fs.read_text(".crimson/codemode/package.blood") ?? ""
+        assert pkg.contains("caps: [.Net, .Stdio, .Env]")
+        assert !pkg.contains(".Fs")
+        assert !pkg.contains(".Process")
+
+        let docs = format_sdk_docs(tools, [], "github")
+        assert docs.contains("mcp_github_list_issues")
+
+        let wrapped = wrap_codemode_script("```blood\nlet r = fs_glob(\"*.blood\")\nprintln(r.body)\n```")
+        assert wrapped.contains("namespace codemode")
+        assert wrapped.contains("provide { std.sys.Net.Live, std.sys.SystemStdio, std.sys.SystemEnv }")
+        assert wrapped.contains("fs_glob(\"*.blood\")")
+
+        let raw_http = "POST /v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret123\r\nContent-Length: 17\r\n\r\n{\"tool\":\"fs_pwd\"}"
+        let (path, hdrs, body) = parse_bridge_http_request(raw_http)
+        assert path == "/v1/call"
+        assert body == "{\"tool\":\"fs_pwd\"}"
+        assert check_http_bearer_token(hdrs, "secret123")
+        assert !check_http_bearer_token(hdrs, "wrong")
+
+        // Constant-time comparison agrees with ordinary equality on equal-length secrets.
+        assert constant_time_eq_str("bearer secret123", "bearer secret123")
+        assert !constant_time_eq_str("bearer secret123", "bearer secret124")
+        assert !constant_time_eq_str("short", "a-longer-value")
+
+        // Bridge tokens are 256-bit hex (64 chars) and authenticate; a wrong token is rejected.
+        match generate_bridge_token() {
+            .Some(tok) => {
+                assert tok.len() == 64u64
+                let auth_hdrs = "POST /v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $tok\r\n\r\n"
+                assert check_http_bearer_token(auth_hdrs, tok)
+                assert !check_http_bearer_token(auth_hdrs, "0000000000000000000000000000000000000000000000000000000000000000")
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "MCP never accepts a partial stdio frame even after seeing its ID" {
+    let prefix = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"first"}"#
+    assert extract_jsonrpc_response_by_id(prefix, 2) is .None
+    let whole = "${prefix}]}}"
+    assert extract_jsonrpc_response_by_id(whole, 2) is .Some(_)
+}
+
+test "mcp config catalog and jsonrpc schema parsing roundtrip" {
+    provide { std.sys.MemFs } {
+        let servers: Vec<McpServerConfig> = [
+            McpServerConfig {
+                name: "github",
+                command: "npx.cmd",
+                args: ["-y", "@modelcontextprotocol/server-github"],
+                env: [ShellEnvVar { key: "GITHUB_TOKEN", value: r#"${GITHUB_TOKEN}"# }],
+            },
+            McpServerConfig {
+                name: "docs",
+                url: "http://127.0.0.1:8787/mcp",
+                headers: [ShellEnvVar { key: "Authorization", value: "Bearer tok" }],
+            },
+        ]
+        assert save_mcp_config(".crimson/mcp.json", servers) is .Ok(_)
+        let loaded = load_mcp_config(".crimson/mcp.json")
+        assert loaded.len() == 2
+        assert loaded[0].name == "github"
+        assert loaded[0].command == "npx.cmd"
+        assert loaded[1].url == "http://127.0.0.1:8787/mcp"
+
+        let rpc_list = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_issues","description":"List repo issues","inputSchema":{"type":"object","properties":{"owner":{"type":"string","description":"Org or user"},"repo":{"type":"string"},"limit":{"type":"integer"}},"required":["owner","repo"]}}]}}"#
+        let parsed = parse_mcp_tools_list_response("github", rpc_list)
+        assert parsed is .Ok(_)
+        if parsed is .Ok(tools) {
+            assert tools.len() == 1
+            assert tools[0].name == "list_issues"
+            assert tools[0].params.len() == 3
+            assert save_mcp_catalog(".crimson/codemode/catalog.json", tools) is .Ok(_)
+        }
+        let cat = load_mcp_catalog(".crimson/codemode/catalog.json")
+        assert cat.len() == 1
+        assert cat[0].server == "github"
+
+        let sse_call = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"issue #42: Code Mode\"}]}}\n"
+        let extracted = extract_jsonrpc_response_by_id(sse_call, 3) ?? ""
+        let (ok, body) = parse_mcp_tools_call_response(extracted)
+        assert ok
+        assert body == "issue #42: Code Mode"
+    }
+}
+
+test "pop_jsonrpc_response_by_id preserves subsequent frames and detects empty studio lists" {
+    let accum = std.bytes.Bytes.new()
+    accum.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+    accum.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"studios\\\":[]}\"}]}}\n")
+    accum.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n")
+
+    let r2 = pop_jsonrpc_response_by_id(mut accum, 2) ?? ""
+    assert r2.contains("\"id\":2")
+    let (ok2, body2) = parse_mcp_tools_call_response(r2)
+    assert ok2
+    assert mcp_studio_list_empty(body2)
+
+    let r3 = pop_jsonrpc_response_by_id(mut accum, 3) ?? ""
+    assert r3.contains("\"id\":3")
+    let (ok3, body3) = parse_mcp_tools_call_response(r3)
+    assert ok3 && body3 == "ok"
+    assert !mcp_studio_list_empty("{\"studios\":[{\"id\":\"abc\"}]}")
+    assert accum.is_empty()
+
+    // Content-Length framed back-to-back messages without trailing newlines
+    let cl_accum = std.bytes.Bytes.new()
+    let m1 = "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"first\"}]}}"
+    let m2 = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"second\"}]}}"
+    cl_accum.push_str("Content-Length: ${m1.len()}\r\n\r\n${m1}Content-Length: ${m2.len()}\r\n\r\n${m2}")
+    let p10 = pop_jsonrpc_response_by_id(mut cl_accum, 10) ?? ""
+    assert p10 == m1
+    let p11 = pop_jsonrpc_response_by_id(mut cl_accum, 11) ?? ""
+    assert p11 == m2
+    assert cl_accum.is_empty()
+}
+
+test "scoped MCP uses plan by default, requires explicit build and respects plan-only hosts" {
+    provide { std.sys.MemFs } {
+        let cfg = Config { workspace: ".", mode: .Build, mcp_actions: "roblox" }
+        let seen = AgentMode.Build
+        for request in ["", "plan", "build", "other"] {
+            let json = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_blood\",\"arguments\":{\"code\":\"print(1)\",\"mode\":\"$request\"}}}"
+            for host in [AgentMode.Build, AgentMode.Plan] {
+                cfg.mode = host
+                let response = mcp_server_handle_message(
+                    json, cfg,
+                    { _, mode, _ => {
+                        seen = mode
+                        ToolOutput { ok: true, summary: "", body: "" }
+                    } },
+                    { => ([], []) },
+                )
+                assert response is .Some(_)
+                assert (seen == .Build) == (host == .Build && request == "build")
+            }
+        }
+    }
+}
+
+test "crimson mcp-serve handles initialize tools/list tools/call framing and errors" {
+    provide { std.sys.MemFs } {
+        let cfg = Config { workspace: ".", mode: .Build }
+
+        // 1. initialize (integer id)
+        let init_r = mcp_server_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+            cfg,
+            { _, _, _ => ToolOutput { ok: true, summary: "", body: "" } },
+            { => ([], []) },
+        )
+        assert init_r is .Some(_)
+        if init_r is .Some(s) {
+            assert s.contains("\"id\":1")
+            assert s.contains("\"crimson-codemode\"")
+            assert s.contains("\"protocolVersion\":\"2024-11-05\"")
+        }
+
+        // 2. notifications/initialized produces no response
+        let notif_r = mcp_server_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            cfg,
+            { _, _, _ => ToolOutput { ok: true, summary: "", body: "" } },
+            { => ([], []) },
+        )
+        assert notif_r == .None
+
+        // 3. tools/list returns exactly our 2 Code Mode tools (string id preserved)
+        let list_r = mcp_server_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"req-2\",\"method\":\"tools/list\",\"params\":{}}",
+            cfg,
+            { _, _, _ => ToolOutput { ok: true, summary: "", body: "" } },
+            { => ([], []) },
+        )
+        assert list_r is .Some(_)
+        if list_r is .Some(s) {
+            assert s.contains("\"id\":\"req-2\"")
+            assert s.contains("\"run_blood\"")
+            assert s.contains("\"sdk_docs\"")
+        }
+
+        // 4. tools/call run_blood invokes callback and respects PLAN downgrade
+        let seen_mode = AgentMode.Build
+        let call_r = mcp_server_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"run_blood\",\"arguments\":{\"code\":\"println(\\\"hi\\\")\",\"mode\":\"plan\",\"timeout_sec\":30}}}",
+            cfg,
+            { code, mode, _ => {
+                seen_mode = mode
+                ToolOutput { ok: true, summary: "run_blood ok", body: "RAN:${code}" }
+            } },
+            { => ([], []) },
+        )
+        assert seen_mode == .Plan
+        assert call_r is .Some(_)
+        if call_r is .Some(s) {
+            assert s.contains("\"isError\":false")
+            assert s.contains("RAN:println")
+        }
+
+        // 5. tools/call sdk_docs returns typed Blood SDK docs
+        let docs_r = mcp_server_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"sdk_docs\",\"arguments\":{\"filter\":\"\"}}}",
+            cfg,
+            { _, _, _ => ToolOutput { ok: true, summary: "", body: "" } },
+            { => ([], []) },
+        )
+        assert docs_r is .Some(_)
+        if docs_r is .Some(s) {
+            assert s.contains("fs_glob")
+            assert s.contains("cli_run")
+        }
+
+        // 6. Unknown method returns JSON-RPC -32601
+        let err_r = mcp_server_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"unknown/op\"}",
+            cfg,
+            { _, _, _ => ToolOutput { ok: true, summary: "", body: "" } },
+            { => ([], []) },
+        )
+        assert err_r is .Some(_)
+        if err_r is .Some(s) {
+            assert s.contains("-32601")
+        }
+
+        // 7. Framing parser handles both Content-Length and newline-delimited frames
+        let buf = std.bytes.Bytes.new()
+        let f1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        buf.push_str("Content-Length: ${f1.len()}\r\n\r\n${f1}{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        let p1 = pop_mcp_stdio_frame(mut buf)
+        assert p1 == .Some((.ContentLength, f1))
+        let p2 = pop_mcp_stdio_frame(mut buf)
+        assert p2 == .Some((.Newline, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"))
+    }
+}

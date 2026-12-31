@@ -1,0 +1,456 @@
+namespace crimson
+
+/// Submits the current prompt (executes slash commands, prompt templates, skills, Blood extensions, or dispatches an LLM/CLI turn).
+pub fn submit_prompt(
+    mut s: AppState,
+    dispatch: (move WorkerJob) -> (),
+    on_approve: bool -> (),
+    on_cancel: u64 -> (),
+    on_steer: str -> (),
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let prompt = s.editor.submit()
+    if prompt.is_empty() { return .None }
+    let expanded_override = ""
+
+    if parse_slash_command(prompt) is .Some(cmd) {
+        match cmd {
+            .SkillInvoke { name, args } => {
+                match expand_skill_invocation(s.skills, name, args) {
+                    .Ok(skill_prompt) => {
+                        expanded_override = skill_prompt
+                    }
+                    .Err(e) => {
+                        s.notice = e
+                        return .Redraw
+                    }
+                }
+            }
+            .CustomSlash { name, arg } => {
+                if find_extension_command(s.ext_reg, name) is .Some(ext) {
+                    if s.streaming {
+                        s.notice = "Request already running — press Esc to cancel first."
+                        return .Redraw
+                    }
+                    let rid = s.next_request_id
+                    s.next_request_id += 1
+                    s.active_request_id = rid
+                    s.streaming = true
+                    s.stream_start_ns = std.sys.Clock.now()
+                    s.status_activity = "ext:/${ext.command}..."
+                    dispatch(.RunBloodExtension {
+                        request_id: rid,
+                        session_id: s.active_session_id,
+                        command: ext.command,
+                        script_path: ext.script_path,
+                        cfg: s.cfg.clone(),
+                        shell: s.shell.clone(),
+                    })
+                    return .Redraw
+                } else if try_expand_prompt_template(s.templates, name, arg) is .Some(tpl_prompt) {
+                    expanded_override = tpl_prompt
+                } else {
+                    s.notice = "Unknown command '/$name'. Type /help, /templates, or /reload."
+                    return .Redraw
+                }
+            }
+            _ => return match cmd {
+            .Quit => .Quit
+            .NewSession => handle_app_msg(mut s, .NewSession, dispatch, on_approve, on_cancel)
+            .ClearChat => handle_app_msg(mut s, .ClearChat, dispatch, on_approve, on_cancel)
+            .Compact => handle_app_msg(mut s, .CompactSession, dispatch, on_approve, on_cancel)
+            .DeleteSession => handle_app_msg(mut s, .DeleteActiveSession, dispatch, on_approve, on_cancel)
+            .OpenFiles => handle_app_msg(mut s, .OpenFilePicker, dispatch, on_approve, on_cancel)
+            .SaveConfig => handle_app_msg(mut s, .SaveConfig, dispatch, on_approve, on_cancel)
+            .OpenSetup => handle_app_msg(mut s, .OpenSetupWizard, dispatch, on_approve, on_cancel)
+            .Tree { target_id } => {
+                if target_id > 0i64 && s.db_enabled && s.active_session_id > 0 {
+                    s.active_leaf_id = target_id
+                    let entries = load_session_entries(s.active_session_id) ?? []
+                    s.messages = build_active_branch_messages(entries, target_id)
+                    s.notice = match try set_session_leaf_id(s.active_session_id, target_id) {
+                        .Ok(_) => "Switched active branch to entry #$target_id (${s.messages.len()} msgs)."
+                        .Err(e) => "Switched view to #$target_id (save warning: $e)"
+                    }
+                    .Redraw
+                } else {
+                    handle_app_msg(mut s, .ShowTree, dispatch, on_approve, on_cancel)
+                }
+            }
+            .Fork { target_id } => handle_app_msg(mut s, .ForkSession { entry_id: target_id }, dispatch, on_approve, on_cancel)
+            .ExportJsonl { path } => {
+                let entries = load_session_entries(s.active_session_id) ?? []
+                let jsonl = export_session_pi_jsonl(s.active_session_id, s.active_title, s.cfg.workspace, entries)
+                match resolve_workspace_path(s.cfg.workspace, path) {
+                    .Ok(target) => {
+                        try {
+                            std.sys.write_text(target, jsonl)?
+                            s.notice = "Exported Pi v3 JSONL tree to $path"
+                        } catch {
+                            std.sys.IoError { path: p, kind } => s.notice = "JSONL export failed ('$p'): $kind"
+                        }
+                    }
+                    .Err(e) => s.notice = "Export denied: $e"
+                }
+                .Redraw
+            }
+            .SkillsList => handle_app_msg(mut s, .ShowSkills, dispatch, on_approve, on_cancel)
+            .TemplatesList => handle_app_msg(mut s, .ShowTemplates, dispatch, on_approve, on_cancel)
+            .ModelsList { filter } => handle_app_msg(mut s, .ShowModels { filter }, dispatch, on_approve, on_cancel)
+            .OpenModelPicker => handle_app_msg(mut s, .OpenModelPicker, dispatch, on_approve, on_cancel)
+            .SetTheme { name } => {
+                if name.trim().is_empty() {
+                    handle_app_msg(mut s, .CycleTheme, dispatch, on_approve, on_cancel)
+                } else {
+                    s.cfg.theme_name = name.trim()
+                    s.palette = resolve_theme_palette(s.cfg.theme_name, s.cfg.workspace)
+                    let _ = save_config_file(s.cfg)
+                    s.notice = "Theme switched to '${s.cfg.theme_name}'."
+                    .Redraw
+                }
+            }
+            .SetThinking { level } => {
+                if level.trim().is_empty() {
+                    handle_app_msg(mut s, .CycleThinking, dispatch, on_approve, on_cancel)
+                } else if parse_thinking_level(level) is .Some(tl) {
+                    s.cfg.thinking_level = tl
+                    let _ = save_config_file(s.cfg)
+                    s.notice = "Thinking level set to ${thinking_level_label(tl)}."
+                    .Redraw
+                } else {
+                    s.notice = "Usage: /thinking off | minimal | low | medium | high | xhigh"
+                    .Redraw
+                }
+            }
+            .TasksCmd { arg } => {
+                let t = arg.trim()
+                let low = std.text.ascii_lower_str(t)
+                if low.is_empty() || low == "list" {
+                    handle_app_msg(mut s, .ShowTasks, dispatch, on_approve, on_cancel)
+                } else if low.starts_with("add ") {
+                    let title_v: view str = t[4..]
+                    let title = title_v.to_owned().trim()
+                    let now_s = now_unix_s()
+                    match try durable_create_task(NewDurableTask { title: title.clone() }, now_s) {
+                        .Ok(tid) => s.notice = "Created durable task #$tid: $title"
+                        .Err(e) => s.notice = "Task create failed: $e"
+                    }
+                    .Redraw
+                } else if low.starts_with("done ") {
+                    let rest_v: view str = t[5..]
+                    let tid = (parse_u64_digits(rest_v.to_owned().trim().replace("#", "")) ?? 0u64).to_i64()
+                    let now_s = now_unix_s()
+                    s.notice = match try durable_update_task_status(tid, "done", "Marked done in TUI", false, now_s) {
+                        .Ok(_) => "Marked durable task #$tid done."
+                        .Err(e) => "Failed updating task #$tid: $e"
+                    }
+                    .Redraw
+                } else {
+                    s.notice = "Usage: /tasks [list | add <title> | done <id>]"
+                    .Redraw
+                }
+            }
+            .Steer { message } => {
+                on_steer(message.clone())
+                s.notice = "Queued steering instruction for next turn: $message"
+                .Redraw
+            }
+            .ReloadHarness => handle_app_msg(mut s, .ReloadHarness, dispatch, on_approve, on_cancel)
+            .CliCommand { arg } => {
+                s.detected_clis = detect_installed_clis(s.shell.base_env)
+                let low = std.text.ascii_lower_str(arg.trim())
+                if low.is_empty() || low == "list" || low == "status" {
+                    let table = format_cli_status_table(s.detected_clis, s.cfg.provider)
+                    persist_message(mut s, ChatMessage { role: .System, content: table })
+                    s.notice = "Listed detected AI CLI backends."
+                    .Redraw
+                } else if normalize_cli_id(low) is .Some(cid) {
+                    handle_app_msg(mut s, .SelectCliBackend { preset: cid }, dispatch, on_approve, on_cancel)
+                } else {
+                    s.notice = "Usage: /cli [list | opencode | antigravity | muse | chatgpt]"
+                    .Redraw
+                }
+            }
+            .Login { provider } => handle_app_msg(mut s, .StartOAuthLogin { provider }, dispatch, on_approve, on_cancel)
+            .Logout { provider } => handle_app_msg(mut s, .LogoutOAuth { provider }, dispatch, on_approve, on_cancel)
+            .AuthStatus => handle_app_msg(mut s, .ShowAuthStatus, dispatch, on_approve, on_cancel)
+            .Rename { title } => {
+                s.active_title = title.clone()
+                if s.db_enabled && s.active_session_id > 0 {
+                    let now_s = now_unix_s()
+                    try {
+                        update_session_meta(
+                            s.active_session_id,
+                            title,
+                            provider_label(s.cfg.provider),
+                            s.cfg.model,
+                            now_s,
+                        )?
+                        s.sessions = list_sessions() ?? s.sessions.clone()
+                    } catch {
+                        err => s.notice = "Rename warning: $err"
+                    }
+                }
+                s.notice = "Renamed session to '${s.active_title}'."
+                .Redraw
+            }
+            .Export { path } => {
+                let md = export_session_markdown(s.active_title, s.messages)
+                match resolve_workspace_path(s.cfg.workspace, path) {
+                    .Ok(target) => {
+                        try {
+                            std.sys.write_text(target, md)?
+                            s.notice = "Exported session to $path"
+                        } catch {
+                            std.sys.IoError { path: p, kind } => s.notice = "Export failed ('$p'): $kind"
+                        }
+                    }
+                    .Err(e) => s.notice = "Export denied: $e"
+                }
+                .Redraw
+            }
+            .Help => {
+                persist_message(mut s, ChatMessage {
+                    role: .System,
+                    content: "Commands: /setup, /cli [list|opencode|antigravity|muse|chatgpt], /blood <code>, /codemode on|off|sync|sdk|run <code>, /sdk [filter], /mcp list|sync|add|remove, /models [filter], /tree [id], /fork [id], /export-jsonl [file], /skills, /skill:<name> [args], /templates, /tasks [add|done], /theme [crimson|dark|light|midnight|amber], /thinking [off..xhigh], /steer <msg>, /reload, !<cmd>, /sh <cmd>, /shell crimson|host, /login, /auth, /new, /clear, /compact, /rename, /delete, /export, /files, /save, /mode build|plan, /approve auto|ask, /provider <preset>, /model <id|@alias>, /url <base>, /key <secret>, /quit",
+                })
+                .Redraw
+            }
+            .SetCodeMode { enabled } => {
+                s.cfg.code_mode = enabled
+                let _ = save_config_file(s.cfg)
+                s.notice = if enabled { "Blood Code Mode ON (CODE, saved)." } else { "Classic 10-Tool Mode (TOOLS, saved)." }
+                .Redraw
+            }
+            .SyncCodeMode => handle_app_msg(mut s, .SyncCodeMode, dispatch, on_approve, on_cancel)
+            .ShowSdkDocs { filter } => handle_app_msg(mut s, .ShowSdkDocs { filter }, dispatch, on_approve, on_cancel)
+            .RunBlood { code } => {
+                if s.streaming {
+                    s.notice = "Request already running — press Esc to cancel first."
+                    return .Redraw
+                }
+                let rid = s.next_request_id
+                s.next_request_id += 1
+                s.active_request_id = rid
+                s.streaming = true
+                s.stream_start_ns = std.sys.Clock.now()
+                s.streaming_text = ""
+                s.streaming_thinking = ""
+                s.status_activity = "run_blood..."
+                s.notice = "Compiling & running Blood Code Mode script..."
+                dispatch(.RunBlood {
+                    request_id: rid,
+                    session_id: s.active_session_id,
+                    code,
+                    cfg: s.cfg.clone(),
+                    shell: s.shell.clone(),
+                })
+                .Redraw
+            }
+            .McpList => handle_app_msg(mut s, .ShowSdkDocs { filter: "" }, dispatch, on_approve, on_cancel)
+            .McpAdd { raw } => {
+                let parts = raw.split(" ")
+                let toks: Vec<str> = []
+                for p in parts {
+                    let t = p.trim()
+                    if !t.is_empty() { toks.push(t) }
+                }
+                if toks.len() < 3 {
+                    s.notice = "Usage: /mcp add <name> <cmd> [args...] OR /mcp add-url <name> <url>"
+                    return .Redraw
+                }
+                let sub = std.text.ascii_lower_str(toks[0])
+                let name = toks[1].clone()
+                let flavor = std.path.host_flavor()
+                let mcp_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                    s.cfg.mcp_config_path.clone()
+                } else {
+                    std.path.join_in(flavor, s.cfg.workspace, s.cfg.mcp_config_path)
+                }
+                let servers = load_mcp_config(mcp_path)
+                if sub == "add-url" {
+                    upsert_mcp_server(mut servers, McpServerConfig { name: name.clone(), url: toks[2].clone() })
+                } else {
+                    let cmd_args: Vec<str> = []
+                    for ai in 3..toks.len() { cmd_args.push(toks[ai].clone()) }
+                    upsert_mcp_server(mut servers, McpServerConfig { name: name.clone(), command: toks[2].clone(), args: cmd_args })
+                }
+                match save_mcp_config(mcp_path, servers) {
+                    .Ok(_) => s.notice = "Saved MCP server '$name' to $mcp_path. Run /codemode sync to generate typed Blood SDK."
+                    .Err(e) => s.notice = "Failed saving MCP config: $e"
+                }
+                .Redraw
+            }
+            .McpRemove { name } => {
+                let flavor = std.path.host_flavor()
+                let mcp_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                    s.cfg.mcp_config_path.clone()
+                } else {
+                    std.path.join_in(flavor, s.cfg.workspace, s.cfg.mcp_config_path)
+                }
+                let servers = load_mcp_config(mcp_path)
+                if remove_mcp_server(mut servers, name) {
+                    let _ = save_mcp_config(mcp_path, servers)
+                    s.notice = "Removed MCP server '$name'. Run /codemode sync to refresh SDK."
+                } else {
+                    s.notice = "No MCP server named '$name' found."
+                }
+                .Redraw
+            }
+            .RunShell { command } => {
+                if s.streaming {
+                    s.notice = "Request already running — press Esc to cancel first."
+                    return .Redraw
+                }
+                let rid = s.next_request_id
+                s.next_request_id += 1
+                s.active_request_id = rid
+                s.streaming = true
+                s.stream_start_ns = std.sys.Clock.now()
+                s.streaming_text = ""
+                s.streaming_thinking = ""
+                s.status_activity = if s.cfg.use_host_shell { "host shell..." } else { "crsh..." }
+                s.notice = "Running: $command"
+                dispatch(.ShellExec {
+                    request_id: rid,
+                    session_id: s.active_session_id,
+                    command,
+                    shell: s.shell.clone(),
+                    use_host_shell: s.cfg.use_host_shell,
+                    read_only: s.cfg.mode == .Plan,
+                })
+                .Redraw
+            }
+            .SetShellEngine { use_host } => {
+                s.cfg.use_host_shell = use_host
+                let _ = save_config_file(s.cfg)
+                s.notice = "Shell engine set to ${shell_engine_label(use_host)} (saved)."
+                .Redraw
+            }
+            .SetMode { mode } => {
+                s.cfg.mode = mode
+                let _ = save_config_file(s.cfg)
+                s.notice = "Mode set to ${mode_label(mode)} (saved)."
+                .Redraw
+            }
+            .SetApproval { auto_approve } => {
+                s.cfg.auto_approve = auto_approve
+                let _ = save_config_file(s.cfg)
+                s.notice = "Tool approval set to ${approval_label(auto_approve)} (saved)."
+                .Redraw
+            }
+            .SetProvider { preset } => {
+                // CLI backends need the full SelectCliBackend flow (detection, Code Mode
+                // SDK sync, warm-up, persistence), not the API-preset path.
+                let parsed_provider = parse_provider(preset)
+                let is_cli = match parsed_provider {
+                    .Some(p) => is_cli_provider(p),
+                    .None => false,
+                }
+                if is_cli {
+                    let cid = match parsed_provider {
+                        .Some(p) => provider_label(p),
+                        .None => preset.clone(),
+                    }
+                    handle_app_msg(mut s, .SelectCliBackend { preset: cid }, dispatch, on_approve, on_cancel)
+                } else {
+                    handle_app_msg(mut s, .RunPreset { preset }, dispatch, on_approve, on_cancel)
+                }
+            }
+            .SetModel { model } => {
+                let provider_changed = false
+                let matched_entry: Option<ModelEntry> = match lookup_model_entry(s.model_catalog, "", model) {
+                    .Some(me) => .Some(me)
+                    .None => lookup_model_entry(s.opencode_models, "opencode", model)
+                }
+                if matched_entry is .Some(me) {
+                    let _ = apply_provider_preset(mut s.cfg, me.provider)
+                    s.cfg.model = me.id.clone()
+                    if !me.base_url.is_empty() { s.cfg.base_url = me.base_url }
+                    provider_changed = true
+                    s.notice = "Switched via catalog to ${provider_label(s.cfg.provider)}/${s.cfg.model}."
+                } else {
+                    s.cfg.model = model.clone()
+                    s.notice = "Model set to $model."
+                }
+                // A catalog entry can move to a different provider/endpoint; refresh its
+                // credentials. A plain model rename keeps the current session key.
+                if provider_changed {
+                    resolve_credentials(mut s.cfg)
+                    if s.cfg.provider == .CliOpenCode && s.opencode_warm_status.is_empty() {
+                        s.opencode_warm_status = "warming..."
+                        dispatch(.WarmupOpenCode {
+                            workspace: s.cfg.workspace.clone(),
+                            base_env: s.shell.base_env.clone(),
+                        })
+                    }
+                }
+                let _ = save_config_file(s.cfg)
+                .Redraw
+            }
+            .SetUrl { url } => {
+                s.cfg.base_url = url.clone()
+                let _ = save_config_file(s.cfg)
+                s.notice = "Base URL set to $url and saved."
+                .Redraw
+            }
+            .SetKey { key } => {
+                s.cfg.api_key = key
+                s.cfg.auth_kind = .ApiKey
+                s.cfg.auth_profile = ""
+                s.notice = "API key updated in memory for this session."
+                .Redraw
+            }
+            .Unknown { raw } => {
+                s.notice = raw
+                .Redraw
+            }
+            .SkillInvoke { .. } | .CustomSlash { .. } => .None
+            }
+        }
+    }
+
+    if s.streaming {
+        s.notice = "Request already running — use /steer <msg> to steer mid-run or Esc to cancel."
+        return .Redraw
+    }
+
+    let effective_input = if !expanded_override.is_empty() { expanded_override } else { prompt.clone() }
+    let hooked_input = apply_before_prompt_hooks(s.ext_reg, effective_input)
+    let (expanded_prompt, attached_n) = expand_at_file_mentions(s.cfg.workspace, hooked_input)
+    persist_message(mut s, ChatMessage { role: .User, content: prompt })
+
+    let llm_history = s.messages.clone()
+    if !llm_history.is_empty() {
+        let last_idx = llm_history.len() - 1
+        llm_history[last_idx].content = expanded_prompt
+    }
+
+    let rid = s.next_request_id
+    s.next_request_id += 1
+    s.active_request_id = rid
+    s.streaming = true
+    s.stream_start_ns = std.sys.Clock.now()
+    s.streaming_text = ""
+    s.streaming_thinking = ""
+    s.status_activity = if s.cfg.provider == .CliOpenCode && s.opencode_warm_status == "warm" {
+        "waiting for response..."
+    } else {
+        "connecting..."
+    }
+    s.follow_tail = true
+    s.notice = if attached_n > 0 { "Attached $attached_n @file mention(s)." } else { "" }
+
+    dispatch(.Chat {
+        req: AgentRequest {
+            request_id: rid,
+            session_id: s.active_session_id,
+            cfg: s.cfg.clone(),
+            shell: s.shell.clone(),
+            ext_reg: s.ext_reg.clone(),
+            workspace_ctx: s.workspace_ctx.clone(),
+            git_branch: s.git_branch.clone(),
+            history: llm_history,
+        },
+    })
+    .Redraw
+}

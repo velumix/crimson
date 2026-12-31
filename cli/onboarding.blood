@@ -1,0 +1,168 @@
+namespace crimson
+
+/// Runs Crimson's refined OpenCode-first onboarding setup:
+/// 1) Detects OpenCode, Antigravity (`agy`), Muse, and ChatGPT (`codex`) on PATH.
+/// 2) Inspects OpenCode version, stored auth, and MCP config.
+/// 3) Initializes `.crimson/mcp.json` and `.crimson/codemode/sdk.blood` (with `cli_list` + `cli_run`).
+/// 4) Optionally runs OpenCode (`opencode run`) to analyze the workspace and suggest setup/workflow.
+pub fn run_opencode_onboarding_setup(
+    opts: OnboardingOptions,
+    base_env: Vec<ShellEnvVar>,
+    on_progress: str -> (),
+    should_cancel: () -> bool,
+) -> OnboardingReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let log = std.bytes.Bytes.new()
+    log.push_str("=== Crimson Setup & Onboarding (OpenCode-First) ===\n\n")
+
+    on_progress("Step 1/4: Detecting installed AI CLIs (OpenCode, Antigravity, Muse, ChatGPT)...")
+    let clis = detect_installed_clis(base_env)
+    let enabled: Vec<str> = []
+    let has_opencode = false
+    let first_cli = ""
+    for c in clis {
+        if c.installed {
+            enabled.push(c.id.clone())
+            if c.id == "opencode" { has_opencode = true }
+            if first_cli.is_empty() { first_cli = c.id.clone() }
+        }
+    }
+    let primary = if has_opencode {
+        "opencode"
+    } else if !first_cli.is_empty() {
+        first_cli
+    } else {
+        "ollama"
+    }
+
+    log.push_str("Detected CLI backends (${enabled.len()}/4 ready):\n")
+    for c in clis {
+        let mark = if c.installed { "[✓]" } else { "[ ]" }
+        log.push_str("  $mark ${c.label} (${c.id})")
+        if c.installed {
+            log.push_str(" -> ${c.resolved_path}\n")
+        } else {
+            log.push_str(" — not installed\n")
+        }
+    }
+    log.push_byte('\n')
+
+    if should_cancel() {
+        return OnboardingReport {
+            ok: false,
+            summary: "Onboarding cancelled.",
+            details: log.to_str() ?? "",
+            detected_clis: clis,
+            enabled_clis: enabled,
+            primary_preset: primary,
+        }
+    }
+
+    // Step 2: Inspect OpenCode environment
+    let chosen_model = "default"
+    if has_opencode {
+        on_progress("Step 2/4: Checking OpenCode version, auth, models, and MCP servers...")
+        let oc_ver = quick_probe_cli_stdout("opencode", ["opencode", "--version"], opts.workspace, base_env)
+        let oc_auth = quick_probe_cli_stdout("opencode", ["opencode", "auth", "list"], opts.workspace, base_env)
+        let oc_mcp = quick_probe_cli_stdout("opencode", ["opencode", "mcp", "list"], opts.workspace, base_env)
+        if pick_opencode_fallback_model(opts.workspace, base_env) is .Some(ready_m) {
+            chosen_model = ready_m
+        }
+        log.push_str("OpenCode environment:\n")
+        if !oc_ver.is_empty() { log.push_str("  version: $oc_ver\n") }
+        if !oc_auth.is_empty() {
+            log.push_str("  auth: ${oc_auth.replace("\n", " | ")}\n")
+        }
+        if chosen_model != "default" {
+            log.push_str("  ready model: $chosen_model\n")
+        }
+        if !oc_mcp.is_empty() {
+            log.push_str("  mcp: ${oc_mcp.replace("\n", " | ")}\n")
+        }
+        log.push_byte('\n')
+    } else {
+        on_progress("Step 2/4: OpenCode not found — falling back to $primary...")
+        log.push_str("OpenCode was not found on PATH; selected '$primary' as primary backend.\n\n")
+    }
+
+    // Step 3: Initialize Blood Code Mode SDK & .crimson/mcp.json
+    on_progress("Step 3/4: Initializing Blood Code Mode SDK (with multi-CLI cli_run)...")
+    let flavor = std.path.host_flavor()
+    let cm_dir = if opts.workspace == "." || opts.workspace.is_empty() {
+        opts.codemode_dir.clone()
+    } else {
+        std.path.join_in(flavor, opts.workspace, opts.codemode_dir)
+    }
+    let mcp_path = if opts.workspace == "." || opts.workspace.is_empty() {
+        opts.mcp_config_path.clone()
+    } else {
+        std.path.join_in(flavor, opts.workspace, opts.mcp_config_path)
+    }
+    let cat_path = std.path.join_in(flavor, cm_dir, "catalog.json")
+
+    let existing_servers = load_mcp_config(mcp_path)
+    let mcp_exists = std.sys.Fs.exists(mcp_path) ?? false
+    if !mcp_exists {
+        let _ = save_mcp_config(mcp_path, existing_servers)
+    }
+    let cached_tools = load_mcp_catalog(cat_path)
+    match ensure_codemode_sdk_files(cm_dir, cached_tools) {
+        .Ok(_) => log.push_str("Blood Code Mode SDK ready at ${cm_dir}/sdk.blood (built-in fs/shell/git/web + cli_list/cli_run + ${cached_tools.len()} MCP tool(s)).\n")
+        .Err(e) => log.push_str("Blood Code Mode SDK warning: $e\n")
+    }
+
+    // Step 4: Optional OpenCode-assisted workspace bootstrap
+    let oc_notes = ""
+    if opts.run_opencode_ai && has_opencode && !should_cancel() {
+        on_progress("Step 4/4: Running OpenCode to analyze workspace & tailor multi-CLI setup...")
+        let cli_names = std.bytes.Bytes.new()
+        for i in 0..enabled.len() {
+            if i > 0 { cli_names.push_str(", ") }
+            cli_names.push_str(enabled[i])
+        }
+        let detected_list = cli_names.to_str() ?? "opencode"
+        let ws_hint = discover_workspace_context(opts.workspace)
+        let setup_prompt = "You are Step 1 of Crimson's onboarding (a pure-Blood coding agent with Blood Code Mode & crsh shell). Do NOT edit any files. Workspace: ${opts.workspace}. Detected CLIs on this PC: ${detected_list}. Context:\n${ws_hint}\nGive a concise setup brief (max 6 short bullets): (1) workspace stack & check/test command, (2) how to pair OpenCode with Antigravity (agy), Muse, and ChatGPT (codex) here, and (3) one practical Blood Code Mode tip."
+        let spec = CliRunSpec {
+            cli_id: "opencode",
+            model: chosen_model.clone(),
+            mode: .Plan,
+            auto_approve: false,
+            show_thinking: false,
+            workspace: opts.workspace.clone(),
+            prompt: setup_prompt,
+            archived: true,
+        }
+        match stream_cli_turn(spec, base_env, opts.timeout_sec, { _ => () }, should_cancel) {
+            .Ok(turn) => {
+                if turn.cancelled {
+                    log.push_str("\nOpenCode bootstrap pass was cancelled (local setup still completed).\n")
+                } else if !turn.text.trim().is_empty() {
+                    oc_notes = turn.text.trim()
+                    log.push_str("\n--- OpenCode Setup Brief ---\n")
+                    log.push_str(oc_notes)
+                    log.push_byte('\n')
+                }
+            }
+            .Err(err) => {
+                log.push_str("\nOpenCode AI bootstrap skipped ($err) — local setup still completed.\n")
+            }
+        }
+    } else {
+        on_progress("Step 4/4: Finalizing quick-start configuration...")
+    }
+
+    log.push_str("\nActive backend set to: $primary\n")
+    log.push_str("Switch CLIs anytime: /cli opencode | /cli antigravity | /cli muse | /cli chatgpt\n")
+    log.push_str("Or orchestrate CLIs in Blood Code Mode via `cli_list()` and `cli_run(\"muse\", \"...\")`.\n")
+
+    OnboardingReport {
+        ok: true,
+        summary: "Onboarding complete! Active: $primary (${enabled.len()}/4 CLIs ready)",
+        details: log.to_str() ?? "",
+        detected_clis: clis,
+        enabled_clis: enabled,
+        primary_preset: primary,
+        primary_model: chosen_model,
+        opencode_notes: oc_notes,
+    }
+}
