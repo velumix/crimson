@@ -25,6 +25,22 @@ priv fn run_tui_with_db(mut state: AppState) -> u8 needs {
     state.detected_clis = detect_installed_clis(state.shell.base_env)
     init_app_sessions(mut state)
 
+    // At most once/day, let a detached CLI process refresh the update cache so the TUI
+    // never blocks on the network. Failures are silent; the next launch retries.
+    let upd_now = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+    if !update_cache_fresh(upd_now) {
+        let self_exe = std.sys.Process.self_path() ?? "crimson-cli.exe"
+        let launcher = std.sys.command("cmd.exe")
+        launcher.args = ["/c", "start", "", "/b", self_exe, "update", "--check", "--quiet"]
+        launcher.timeout_ns = 4_000_000_000u64
+        let _ = try {
+            let _ = std.sys.Process.run(launcher)?
+            true
+        } catch {
+            std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
+        }
+    }
+
     // 80ms (~12.5 Hz) animation tick drives smooth spinners, ember shimmers, and elapsed timers;
     // retained grid diffing emits only changed cells.
     let config = tui.RunConfig { title: "crimson", alt_screen: true, mouse: true, tick_ms: 80u64 }
@@ -232,6 +248,9 @@ pub fn main() -> u8 {
             .CliTools { args } => {
                 return run_cli_tools(mut cfg, args)
             }
+            .UpdateCli { args } => {
+                return run_cli_update(args)
+            }
             .TaskCli { args } => {
                 return run_cli_task(cfg, args)
             }
@@ -289,6 +308,10 @@ pub fn main() -> u8 {
         let db_path = cfg.db_path.clone()
         let state = AppState.new(cfg)
         state.shell.load_host_env()
+        let upd_notice = update_cached_notice()
+        if !upd_notice.is_empty() {
+            state.notice = upd_notice
+        }
 
         try {
             provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {

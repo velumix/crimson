@@ -1,0 +1,398 @@
+namespace crimson
+
+// Crimson self-update: checks GitHub Releases, verifies SHA-256, stages the
+// Windows binaries and swaps them via a generated batch helper (renaming a
+// running .exe is allowed on Windows; deleting it is not). All network/process
+// effects live behind the `crimson update` CLI; the TUI only reads a small
+// key=value cache written by `update --check`.
+
+pub const CRIMSON_VERSION: str = "0.3.0"
+const UPDATE_REPO_API: str = "https://api.github.com/repos/velumix/crimson/releases/latest"
+const UPDATE_CACHE: str = ".crimson/update.txt"
+
+pub struct UpdateAsset {
+    pub name: str
+    pub url: str
+    pub size: u64
+}
+
+pub struct UpdateRelease {
+    pub tag: str
+    pub html_url: str
+    pub body: str
+    pub assets: Vec<UpdateAsset>
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+fn update_read_part(v: str, start: u64) -> (u64, u64) {
+    let j = start
+    let n = 0u64
+    while j < v.len() {
+        let c = v.byte(j)
+        if c >= 48u8 && c <= 57u8 {
+            n = n * 10u64 + (c - 48u8).to_u64()
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    (n, j)
+}
+
+/// Parses the leading numeric `major.minor.patch` of a tag like `v0.3.1-rc1`.
+pub fn update_version_tuple(v: str) -> (u64, u64, u64) {
+    let i = if v.len() > 0 && v.byte(0) == 118u8 { 1u64 } else { 0u64 } // leading 'v'
+    let (a, j1) = update_read_part(v, i)
+    let k = if j1 < v.len() && v.byte(j1) == 46u8 { j1 + 1u64 } else { j1 }
+    let (b, j2) = update_read_part(v, k)
+    let k2 = if j2 < v.len() && v.byte(j2) == 46u8 { j2 + 1u64 } else { j2 }
+    let (c, _j3) = update_read_part(v, k2)
+    (a, b, c)
+}
+
+pub fn update_is_newer(latest: str, current: str) -> bool {
+    let (la, lb, lc) = update_version_tuple(latest)
+    let (ca, cb, cc) = update_version_tuple(current)
+    if la != ca { return la > ca }
+    if lb != cb { return lb > cb }
+    lc > cc
+}
+
+pub fn update_hex(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Extracts the lowercase SHA-256 for `file` from a `sha256sum`-style manifest.
+pub fn update_expected_hash(sums: str, file: str) -> str {
+    for line in sums.lines() {
+        let t = line.trim()
+        if t.is_empty() || !t.ends_with(file) { continue }
+        let sp = match try t.find(" ") {
+            .Ok(p) => p,
+            .Err(_) => t.len(),
+        }
+        let hv: view str = t[0u64..sp]
+        return hv.to_owned()
+    }
+    ""
+}
+
+fn update_cache_get(cache: str, key: str) -> str {
+    let prefix = "${key}="
+    for line in cache.lines() {
+        let t = line.trim()
+        if t.starts_with(prefix) {
+            let v: view str = t[prefix.len()..]
+            return v.to_owned()
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------
+
+fn update_http_get(url: str, max_bytes: u64) -> Result<std.bytes.Bytes, str> needs { http.Client } {
+    let req0 = http.ClientRequest.get(url)
+    let req = try {
+        req0.with_header("User-Agent", "crimson-updater")?
+    } catch {
+        _ => return .Err("failed to set updater request header")
+    }
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        e => return .Err("update request failed: ${e.describe()}")
+    }
+    let (status, _headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    if status < 200 || status >= 300 {
+        return .Err("update endpoint returned HTTP $status")
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = try {
+            http.Client.read_body(mut handle, 16384u64)?
+        } catch {
+            _ => return .Err("update download connection closed or response truncated")
+        }
+        if chunk.data.len() > 0 {
+            buf.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done { break }
+        if buf.len() > max_bytes {
+            return .Err("update download exceeded the size limit")
+        }
+    }
+    .Ok(buf)
+}
+
+pub fn update_fetch_release() -> Result<UpdateRelease, str> needs { http.Client } {
+    let bytes = update_http_get(UPDATE_REPO_API, 4_000_000u64)?
+    let root = std.json.Cursor.new(bytes.view_of())
+    let tag = root.str_or("tag_name", "") ?? ""
+    if tag.is_empty() {
+        return .Err("could not read latest release tag")
+    }
+    let html_url = root.str_or("html_url", "") ?? ""
+    let body = root.str_or("body", "") ?? ""
+    let assets: Vec<UpdateAsset> = []
+    let assets_opt = root.opt_field("assets") ?? .None
+    match assets_opt {
+        .Some(ac) => {
+            let cur = ac
+            while (cur.next_elem() ?? .None) is .Some(a) {
+                assets.push(UpdateAsset {
+                    name: a.str_or("name", "") ?? "",
+                    url: a.str_or("browser_download_url", "") ?? "",
+                    size: a.u64_or("size", 0u64) ?? 0u64,
+                })
+            }
+        }
+        .None => ()
+    }
+    .Ok(UpdateRelease { tag, html_url, body, assets })
+}
+
+// ---------------------------------------------------------------------------
+// Cache (key=value, one line each) — read by TUI startup for a passive notice
+// ---------------------------------------------------------------------------
+
+pub fn update_cache_save(latest: str, available: bool, url: str, now_secs: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(".crimson") ?? ()
+    let flag = if available { "true" } else { "false" }
+    let text = "checked_at=${now_secs}\navailable=${flag}\nlatest=${latest}\nurl=${url}\n"
+    try {
+        std.sys.write_text(UPDATE_CACHE, text)?
+        .Ok(())
+    } catch {
+        e => .Err("failed to write update cache: $e")
+    }
+}
+
+pub fn update_cache_read() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(UPDATE_CACHE) ?? ""
+}
+
+pub fn update_cache_fresh(now_secs: i64) -> bool needs { std.sys.Fs } {
+    let cache = update_cache_read()
+    if cache.is_empty() { return false }
+    let ts = std.num.parse_i64(update_cache_get(cache, "checked_at")) ?? 0i64
+    ts > 0 && now_secs - ts < 86_400i64
+}
+
+/// One-line TUI/CLI notice from the last `update --check` cache, or "" when current.
+pub fn update_cached_notice() -> str needs { std.sys.Fs } {
+    let cache = update_cache_read()
+    if update_cache_get(cache, "available") == "true" {
+        let latest = update_cache_get(cache, "latest")
+        if !latest.is_empty() {
+            return "⬆ Crimson v${latest} available — run `crimson update`."
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Windows apply script + detached launch
+// ---------------------------------------------------------------------------
+
+fn update_write_apply_script(dir: str, names: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let list_buf = std.bytes.Bytes.new()
+    for idx in 0..names.len() {
+        if idx > 0 { list_buf.push_byte(32u8) }
+        list_buf.push_str(names[idx].clone())
+    }
+    let list = list_buf.to_str() ?? ""
+    let script = "@echo off\r\nsetlocal\r\nset \"D=${dir}\"\r\ntimeout /t 1 /nobreak >nul\r\nfor %%N in (${list}) do (\r\n  if exist \"%D%\\%%N.new\" (\r\n    ren \"%D%\\%%N\" \"%%N.old\" >nul 2>&1\r\n    move /y \"%D%\\%%N.new\" \"%D%\\%%N\" >nul 2>&1\r\n    del /f /q \"%D%\\%%N.old\" >nul 2>&1\r\n  )\r\n)\r\nstart \"\" \"%D%\\crimson.exe\"\r\n(goto) 2>nul & del \"%~f0\"\r\n"
+    let path = std.path.join(dir, "apply-update.cmd")
+    try {
+        std.sys.write_text(path, script)?
+        .Ok(path)
+    } catch {
+        e => .Err("failed to write apply script: $e")
+    }
+}
+
+fn update_launch_detached(script_path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let launcher = std.sys.command("cmd.exe")
+    launcher.args = ["/c", "start", "", "/b", script_path.clone()]
+    launcher.timeout_ns = 4_000_000_000u64
+    try {
+        let _ = std.sys.Process.run(launcher)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("crimson update launch failed")
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI entry: `crimson update [--check] [--quiet]`
+// ---------------------------------------------------------------------------
+
+fn upd_say(quiet: bool, s: str) needs { std.sys.Stdio } {
+    if quiet { return }
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        err => std.sys.Stdio.eprintln("crimson update stdout error: $err")
+    }
+}
+
+pub fn run_cli_update(args: Vec<str>) -> u8 needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let check_only = false
+    let quiet = false
+    for a in args {
+        if a == "--check" { check_only = true }
+        else if a == "--quiet" || a == "-q" { quiet = true }
+    }
+
+    upd_say(quiet, "Crimson updater — current v${CRIMSON_VERSION}\n")
+    let now_secs = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+
+    let release = match update_fetch_release() {
+        .Ok(r) => r,
+        .Err(e) => {
+            upd_say(quiet, "Update check failed: ${e}\n")
+            upd_say(quiet, "Download manually from https://github.com/velumix/crimson/releases\n")
+            return 1u8
+        }
+    }
+
+    let newer = update_is_newer(release.tag, CRIMSON_VERSION)
+    let _ = update_cache_save(release.tag, newer, release.html_url, now_secs)
+
+    if !newer {
+        upd_say(quiet, "Already up to date (v${CRIMSON_VERSION}; latest ${release.tag}).\n")
+        return 0u8
+    }
+
+    upd_say(quiet, "New version available: ${release.tag}\n  ${release.html_url}\n")
+    if check_only {
+        upd_say(quiet, "Run `crimson update` to download, verify and install.\n")
+        return 0u8
+    }
+
+    // Locate the binaries next to the running executable.
+    let self_path = std.sys.Process.self_path() ?? "crimson-cli.exe"
+    let dir = std.path.parent(self_path) ?? "."
+
+    let sums_url = ""
+    for a in release.assets {
+        if a.name == "SHA256SUMS.txt" {
+            sums_url = a.url.clone()
+        }
+    }
+    if sums_url.is_empty() {
+        upd_say(quiet, "SHA256SUMS.txt is missing from the release; refusing unverified update.\n")
+        return 1u8
+    }
+    let sums_bytes = match update_http_get(sums_url, 1_000_000u64) {
+        .Ok(b) => b,
+        .Err(e) => {
+            upd_say(quiet, "Could not download checksums: ${e}\n")
+            return 1u8
+        }
+    }
+    let sums = sums_bytes.to_str() ?? ""
+
+    let targets: Vec<str> = ["crimson.exe", "crimson-cli.exe", "crsh.exe"]
+    let staged: Vec<str> = []
+    for name in targets {
+        let path = std.path.join(dir, name)
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let url = ""
+        for a in release.assets {
+            if a.name == name {
+                url = a.url.clone()
+            }
+        }
+        if url.is_empty() {
+            upd_say(quiet, "Skip ${name}: no release asset.\n")
+            continue
+        }
+        let expected = update_expected_hash(sums, name)
+        if expected.is_empty() {
+            upd_say(quiet, "Skip ${name}: no checksum entry.\n")
+            continue
+        }
+        upd_say(quiet, "Downloading ${name} ...\n")
+        let bytes = match update_http_get(url, 160_000_000u64) {
+            .Ok(b) => b,
+            .Err(e) => {
+                upd_say(quiet, "  download failed: ${e}\n")
+                continue
+            }
+        }
+        let actual = update_hex(std.crypto.sha256(bytes.view_of()))
+        if actual != expected {
+            upd_say(quiet, "  checksum mismatch for ${name}; not staging.\n")
+            continue
+        }
+        let new_path = std.path.join(dir, "${name}.new")
+        let wrote = try {
+            std.sys.Fs.write_atomic(new_path, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                upd_say(quiet, "  write failed for ${name}\n")
+                false
+            }
+        }
+        if wrote {
+            staged.push(name.clone())
+            upd_say(quiet, "  verified + staged ${name}\n")
+        }
+    }
+
+    if staged.is_empty() {
+        upd_say(quiet, "No binaries were updated. Get the release from ${release.html_url}\n")
+        return 1u8
+    }
+
+    let script = match update_write_apply_script(dir, staged) {
+        .Ok(p) => p,
+        .Err(e) => {
+            upd_say(quiet, "${e}\n")
+            return 1u8
+        }
+    }
+    if update_launch_detached(script) {
+        upd_say(quiet, "Update verified. Crimson will swap the binaries and restart.\n")
+        0u8
+    } else {
+        upd_say(quiet, "Staged, but could not launch the apply script. Run:\n  \"${script}\"\n")
+        1u8
+    }
+}
+
+test "update semver comparison and checksum parsing" {
+    assert update_is_newer("v0.3.1", "0.3.0")
+    assert update_is_newer("0.4.0", "0.3.9")
+    assert !update_is_newer("0.3.0", "0.3.0")
+    assert !update_is_newer("v0.2.9", "0.3.0")
+    let sums = "a1b2c3  crimson.exe\n99ff00 *crsh.exe\n"
+    assert update_expected_hash(sums, "crimson.exe") == "a1b2c3"
+    assert update_expected_hash(sums, "crsh.exe") == "99ff00"
+    assert update_expected_hash(sums, "missing.exe") == ""
+}

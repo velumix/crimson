@@ -12,6 +12,7 @@ pub enum CliAction {
     RunShell { args: Vec<str> }
     SetupCli { args: Vec<str> }
     CliTools { args: Vec<str> }
+    UpdateCli { args: Vec<str> }
     TaskCli { args: Vec<str> }
     CodeModeCli { args: Vec<str> }
     McpCli { args: Vec<str> }
@@ -46,6 +47,13 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
             rest.push(args[k].clone())
         }
         return .CliTools { args: rest }
+    }
+    if !args.is_empty() && (args[0] == "update" || args[0] == "upgrade") {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return .UpdateCli { args: rest }
     }
     if !args.is_empty() && (args[0] == "task" || args[0] == "tasks") {
         let rest: Vec<str> = []
