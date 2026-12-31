@@ -274,9 +274,13 @@ pub fn agent_worker_loop(
                 }
             }
             .RefreshModels { request_id, workspace, base_env } => {
-                // Enumerate every installed CLI catalog the picker supports
-                // (Antigravity `agy models`, OpenCode, …); each fails soft to [].
+                // Enumerate every installed CLI catalog (Antigravity `agy models`,
+                // OpenCode, …) plus live HTTP /models for local servers and any
+                // keyed cloud provider; each source fails soft to [].
                 let entries = discover_cli_models(workspace, base_env)
+                for m in discover_http_models(base_env) {
+                    entries.push(m.clone())
+                }
                 emit_msg(tx_ch, waker, .ModelsLoaded { request_id, entries })
             }
         }

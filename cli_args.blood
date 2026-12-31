@@ -214,7 +214,7 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
 
 pub fn help_text() -> str {
     """
-crimson 0.3.0 - Pure-Blood AI coding agent, desktop terminal, crsh shell & universal Blood Code Mode
+crimson 0.3.1 - Pure-Blood AI coding agent, desktop terminal, crsh shell & universal Blood Code Mode
 
 Usage:
   crimson [options]

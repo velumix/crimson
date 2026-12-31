@@ -221,7 +221,7 @@ pub fn main() -> u8 {
                 return 0u8
             }
             .ShowVersion => {
-                print_out("crimson 0.3.0 (Blood-native Crimson agent harness + native GPU terminal + crsh + ranked Blood Code Mode)\n")
+                print_out("crimson 0.3.1 (Blood-native Crimson agent harness + native GPU terminal + crsh + ranked Blood Code Mode)\n")
                 return 0u8
             }
             .RunDesktop => {

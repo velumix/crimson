@@ -58,7 +58,7 @@ pub fn mcp_server_tools_list_json() -> str {
 /// Returns the `initialize` result payload for `crimson mcp-serve`.
 pub fn mcp_server_initialize_json() -> str {
     """
-{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"crimson-codemode","version":"0.3.0"},"instructions":"Crimson Blood Code Mode MCP server: call sdk_docs(filter) to discover typed Blood SDK and synced MCP wrappers, then batch operations inside a single sandboxed Blood script via run_blood(code)."}
+{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"crimson-codemode","version":"0.3.1"},"instructions":"Crimson Blood Code Mode MCP server: call sdk_docs(filter) to discover typed Blood SDK and synced MCP wrappers, then batch operations inside a single sandboxed Blood script via run_blood(code)."}
 """
 }
 

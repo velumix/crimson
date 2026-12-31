@@ -330,7 +330,7 @@ pub fn save_mcp_catalog(path: str, tools: Vec<McpToolDef>) -> Result<(), str> ne
 // ---------------------------------------------------------------------------
 
 priv fn mcp_build_initialize_req(id: u64) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"crimson\",\"version\":\"0.3.0\"}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"crimson\",\"version\":\"0.3.1\"}}}"
 }
 
 priv fn mcp_build_initialized_notif() -> str {

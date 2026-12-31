@@ -6,7 +6,7 @@ namespace crimson
 // effects live behind the `crimson update` CLI; the TUI only reads a small
 // key=value cache written by `update --check`.
 
-pub const CRIMSON_VERSION: str = "0.3.0"
+pub const CRIMSON_VERSION: str = "0.3.1"
 const UPDATE_REPO_API: str = "https://api.github.com/repos/velumix/crimson/releases/latest"
 const UPDATE_CACHE: str = ".crimson/update.txt"
 

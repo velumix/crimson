@@ -1,0 +1,232 @@
+namespace crimson
+
+// Live model discovery over each provider's standard `/models` HTTP API.
+// CLI providers (Antigravity/OpenCode/…) are enumerated in cli/detect.blood.
+// Every fetch fails soft to an empty list so the picker never breaks offline.
+
+fn pm_env(base_env: Vec<ShellEnvVar>, key: str) -> str {
+    for e in base_env {
+        if e.key == key {
+            return e.value.clone()
+        }
+    }
+    ""
+}
+
+fn pm_http_get_json(url: str, bearer: str, x_api_key: str) -> Result<str, str> needs { http.Client } {
+    let req0 = http.ClientRequest.get(url)
+    let req = try {
+        req0.with_header("User-Agent", "crimson")?
+    } catch {
+        _ => return .Err("failed to set User-Agent")
+    }
+    if !bearer.is_empty() {
+        req = try {
+            req.with_bearer(bearer)?
+        } catch {
+            _ => return .Err("failed to set bearer")
+        }
+    }
+    if !x_api_key.is_empty() {
+        req = try {
+            req.with_header("x-api-key", x_api_key)?
+        } catch {
+            _ => return .Err("failed to set x-api-key")
+        }
+        req = try {
+            req.with_header("anthropic-version", "2023-06-01")?
+        } catch {
+            _ => return .Err("failed to set anthropic-version")
+        }
+    }
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        e => return .Err("provider models request failed: ${e.describe()}")
+    }
+    let (status, _headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    if status < 200 || status >= 300 {
+        return .Err("provider models endpoint returned HTTP $status")
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = try {
+            http.Client.read_body(mut handle, 16384u64)?
+        } catch {
+            _ => return .Err("provider models response body read failed")
+        }
+        if chunk.data.len() > 0 {
+            buf.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done { break }
+        if buf.len() > 8_000_000u64 { break }
+    }
+    .Ok(buf.to_str() ?? "")
+}
+
+/// Parses the OpenAI-compatible `{ "data": [ { "id": ... } ] }` shape.
+/// Anthropic's Models API uses the same `data[].id` envelope.
+pub fn pm_parse_openai_models(json: str, provider: str, base_url: str) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    let b = std.bytes.Bytes.new()
+    b.push_str(json)
+    let root = std.json.Cursor.new(b.view_of())
+    let arr = match try root.field("data") {
+        .Ok(c) => c,
+        .Err(_) => return out,
+    }
+    while (arr.next_elem() ?? .None) is .Some(m) {
+        let id = (m.str_or("id", "") ?? "").trim()
+        if id.is_empty() { continue }
+        out.push(ModelEntry {
+            id: id.clone(),
+            provider: provider.clone(),
+            base_url: base_url.clone(),
+        })
+    }
+    out
+}
+
+/// Parses Gemini's `{ "models": [ { "name": "models/<id>", "displayName": ... } ] }`.
+pub fn pm_parse_gemini_models(json: str, base_url: str) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    let b = std.bytes.Bytes.new()
+    b.push_str(json)
+    let root = std.json.Cursor.new(b.view_of())
+    let arr = match try root.field("models") {
+        .Ok(c) => c,
+        .Err(_) => return out,
+    }
+    while (arr.next_elem() ?? .None) is .Some(m) {
+        let name = (m.str_or("name", "") ?? "").trim()
+        if name.is_empty() { continue }
+        let id = if name.starts_with("models/") {
+            let v: view str = name[7u64..]
+            v.to_owned()
+        } else {
+            name.clone()
+        }
+        let display = (m.str_or("displayName", "") ?? "").trim()
+        out.push(ModelEntry {
+            id,
+            provider: "gemini",
+            base_url: base_url.clone(),
+            display,
+        })
+    }
+    out
+}
+
+fn pm_openai_compat(base_url: str, provider: str, key: str) -> Vec<ModelEntry> needs { http.Client } {
+    let url = "${base_url}/models"
+    let json = match pm_http_get_json(url, key, "") {
+        .Ok(s) => s,
+        .Err(_) => return [],
+    }
+    pm_parse_openai_models(json, provider, base_url)
+}
+
+fn pm_anthropic(key: str) -> Vec<ModelEntry> needs { http.Client } {
+    let base = "https://api.anthropic.com/v1"
+    let json = match pm_http_get_json("${base}/models", "", key) {
+        .Ok(s) => s,
+        .Err(_) => return [],
+    }
+    pm_parse_openai_models(json, "anthropic", base)
+}
+
+fn pm_gemini(key: str) -> Vec<ModelEntry> needs { http.Client } {
+    let base = "https://generativelanguage.googleapis.com/v1beta"
+    let url = "${base}/models?key=${key}"
+    let json = match pm_http_get_json(url, "", "") {
+        .Ok(s) => s,
+        .Err(_) => return [],
+    }
+    pm_parse_gemini_models(json, base)
+}
+
+/// Discovers live models from local OpenAI-compatible servers (no key) and any
+/// cloud provider whose API key is present in the snapshotted shell environment.
+pub fn discover_http_models(base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { http.Client } {
+    let all: Vec<ModelEntry> = []
+
+    // Local inference servers — unauthenticated, fail fast when not running.
+    for m in pm_openai_compat("http://localhost:11434/v1", "ollama", "") {
+        all.push(m.clone())
+    }
+    for m in pm_openai_compat("http://localhost:1234/v1", "lmstudio", "") {
+        all.push(m.clone())
+    }
+    for m in pm_openai_compat("http://localhost:8080/v1", "llamacpp", "") {
+        all.push(m.clone())
+    }
+
+    // Keyed OpenAI-compatible cloud providers.
+    let openai_key = pm_env(base_env, "OPENAI_API_KEY")
+    if !openai_key.is_empty() {
+        for m in pm_openai_compat("https://api.openai.com/v1", "openai", openai_key) {
+            all.push(m.clone())
+        }
+    }
+    let groq_key = pm_env(base_env, "GROQ_API_KEY")
+    if !groq_key.is_empty() {
+        for m in pm_openai_compat("https://api.groq.com/openai/v1", "groq", groq_key) {
+            all.push(m.clone())
+        }
+    }
+    let xai_key = pm_env(base_env, "XAI_API_KEY")
+    if !xai_key.is_empty() {
+        for m in pm_openai_compat("https://api.x.ai/v1", "xai", xai_key) {
+            all.push(m.clone())
+        }
+    }
+    let or_key = pm_env(base_env, "OPENROUTER_API_KEY")
+    if !or_key.is_empty() {
+        for m in pm_openai_compat("https://openrouter.ai/api/v1", "openrouter", or_key) {
+            all.push(m.clone())
+        }
+    }
+
+    // Native-protocol providers.
+    let anthropic_key = pm_env(base_env, "ANTHROPIC_API_KEY")
+    if !anthropic_key.is_empty() {
+        for m in pm_anthropic(anthropic_key) {
+            all.push(m.clone())
+        }
+    }
+    let gemini_key = pm_env(base_env, "GEMINI_API_KEY")
+    if gemini_key.is_empty() {
+        let g2 = pm_env(base_env, "GOOGLE_API_KEY")
+        if !g2.is_empty() {
+            for m in pm_gemini(g2) {
+                all.push(m.clone())
+            }
+        }
+    } else {
+        for m in pm_gemini(gemini_key) {
+            all.push(m.clone())
+        }
+    }
+
+    all
+}
+
+test "provider model json parsers" {
+    let oa = r#"{"object":"list","data":[{"id":"gpt-5.4"},{"id":"gpt-4o-mini"}]}"#
+    let oa_entries = pm_parse_openai_models(oa, "openai", "https://api.openai.com/v1")
+    assert oa_entries.len() == 2
+    assert oa_entries[0].id == "gpt-5.4"
+    assert oa_entries[0].provider == "openai"
+
+    let ant = r#"{"data":[{"id":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5"}]}"#
+    let ant_entries = pm_parse_openai_models(ant, "anthropic", "https://api.anthropic.com/v1")
+    assert ant_entries.len() == 1
+    assert ant_entries[0].id == "claude-sonnet-5-5"
+
+    let gem = r#"{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro"}]}"#
+    let gem_entries = pm_parse_gemini_models(gem, "https://generativelanguage.googleapis.com/v1beta")
+    assert gem_entries.len() == 1
+    assert gem_entries[0].id == "gemini-2.5-pro"
+    assert gem_entries[0].display == "Gemini 2.5 Pro"
+}
