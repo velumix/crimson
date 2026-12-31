@@ -47,7 +47,7 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
         workspace: "repo",
         prompt: "audit",
     })
-    assert codex_args == .Ok(["codex", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral", "-s", "read-only", "-C", "repo", "audit"])
+    assert codex_args == .Ok(["chatgpt", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral", "-s", "read-only", "-C", "repo", "audit"])
 
     assert strip_ansi_escapes("\x1b[32mOK\x1b[0m\r\n") == "OK\n"
 

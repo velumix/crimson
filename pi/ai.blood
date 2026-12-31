@@ -75,6 +75,8 @@ pub struct ModelEntry {
     pub output_per_mtok_cents: u64 = 0
     pub reasoning: bool = false
     pub alias: str = ""
+    /// Optional human-friendly label from a provider's model-list command/API.
+    pub display: str = ""
 }
 
 /// Bundled unified model catalog covering Anthropic, OpenAI, Gemini, OpenRouter, xAI, Groq, local GGUF/Ollama, and CLIs.
@@ -226,7 +228,7 @@ pub fn format_cost_micro_usd(micro_usd: u64) -> str {
 pub fn format_model_catalog(catalog: Vec<ModelEntry>, filter: str) -> str {
     let q = std.text.ascii_lower_str(filter.trim())
     let out = std.bytes.Bytes.new()
-    out.push_str("Crimson Unified Model Catalog (Pi-AI style — switch with `/model <id|@alias>`):\n")
+    out.push_str("Crimson Unified Model Catalog — switch with `/model <id|@alias>`:\n")
     let shown: u64 = 0
     for m in catalog {
         let hay = std.text.ascii_lower_str("${m.provider} ${m.id} ${m.alias}")

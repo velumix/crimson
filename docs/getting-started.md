@@ -1,6 +1,6 @@
 # Getting Started with Crimson `v0.3.0`
 
-Crimson is a **Blood-native** standalone GPU desktop terminal, AI coding agent, Pi-core harness, universal Blood Code Mode runtime, and PowerShell-replacing shell (`crsh`) — application logic is written in Blood (a small Win32 C/FFI layer provides window/tray chrome), compiled to native executables with zero garbage collector and zero Node/Python/PowerShell runtime dependencies.
+Crimson is a **Blood-native** standalone GPU desktop terminal, AI coding agent, the Crimson agent harness, universal Blood Code Mode runtime, and PowerShell-replacing shell (`crsh`) — application logic is written in Blood (a small Win32 C/FFI layer provides window/tray chrome), compiled to native executables with zero garbage collector and zero Node/Python/PowerShell runtime dependencies.
 
 ## Prerequisites
 

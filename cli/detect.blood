@@ -88,13 +88,13 @@ pub fn cli_display_name(cli_id: str) -> str {
     } else if cli_id == "muse" {
         "Muse"
     } else if cli_id == "chatgpt" {
-        "ChatGPT (Codex)"
+        "ChatGPT"
     } else {
         cli_id.clone()
     }
 }
 
-/// Executable command name for a canonical CLI ID.
+/// Primary executable command name for a canonical CLI ID.
 pub fn cli_binary_name(cli_id: str) -> str {
     if cli_id == "opencode" {
         "opencode"
@@ -103,10 +103,34 @@ pub fn cli_binary_name(cli_id: str) -> str {
     } else if cli_id == "muse" {
         "muse"
     } else if cli_id == "chatgpt" {
-        "codex"
+        // The CLI was renamed from `codex` to `chatgpt`; `cli_binary_candidates`
+        // still falls back to the legacy `codex` binary for older installs.
+        "chatgpt"
     } else {
         cli_id.clone()
     }
+}
+
+/// Executable names to probe for a CLI ID, newest/canonical name first.
+pub fn cli_binary_candidates(cli_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cli_id == "chatgpt" {
+        out.push("chatgpt")
+        out.push("codex")
+    } else {
+        out.push(cli_binary_name(cli_id))
+    }
+    out
+}
+
+/// Resolves the first installed executable among a CLI ID's candidate names.
+pub fn resolve_cli_for_id(cli_id: str, base_env: Vec<ShellEnvVar>) -> Option<str> needs { std.sys.Fs } {
+    for name in cli_binary_candidates(cli_id) {
+        if resolve_cli_binary(name, base_env) is .Some(path) {
+            return .Some(path)
+        }
+    }
+    .None
 }
 
 /// Resolves an installed CLI executable via snapshotted `PATH` (`base_env`, worker-safe).
@@ -163,10 +187,10 @@ pub fn detect_installed_clis(base_env: Vec<ShellEnvVar>) -> Vec<CliBackendInfo> 
         CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", role_hint: "Step 1 primary setup & coding agent" },
         CliBackendInfo { id: "antigravity", label: "Antigravity (agy)", binary: "agy", role_hint: "Google Antigravity agent CLI" },
         CliBackendInfo { id: "muse", label: "Muse", binary: "muse", role_hint: "Meta Muse coding agent CLI" },
-        CliBackendInfo { id: "chatgpt", label: "ChatGPT (Codex)", binary: "codex", role_hint: "OpenAI Codex / ChatGPT CLI" },
+        CliBackendInfo { id: "chatgpt", label: "ChatGPT", binary: "chatgpt", role_hint: "OpenAI ChatGPT CLI (legacy codex)" },
     ]
     for i in 0..out.len() {
-        if resolve_cli_binary(out[i].binary, base_env) is .Some(resolved) {
+        if resolve_cli_for_id(out[i].id, base_env) is .Some(resolved) {
             out[i].resolved_path = resolved
             out[i].installed = true
         }
@@ -312,8 +336,8 @@ pub fn build_cli_argv(spec: CliRunSpec) -> Result<Vec<str>, str> {
         return .Ok(args)
     }
 
-    // ChatGPT / OpenAI Codex CLI
-    let args: Vec<str> = ["codex", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral"]
+    // ChatGPT CLI (the renamed OpenAI Codex CLI; non-interactive interface stays `exec`).
+    let args: Vec<str> = ["chatgpt", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral"]
     args.push("-s")
     args.push(match spec.mode {
         .Plan => "read-only"
@@ -339,8 +363,8 @@ priv fn build_resolved_cli_command(
     timeout_ns: u64,
 ) -> Result<std.sys.Command, str> needs { std.sys.Fs } {
     let binary = cli_binary_name(cli_id)
-    let .Some(resolved) = resolve_cli_binary(binary, base_env) else {
-        return .Err("CLI '${cli_display_name(cli_id)}' ('$binary') was not found on PATH. Run /setup or `crimson cli list` to inspect available CLIs.")
+    let .Some(resolved) = resolve_cli_for_id(cli_id, base_env) else {
+        return .Err("CLI '${cli_display_name(cli_id)}' ('$binary', with legacy 'codex' fallback) was not found on PATH. Run /setup or `crimson cli list` to inspect available CLIs.")
     }
     let sh = ShellState.new_host(workspace)
     sh.base_env = base_env.clone()
@@ -407,6 +431,70 @@ pub fn list_opencode_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<M
         })
     }
     out
+}
+
+/// Parses `agy models` text: rows are `model-id<TAB>Friendly Name`; status
+/// lines such as "Fetching available models..." have no tab and are skipped.
+pub fn parse_agy_models_text(raw: str) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    let seen: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let tab = match try t.find("\t") {
+            .Ok(p) => p,
+            .Err(_) => u64.MAX,
+        }
+        if tab == u64.MAX { continue }
+        let id = t[0u64..tab].trim()
+        if id.is_empty() || seen.contains(id.clone()) { continue }
+        let rest: view str = t[(tab + 1u64)..]
+        let display = rest.trim()
+        seen.push(id.clone())
+        out.push(ModelEntry {
+            id: id.clone(),
+            provider: "antigravity",
+            base_url: "cli://agy",
+            display,
+        })
+    }
+    out
+}
+
+/// Lists models from the Antigravity CLI (`agy models`).
+pub fn list_agy_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = match build_resolved_cli_command("agy", ["agy", "models"], workspace, base_env, 25_000_000_000u64) {
+        .Ok(c) => c,
+        .Err(_) => return [],
+    }
+    let raw = match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => strip_ansi_escapes("${r.stdout}\n${r.stderr}"),
+        .Err(_) => return [],
+    }
+    parse_agy_models_text(raw)
+}
+
+/// Every locally-installed CLI model catalog the picker can enumerate.
+/// Order matters: the active Antigravity backend first, then OpenCode.
+pub fn discover_cli_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process } {
+    let all: Vec<ModelEntry> = []
+    for m in list_agy_models(workspace, base_env) {
+        all.push(m.clone())
+    }
+    for m in list_opencode_models(workspace, base_env) {
+        all.push(m.clone())
+    }
+    all
+}
+
+test "agy models output parses tab separated id and display name" {
+    let sample = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+    let entries = parse_agy_models_text(sample)
+    assert entries.len() == 2
+    assert entries[0].id == "gemini-4-neon-high"
+    assert entries[0].provider == "antigravity"
+    assert entries[0].display == "Gemini Neon (High)"
+    assert entries[1].id == "claude-opus-5-5-high"
 }
 
 priv fn quick_probe_cli_stdout(

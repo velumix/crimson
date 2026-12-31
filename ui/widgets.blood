@@ -194,7 +194,7 @@ priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: ThemePalette, ti
         v.row(tui.Box { gap: 2, width: .Fill, height: .Fixed(1), align: .Center }) { mut v =>
             v.text("◆", .{ foreground: fx_pack(fx_gem_color(tick)), bold: true })
             fx_wicked_title(mut v, "C R I M S O N  v0.3", tick, pal.bg)
-            v.text("(Pi Core in Pure Blood)", .{ foreground: pal.muted })
+            v.text("(Crimson Harness in Pure Blood)", .{ foreground: pal.muted })
         }
         v.text("100% Pure-Blood Agent Harness  •  Multi-CLI  •  Anthropic/OpenAI/Gemini  •  BM25 Blood Code Mode", .{ foreground: pal.muted })
         v.row(tui.Box { width: .Fill, justify: .Center }) { mut v =>
@@ -334,7 +334,7 @@ priv fn draw_onboarding_modal(s: AppState, mut v: tui.View<AppMsg>, pal: ThemePa
                 ("1", "opencode", "OpenCode (opencode) — Primary setup & coding agent"),
                 ("2", "antigravity", "Antigravity (agy) — Google Antigravity agent CLI"),
                 ("3", "muse", "Muse (muse) — Meta Muse coding agent CLI"),
-                ("4", "chatgpt", "ChatGPT (codex) — OpenAI Codex CLI"),
+                ("4", "chatgpt", "ChatGPT — OpenAI ChatGPT CLI"),
             ]
             for idx in 0..items.len() {
                 let (key_lbl, cid, desc) = items[idx]

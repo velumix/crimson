@@ -12,7 +12,7 @@ priv fn default_palette_entries() -> Vec<PaletteEntry> {
         PaletteEntry { label: "Use CLI: OpenCode (Step 1 primary)", hint: "/cli opencode", msg: .SelectCliBackend { preset: "opencode" } },
         PaletteEntry { label: "Use CLI: Antigravity (agy)", hint: "/cli antigravity", msg: .SelectCliBackend { preset: "antigravity" } },
         PaletteEntry { label: "Use CLI: Muse", hint: "/cli muse", msg: .SelectCliBackend { preset: "muse" } },
-        PaletteEntry { label: "Use CLI: ChatGPT (Codex)", hint: "/cli chatgpt", msg: .SelectCliBackend { preset: "chatgpt" } },
+        PaletteEntry { label: "Use CLI: ChatGPT", hint: "/cli chatgpt", msg: .SelectCliBackend { preset: "chatgpt" } },
         PaletteEntry { label: "Session Branch Tree (switch branch)", hint: "/tree", msg: .ShowTree },
         PaletteEntry { label: "Fork Active Branch into New Session", hint: "/fork", msg: .ForkSession { entry_id: 0 } },
         PaletteEntry { label: "Choose model… (clickable OpenCode + catalog)", hint: "/model", msg: .OpenModelPicker },

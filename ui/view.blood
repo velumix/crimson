@@ -399,13 +399,13 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock 
             let sel = if s.model_selected < total { s.model_selected } else { 0u64 }
             let win_start = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
             let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
-            tui.kit.modal(mut v, "model_picker", "Select Model — click a row, or ↑/↓ + Enter (Esc closes)", tui.Overlay {
+            tui.kit.modal(mut v, "model_picker", "Models — every provider · click a row or ↑/↓ + Enter · Esc", tui.Overlay {
                 background: pal.card,
                 border: .Rounded,
                 border_color: pal.crimson,
                 padding: .all(1),
                 gap: 1,
-                width: .Fixed(80),
+                width: .Fixed(96),
                 anchor: .TopCenter,
                 offset_y: 2,
                 backdrop: true,
@@ -422,12 +422,12 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock 
                     is_placeholder: q_empty,
                 })
                 if s.models_loading {
-                    v.text("Querying `opencode models` for this workspace…", .{ foreground: pal.info })
+                    v.text("Discovering models from installed CLIs (Antigravity, OpenCode, …)…", .{ foreground: pal.info })
                 }
                 if total == 0 {
-                    v.text("No models match yet. Ensure OpenCode is installed (/cli list), or clear the filter.", .{ foreground: pal.muted, dim: true, wrap: true })
+                    v.text("No models match. Run /cli list to check providers, or clear the filter — try a provider (agy, opencode, chatgpt, muse) or a model name.", .{ foreground: pal.muted, dim: true, wrap: true })
                 } else {
-                    v.text("${total} model(s)  •  live OpenCode list first, then built-in catalog", .{ foreground: pal.muted, dim: true })
+                    v.text("${total} model(s)  •  installed-CLI catalogs first, then built-in  •  type a provider or model to filter", .{ foreground: pal.muted, dim: true })
                     for vi in win_start..win_end {
                         let e = rows[vi]
                         let is_sel = vi == sel
@@ -436,7 +436,9 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock 
                         let same_prov = provider_label(s.cfg.provider) == e.provider || (!e.base_url.is_empty() && e.base_url == s.cfg.base_url)
                         let is_cur = row_key == current_key || (s.cfg.model == e.id && same_prov)
                         let mark = if is_cur { "●" } else if is_sel { "▸" } else { " " }
-                        let label = "${mark}  ${e.provider}/${e.id}"
+                        let disp = if !e.display.is_empty() { "  ${e.display}" } else { "" }
+                        let think = if e.reasoning { "  ✦" } else { "" }
+                        let label = "${mark}  ${e.provider}/${e.id}${disp}${think}"
                         v.indexed(vi) { mut v =>
                             v.button("model_row", label, .SelectModelEntry {
                                 provider: e.provider.clone(),

@@ -84,7 +84,7 @@ pub fn submit_prompt(
                     .Ok(target) => {
                         try {
                             std.sys.write_text(target, jsonl)?
-                            s.notice = "Exported Pi v3 JSONL tree to $path"
+                            s.notice = "Exported session JSONL tree to $path"
                         } catch {
                             std.sys.IoError { path: p, kind } => s.notice = "JSONL export failed ('$p'): $kind"
                         }
