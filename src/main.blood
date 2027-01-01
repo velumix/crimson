@@ -212,7 +212,7 @@ pub fn main() -> u8 {
         let cfg = load_config_from_env()
         let raw_args = std.os.args()
         let action = apply_cli_args(mut cfg, raw_args)
-        if !(action is .RunDesktop) && !(action is .RunShellDesktop) {
+        if !(action is .RunGui) && !(action is .RunDesktop) && !(action is .RunShellDesktop) {
             let _ = WinChrome.attach_console(0u32)
         }
         match action {
@@ -221,11 +221,17 @@ pub fn main() -> u8 {
                 return 0u8
             }
             .ShowVersion => {
-                print_out("crimson ${CRIMSON_VERSION} (Blood-native Crimson agent harness + native GPU terminal + crsh + ranked Blood Code Mode)\n")
+                print_out("crimson ${CRIMSON_VERSION} (Blood-native GPU coding studio + Crimson agent harness + crsh + ranked Blood Code Mode)\n")
                 return 0u8
             }
+            .RunGui => {
+                return run_crimson_gui(cfg)
+            }
+            .GuiScreenshot { path, scene, frames } => {
+                return run_crimson_gui_screenshot(cfg, path, scene, frames)
+            }
             .RunDesktop => {
-                return run_crimson_gui(cfg, raw_args)
+                return run_crimson_desktop(cfg.workspace, raw_args, false)
             }
             .RunShellDesktop => {
                 return run_crimson_desktop(cfg.workspace, [], true)

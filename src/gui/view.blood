@@ -1,0 +1,745 @@
+namespace crimson
+
+priv fn draw_gui_horizon_bar(s: GuiState, mut v: ui.View<GuiMsg>, fallback_div: ui.StyleId) {
+    let active_signal = s.app.streaming || s.stream_energy > 0.04 || s.accent_flash > 0.02
+    if !s.shader_ready || s.fx == .Off || !active_signal {
+        v.rect("bar_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: fallback_div })
+        return
+    }
+    let w = if s.win_w > 1.0 { s.win_w } else { 1.0 }
+    let h: f32 = 1.0
+    let (ca, cb, cc) = gui_pack_shader_params(s)
+    v.canvas_static("bar_fx", ui.Size { w, h }) { mut canvas =>
+        canvas.tri(
+            ui.canvas.Pt.new(0.0, 0.0),
+            ui.canvas.Pt.new(w, 0.0),
+            ui.canvas.Pt.new(0.0, h),
+            ca, cb, cc,
+            SHADER_TAG_HORIZON,
+        )
+    }
+}
+
+priv fn draw_gui_boot_overlay(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let fade = if s.boot_fade < 0.0 { 0.0 } else if s.boot_fade > 1.0 { 1.0 } else { s.boot_fade }
+    let prog = if s.boot_progress < 0.0 { 0.0 } else if s.boot_progress > 1.0 { 1.0 } else { s.boot_progress }
+    let splash_st = v.style(ui.Style {
+        bg: .Some(c.bg.with_alpha(fade)),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(c.muted.with_alpha(fade * 0.85)),
+        font: ui.Font.aligned(11.2, ui.FACE_MONO, .Center),
+    })
+
+    v.col("boot_splash", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .Center,
+        align: .Center,
+        gap: 14.0,
+        style: splash_st,
+    }) { mut v =>
+        if s.shader_ready && s.fx != .Off {
+            let art_w: f32 = 290.0
+            let art_h: f32 = 126.0
+            let (ca0, cb0, cc) = gui_pack_shader_params(s)
+            // Uniform slots: ca.b = boot_progress, cb.r = boot_fade
+            let ca = ui.Color { r: ca0.r, g: ca0.g, b: prog, a: ca0.a }
+            let cb = ui.Color { r: fade, g: cb0.g, b: cb0.b, a: cb0.a }
+            v.canvas_static("boot_art", ui.Size { w: art_w, h: art_h }) { mut canvas =>
+                canvas.tri(
+                    ui.canvas.Pt.new(0.0, 0.0),
+                    ui.canvas.Pt.new(art_w, 0.0),
+                    ui.canvas.Pt.new(0.0, art_h),
+                    ca, cb, cc,
+                    SHADER_TAG_DOT_BOOT,
+                )
+            }
+        } else {
+            // Instant first-frame fallback while D3D12 compiles HLSL (or headless FakeShell)
+            let fallback_title_st = v.style(ui.Style {
+                color: .Some(c.text.with_alpha(fade)),
+                font: ui.Font.aligned(16.0, ui.FACE_BOLD, .Center),
+            })
+            let track_st = v.style(ui.Style {
+                bg: .Some(c.border_soft.with_alpha(fade)),
+                radius: 2.0,
+                corners: .Capsule,
+                clip_children: true,
+            })
+            let fill_st = v.style(ui.Style {
+                bg: .Some(c.accent.with_alpha(fade)),
+                radius: 2.0,
+                corners: .Capsule,
+            })
+            if !s.logo_img.is_none() {
+                v.image("boot_logo", ui.Size { w: 42.0, h: 42.0 }, s.logo_img)
+            }
+            v.text("boot_brand", "CRIMSON", fallback_title_st)
+            let fill_w = std.num.max(8.0f32, 152.0 * prog)
+            v.row("boot_track", ui.Box { w: .Fixed { pt: 152.0 }, h: .Fixed { pt: 2.5 }, style: track_st }) { mut v =>
+                v.rect("boot_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+            }
+        }
+
+        if !s.boot_label.is_empty() {
+            v.text("boot_lbl", s.boot_label, lbl_st)
+        }
+    }
+}
+
+/// Top-level declarative native GPU render function for Crimson's Agent-first Studio GUI.
+pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let c = gui_colors_from_palette(s.app.palette)
+    let root_st = v.style(ui.Style { bg: .Some(c.bg) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c.bar),
+        pad: ui.Insets { left: 10.0, top: 0.0, right: if s.native_chrome { 0.0 } else { 10.0 }, bottom: 0.0 },
+    })
+    let div_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+    let brand_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: ui.Font.sized(12.2, ui.FACE_MEDIUM),
+    })
+    let branch_pill_st = v.style(ui.Style {
+        bg: .Some(c.purple_soft),
+        border: .Some(c.purple.with_alpha(0.35)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(8.0, 2.5),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let branch_txt_st = v.style(ui.Style {
+        color: .Some(c.purple),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let icon_btn_st = v.style(ui.Style {
+        bg: .Some(c.bar),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(7.0, 4.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text),
+        font: ui.Font.sized(11.3, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let chip_active_st = v.style(ui.Style {
+        bg: .Some(c.accent_soft),
+        hover_bg: .Some(c.pressed),
+        border: .Some(c.accent.with_alpha(0.6)),
+        border_w: 1.0,
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(11.3, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let mode_st = match s.app.cfg.mode {
+        .Build => v.style(ui.Style {
+            bg: .Some(c.accent_soft),
+            hover_bg: .Some(c.pressed),
+            border: .Some(c.accent.with_alpha(0.55)),
+            border_w: 1.0,
+            color: .Some(c.accent_hi),
+            font: ui.Font.sized(10.8, ui.FACE_BOLD),
+            pad: ui.Insets.xy(8.0, 4.0),
+            radius: 6.0,
+            corners: .Squircle,
+        })
+        .Plan => v.style(ui.Style {
+            bg: .Some(c.warn_soft),
+            hover_bg: .Some(c.hover),
+            border: .Some(c.warn.with_alpha(0.55)),
+            border_w: 1.0,
+            color: .Some(c.warn),
+            font: ui.Font.sized(10.8, ui.FACE_BOLD),
+            pad: ui.Insets.xy(8.0, 4.0),
+            radius: 6.0,
+            corners: .Squircle,
+        })
+    }
+    let appr_st = if s.app.cfg.auto_approve {
+        v.style(ui.Style {
+            bg: .Some(c.ok_soft),
+            hover_bg: .Some(c.hover),
+            border: .Some(c.ok.with_alpha(0.45)),
+            border_w: 1.0,
+            color: .Some(c.ok),
+            font: ui.Font.sized(10.8, ui.FACE_BOLD),
+            pad: ui.Insets.xy(8.0, 4.0),
+            radius: 6.0,
+            corners: .Squircle,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(c.warn_soft),
+            hover_bg: .Some(c.hover),
+            border: .Some(c.orange.with_alpha(0.55)),
+            border_w: 1.0,
+            color: .Some(c.orange),
+            font: ui.Font.sized(10.8, ui.FACE_BOLD),
+            pad: ui.Insets.xy(8.0, 4.0),
+            radius: 6.0,
+            corners: .Squircle,
+        })
+    }
+    let code_st = v.style(ui.Style {
+        bg: .Some(if s.app.cfg.code_mode { c.purple_soft } else { c.card }),
+        hover_bg: .Some(c.hover),
+        border: .Some(if s.app.cfg.code_mode { c.purple.with_alpha(0.45) } else { c.border_soft }),
+        border_w: 1.0,
+        color: .Some(if s.app.cfg.code_mode { c.purple } else { c.muted }),
+        font: ui.Font.sized(10.8, ui.FACE_BOLD),
+        pad: ui.Insets.xy(8.0, 4.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let win_btn_st = v.style(ui.Style {
+        bg: .Some(c.bar),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.border_soft),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(15.0, 10.0),
+        radius: 0.0,
+    })
+    let win_close_st = v.style(ui.Style {
+        bg: .Some(c.bar),
+        hover_bg: .Some(c.accent),
+        pressed_bg: .Some(c.accent_hi),
+        color: .Some(c.text),
+        hover_color: .Some(c.on_accent),
+        font: ui.Font.sized(14.5, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(16.0, 9.0),
+        radius: 0.0,
+    })
+    let status_bar_st = v.style(ui.Style {
+        bg: .Some(c.bar),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let status_btn_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(10.8, ui.FACE_MONO),
+        pad: ui.Insets.xy(7.0, 2.0),
+        radius: 4.0,
+        corners: .Squircle,
+    })
+    let status_muted_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+
+    let bar_h = GUI_TITLE_BAR_H - 1.0
+    let side_t = if s.win_w < 860.0 {
+        0.0
+    } else if s.fx == .Motion {
+        if s.sidebar_anim < 0.02 { 0.0 } else if s.sidebar_anim > 1.0 { 1.0 } else { s.sidebar_anim }
+    } else if s.app.show_sidebar {
+        1.0
+    } else {
+        0.0
+    }
+    let show_side = side_t > 0.0
+    let side_w_pt = GUI_SIDEBAR_W * side_t
+    let term_t = if s.fx == .Motion {
+        if s.term_anim < 0.02 { 0.0 } else if s.term_anim > 1.0 { 1.0 } else { s.term_anim }
+    } else if s.show_terminal {
+        1.0
+    } else {
+        0.0
+    }
+    let show_term_now = term_t > 0.0
+
+    v.stack("gui_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("gui_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+            // 1. Unified Native Frameless Titlebar (42 pt)
+            v.row("title_bar", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: bar_h },
+                justify: .SpaceBetween,
+                align: .Center,
+                gap: 8.0,
+                style: bar_st,
+            }) { mut v =>
+                // Left: Sidebar toggle + Logo + Wordmark + Active Session Title + Git Branch
+                v.row("tb_left", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("btn_sidebar", "◧", icon_btn_st, .ToggleSidebar)
+                    if !s.logo_img.is_none() {
+                        v.image("brand_logo", ui.Size { w: 22.0, h: 22.0 }, s.logo_img)
+                    }
+                    v.text("brand", "CRIMSON", brand_st)
+                    v.rect("bsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
+                    v.text("sess_title", gui_clip_str(s.app.active_title, 26u64), title_st)
+                    if !s.app.git_branch.is_empty() && s.win_w >= 960.0 {
+                        v.row("git_branch", ui.Box { w: .Hug, h: .Hug, style: branch_pill_st }) { mut v =>
+                            v.text("t", "git · ${gui_clip_str(s.app.git_branch, 18u64)}", branch_txt_st)
+                        }
+                    }
+                }
+
+                // Right: Model picker + Mode/Approval/Code pills + Terminal + Palette + Theme + Win controls
+                v.row("tb_right", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    let model_chip = "${gui_clip_str(gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model), 26u64)} ▾"
+                    v.button_styled("btn_model", model_chip, chip_st, .OpenModelPicker)
+                    v.button_styled("btn_mode", mode_label(s.app.cfg.mode), mode_st, .ToggleMode)
+                    if s.win_w >= 1120.0 {
+                        v.button_styled("btn_appr", approval_label(s.app.cfg.auto_approve), appr_st, .ToggleApproval)
+                        v.button_styled("btn_cm", code_mode_label(s.app.cfg.code_mode), code_st, .ToggleCodeMode)
+                    }
+                    v.button_styled(
+                        "btn_term",
+                        if s.show_terminal { "❯ Terminal ●" } else { "❯ Terminal" },
+                        if s.show_terminal { chip_active_st } else { chip_st },
+                        .ToggleTerminal,
+                    )
+                    v.button_styled("btn_pal", "⌘ Cmds", chip_st, .OpenPalette)
+                    if s.win_w >= 1040.0 {
+                        v.button_styled("btn_theme", "◐ ${s.app.cfg.theme_name}", chip_st, .CycleTheme)
+                    }
+                    if s.native_chrome {
+                        v.rect("wsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
+                        v.row("win_ctrls", ui.Box { w: .Hug, h: .Fill, gap: 0.0, align: .Center }) { mut v =>
+                            v.button_styled("win_min", "─", win_btn_st, .WinMinimize)
+                            v.button_styled("win_max", if s.win_maximized { "❐" } else { "□" }, win_btn_st, .WinToggleMaximize)
+                            v.button_styled("win_close", "×", win_close_st, .WinClose)
+                        }
+                    }
+                }
+            }
+
+            // 2. Reactive 2px GPU Plasma Horizon Bar
+            draw_gui_horizon_bar(s, mut v, div_st)
+
+            // 3. Workspace Body: Spring-Animated Sidebar + Agent/Terminal Workspace
+            v.row("gui_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                if show_side {
+                    draw_gui_sidebar(s, mut v, c, side_w_pt)
+                    v.rect("side_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                }
+
+                // Right Main Area: Agent Column + optional spring-animated Bottom or Right Terminal Drawer
+                if show_term_now && s.term_dock == .Right {
+                    v.row("main_split_h", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        v.col("agent_col", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                            draw_gui_transcript(s, mut v, c)
+                            draw_gui_composer(s, mut v, c)
+                        }
+                        v.rect("term_vdiv", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                        draw_gui_terminal_drawer(s, mut v, c)
+                    }
+                } else {
+                    v.col("agent_col", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        draw_gui_transcript(s, mut v, c)
+                        draw_gui_composer(s, mut v, c)
+                        if show_term_now {
+                            v.rect("term_hdiv", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            draw_gui_terminal_drawer(s, mut v, c)
+                        }
+                    }
+                }
+            }
+
+            // 4. Calm Minimal Status Bar (26 pt) — quiet when idle, subtle micro dot-matrix only when streaming
+            v.rect("foot_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            let idle_dot_st = v.style(ui.Style {
+                bg: .Some(c.ok.with_alpha(0.75)),
+                corners: .Circle,
+            })
+            v.row("status_bar", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: GUI_STATUS_BAR_H },
+                justify: .SpaceBetween,
+                align: .Center,
+                gap: 8.0,
+                style: status_bar_st,
+            }) { mut v =>
+                v.row("sb_left", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    if s.app.streaming && s.shader_ready && s.fx != .Off {
+                        draw_gui_dot_status(s, mut v, "sb_led", 24.0, 12.0, 0.92, c)
+                        v.text("st_act", s.app.status_activity, status_muted_st)
+                    } else {
+                        v.rect("st_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: idle_dot_st })
+                        v.text("st_act", if s.app.streaming { s.app.status_activity } else { "ready" }, status_muted_st)
+                    }
+                    v.text("st_sep", "·", status_muted_st)
+                    let cost_s = if s.app.session_cost_micro_usd > 0u64 {
+                        " · ${format_cost_micro_usd(s.app.session_cost_micro_usd)}"
+                    } else {
+                        ""
+                    }
+                    v.text("st_msgs", "${s.app.messages.len()} msgs · ${format_tokens(s.app.session_tokens)}${cost_s}", status_muted_st)
+                }
+                v.row("sb_right", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("sb_think", if s.app.cfg.show_thinking { "Think: ON" } else { "Think: OFF" }, status_btn_st, .ToggleThinking)
+                    v.button_styled("sb_tools", if s.app.cfg.expand_tools { "Diffs: Full" } else { "Diffs: Compact" }, status_btn_st, .ToggleExpandTools)
+                    if s.shader_ready {
+                        let fx_lbl = match s.fx {
+                            .Motion => "FX: Motion"
+                            .Still => "FX: Still"
+                            .Off => "FX: Off"
+                        }
+                        v.button_styled("sb_fx", fx_lbl, status_btn_st, .CycleFx)
+                    }
+                }
+            }
+        }
+
+        // 5. Native GPU Modal Overlays (above everything, including terminal drawer)
+        if gui_has_modal(s) {
+            draw_gui_modals(s, mut v, c)
+        }
+
+        // 6. Subtle Startup Dot-Matrix Boot Loader (dissolves smoothly into ready workspace)
+        if s.boot_fade > 0.004 {
+            draw_gui_boot_overlay(s, mut v, c)
+        }
+    }
+}
+
+/// Pure UI message reducer for Crimson's native GPU GUI.
+/// Side-effecting backend/DB/PTY/clipboard actions are enqueued onto `s.pending_*` and executed
+/// immediately after `route_event_with` in `run_crimson_gui`, keeping `on_gui_msg` 100% pure
+/// and deterministically testable with `ui.FakeShell`.
+pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    match msg {
+        .WinMinimize => { s.pending_win_action = 1u8 }
+        .WinToggleMaximize => { s.pending_win_action = 2u8 }
+        .WinClose => { s.pending_win_action = 3u8 }
+        .CycleFx => {
+            if s.shader_ready {
+                s.fx = match s.fx {
+                    .Motion => .Still
+                    .Still => .Off
+                    .Off => .Motion
+                }
+                if s.fx == .Motion { s.accent_flash = 0.35 }
+                s.chrome_dirty = true
+            }
+        }
+        .FocusComposer => {
+            s.focus_target = .Composer
+            s.chrome_dirty = true
+        }
+        .FocusTerminal => {
+            if s.show_terminal {
+                s.focus_target = .Terminal
+                s.chrome_dirty = true
+            }
+        }
+        .ToggleSidebar => {
+            s.app.show_sidebar = !s.app.show_sidebar
+            if s.show_terminal {
+                s.pending_term_actions.push(.ResizeAll)
+            }
+            s.chrome_dirty = true
+        }
+        .SetSidebarFilter { query } => {
+            s.sidebar_filter = query
+        }
+        .NewSession => {
+            s.toggled_tool_cards = []
+            s.toggled_tool_items = []
+            s.toggled_think_cards = []
+            s.toggled_sys_cards = []
+            s.need_scroll_bottom = true
+            s.accent_flash = 0.35
+            s.pending_app_msgs.push(.NewSession)
+            s.focus_target = .Composer
+        }
+        .SelectSession { id } => {
+            s.toggled_tool_cards = []
+            s.toggled_tool_items = []
+            s.toggled_think_cards = []
+            s.toggled_sys_cards = []
+            s.need_scroll_bottom = true
+            s.accent_flash = 0.35
+            s.pending_app_msgs.push(.SelectSession { id })
+            s.focus_target = .Composer
+        }
+        .DeleteActiveSession => {
+            s.toggled_tool_cards = []
+            s.toggled_tool_items = []
+            s.toggled_think_cards = []
+            s.toggled_sys_cards = []
+            s.pending_app_msgs.push(.DeleteActiveSession)
+        }
+        .ToggleMode => { s.pending_app_msgs.push(.ToggleMode) }
+        .ToggleApproval => { s.pending_app_msgs.push(.ToggleApproval) }
+        .ToggleCodeMode => { s.pending_app_msgs.push(.ToggleCodeMode) }
+        .ToggleShellEngine => { s.pending_app_msgs.push(.ToggleShellEngine) }
+        .CycleTheme => {
+            s.accent_flash = 0.7
+            s.pending_app_msgs.push(.CycleTheme)
+        }
+        .CycleThinking => { s.pending_app_msgs.push(.CycleThinking) }
+        .ToggleThinking => { s.pending_app_msgs.push(.ToggleThinking) }
+        .ToggleExpandTools => { s.pending_app_msgs.push(.ToggleExpandTools) }
+        .ReloadHarness => { s.pending_app_msgs.push(.ReloadHarness) }
+        .ExportSession => { s.pending_app_msgs.push(.ExportSession) }
+        .SaveConfig => { s.pending_app_msgs.push(.SaveConfig) }
+        .ClearChat => {
+            s.toggled_tool_cards = []
+            s.toggled_tool_items = []
+            s.toggled_think_cards = []
+            s.toggled_sys_cards = []
+            s.pending_app_msgs.push(.ClearChat)
+        }
+        .CompactSession => { s.pending_app_msgs.push(.CompactSession) }
+        .OpenSetupWizard => { s.pending_app_msgs.push(.OpenSetupWizard) }
+        .CloseSetupWizard => { s.pending_app_msgs.push(.CloseSetupWizard) }
+        .SetupSelectStep { step } => { s.pending_app_msgs.push(.SetupSelectStep { step }) }
+        .StartOpenCodeSetup { with_ai } => { s.pending_app_msgs.push(.StartOpenCodeSetup { with_ai }) }
+        .SelectCliBackend { preset } => { s.pending_app_msgs.push(.SelectCliBackend { preset }) }
+
+        .OpenModelPicker => {
+            s.app.show_onboarding = false
+            s.pending_app_msgs.push(.OpenModelPicker)
+            cmds.focus(ui.key("gui_stack").child("modal_models").child("card").child("model_filter"))
+        }
+        .CloseModelPicker => {
+            s.app.show_model_picker = false
+            s.pending_app_msgs.push(.CloseModelPicker)
+        }
+        .SetModelQuery { query } => {
+            s.app.model_query = query
+            s.app.model_selected = 0
+        }
+        .ModelMove { delta } => {
+            let rows = model_picker_filtered(s.app.opencode_models, s.app.model_catalog, s.app.model_query)
+            if !rows.is_empty() {
+                if delta < 0i64 && s.app.model_selected > 0u64 {
+                    s.app.model_selected -= 1u64
+                } else if delta > 0i64 && s.app.model_selected + 1u64 < rows.len() {
+                    s.app.model_selected += 1u64
+                }
+            }
+        }
+        .ModelConfirm => {
+            let rows = model_picker_filtered(s.app.opencode_models, s.app.model_catalog, s.app.model_query)
+            if s.app.model_selected < rows.len() {
+                let chosen = rows[s.app.model_selected]
+                s.app.show_model_picker = false
+                s.pending_app_msgs.push(.SelectModelEntry {
+                    provider: chosen.provider.clone(),
+                    model: chosen.id.clone(),
+                    base_url: chosen.base_url.clone(),
+                })
+            }
+        }
+        .SelectModelEntry { provider, model, base_url } => {
+            s.app.show_model_picker = false
+            s.pending_app_msgs.push(.SelectModelEntry { provider, model, base_url })
+        }
+
+        .OpenPalette => {
+            s.app.show_onboarding = false
+            s.pending_app_msgs.push(.OpenPalette)
+            cmds.focus(ui.key("gui_stack").child("modal_palette").child("card").child("palette_filter"))
+        }
+        .ClosePalette => {
+            s.app.show_palette = false
+            s.pending_app_msgs.push(.ClosePalette)
+        }
+        .SetPaletteQuery { query } => {
+            s.app.palette_query = query
+            s.app.palette_selected = 0
+        }
+        .PaletteMove { delta } => {
+            let matches = filtered_palette_indices(s.app.palette_query)
+            if !matches.is_empty() {
+                if delta < 0i64 && s.app.palette_selected > 0u64 {
+                    s.app.palette_selected -= 1u64
+                } else if delta > 0i64 && s.app.palette_selected + 1u64 < matches.len() {
+                    s.app.palette_selected += 1u64
+                }
+            }
+        }
+        .PaletteConfirm => {
+            let matches = filtered_palette_indices(s.app.palette_query)
+            if s.app.palette_selected < matches.len() {
+                let entries = default_palette_entries()
+                let chosen = entries[matches[s.app.palette_selected]].msg.clone()
+                s.app.show_palette = false
+                s.pending_app_msgs.push(move chosen)
+            } else {
+                s.app.show_palette = false
+            }
+        }
+        .RunPaletteIdx { idx } => {
+            let entries = default_palette_entries()
+            s.app.show_palette = false
+            if idx < entries.len() {
+                s.pending_app_msgs.push(entries[idx].msg.clone())
+            }
+        }
+
+        .OpenFilePicker => {
+            s.pending_app_msgs.push(.OpenFilePicker)
+            cmds.focus(ui.key("gui_stack").child("modal_files").child("card").child("file_filter"))
+        }
+        .CloseFilePicker => {
+            s.app.show_file_picker = false
+            s.pending_app_msgs.push(.CloseFilePicker)
+        }
+        .SetFileQuery { query } => {
+            s.app.file_query = query
+            s.app.file_selected = 0
+        }
+        .FileMove { delta } => {
+            let matches = filtered_file_indices(s.app.workspace_files, s.app.file_query)
+            if !matches.is_empty() {
+                if delta < 0i64 && s.app.file_selected > 0u64 {
+                    s.app.file_selected -= 1u64
+                } else if delta > 0i64 && s.app.file_selected + 1u64 < matches.len() {
+                    s.app.file_selected += 1u64
+                }
+            }
+        }
+        .FileConfirm => {
+            let matches = filtered_file_indices(s.app.workspace_files, s.app.file_query)
+            if s.app.file_selected < matches.len() {
+                let path = s.app.workspace_files[matches[s.app.file_selected]]
+                s.app.editor.insert_text("@${path} ")
+            }
+            s.app.show_file_picker = false
+            s.focus_target = .Composer
+        }
+        .ChooseFileEntry { path } => {
+            s.app.editor.insert_text("@${path} ")
+            s.app.show_file_picker = false
+            s.focus_target = .Composer
+        }
+
+        .ApproveTool { approved } => {
+            s.pending_app_msgs.push(.ApproveTool { approved })
+        }
+        .CancelRequest => {
+            s.pending_app_msgs.push(.CancelRequest)
+        }
+        .DismissNotice => {
+            s.app.notice = ""
+        }
+
+        .JumpToBottom => {
+            s.app.follow_tail = true
+            s.need_scroll_bottom = true
+        }
+        .ToggleToolCard { idx } => {
+            let list = s.toggled_tool_cards
+            gui_toggle_u64(mut list, idx)
+            s.toggled_tool_cards = list
+        }
+        .ToggleToolItem { idx } => {
+            let list = s.toggled_tool_items
+            gui_toggle_u64(mut list, idx)
+            s.toggled_tool_items = list
+        }
+        .ToggleThinkCard { idx } => {
+            let list = s.toggled_think_cards
+            gui_toggle_u64(mut list, idx)
+            s.toggled_think_cards = list
+        }
+        .ToggleSysCard { idx } => {
+            let list = s.toggled_sys_cards
+            gui_toggle_u64(mut list, idx)
+            s.toggled_sys_cards = list
+        }
+        .CopyText { text, label } => {
+            s.pending_copy = .Some(text)
+            s.app.notice = label
+        }
+        .UseStarterPrompt { prompt } => {
+            s.app.editor.clear()
+            s.app.editor.insert_text(prompt)
+            s.focus_target = .Composer
+            s.pending_submit = true
+            s.need_scroll_bottom = true
+        }
+
+        .SubmitPrompt => {
+            if !s.app.editor.text.trim().is_empty() {
+                s.pending_submit = true
+                s.need_scroll_bottom = true
+            }
+        }
+        .SteerPrompt => {
+            let txt = s.app.editor.submit()
+            if !txt.is_empty() {
+                s.pending_steer = .Some(txt.clone())
+                s.app.notice = "Queued mid-run steer: ${txt}"
+            }
+        }
+        .ClearComposer => {
+            s.app.editor.clear()
+            s.focus_target = .Composer
+        }
+
+        .ToggleTerminal => {
+            s.show_terminal = !s.show_terminal
+            if s.show_terminal {
+                s.focus_target = .Terminal
+                if s.term_tabs.is_empty() {
+                    s.pending_term_actions.push(.NewTab { kind: .Shell })
+                } else {
+                    s.pending_term_actions.push(.ResizeAll)
+                }
+            } else {
+                s.focus_target = .Composer
+            }
+            s.accent_flash = 0.6
+            s.chrome_dirty = true
+        }
+        .ToggleTermDock => {
+            s.term_dock = if s.term_dock == .Bottom { .Right } else { .Bottom }
+            s.pending_term_actions.push(.ResizeAll)
+            s.chrome_dirty = true
+        }
+        .ToggleTermTall => {
+            s.term_tall = !s.term_tall
+            s.pending_term_actions.push(.ResizeAll)
+        }
+        .SelectTermTab { idx } => {
+            if idx < s.term_tabs.len() {
+                s.term_active_idx = idx
+                s.focus_target = .Terminal
+                s.chrome_dirty = true
+            }
+        }
+        .CloseTermTab { idx } => {
+            s.pending_term_actions.push(.CloseTab { idx })
+        }
+        .NewTermTab { kind } => {
+            s.show_terminal = true
+            s.focus_target = .Terminal
+            s.pending_term_actions.push(.NewTab { kind })
+        }
+        .TermTool { tool } => {
+            s.pending_term_actions.push(.Tool { tool })
+        }
+        .ZoomTermIn => { s.pending_term_zoom = 1.0 }
+        .ZoomTermOut => { s.pending_term_zoom = -1.0 }
+    }
+    move cmds
+}

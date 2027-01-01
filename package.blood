@@ -6,7 +6,7 @@ Package {
     windows: Windows {
         icon: "installer/assets/crimson.ico"
         product: "Crimson"
-        description: "Crimson GPU Terminal, AI Coding Agent, Blood Code Mode & crsh Shell"
+        description: "Crimson Native GPU Coding Studio, Blood Code Mode & crsh Shell"
         company: "Crimson"
         copyright: "Copyright (c) Crimson contributors (MIT)"
     }

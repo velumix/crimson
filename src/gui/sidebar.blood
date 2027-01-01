@@ -1,0 +1,237 @@
+namespace crimson
+
+/// Renders the collapsible left sessions & workspace sidebar (`GUI_SIDEBAR_W`, spring-animated).
+pub fn draw_gui_sidebar(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors, width_pt: f32) {
+    let clip_st = v.style(ui.Style {
+        bg: .Some(c.sidebar),
+        clip_children: true,
+    })
+    let side_st = v.style(ui.Style {
+        bg: .Some(c.sidebar),
+        pad: ui.Insets.xy(12.0, 12.0),
+    })
+    let new_btn_st = v.style(ui.Style {
+        bg: .Some(c.accent),
+        hover_bg: .Some(c.accent_hi),
+        pressed_bg: .Some(ui.Color.mix_srgb(c.accent, c.bg, 0.25)),
+        color: .Some(c.on_accent),
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
+        pad: ui.Insets.xy(12.0, 8.0),
+        radius: 9.0,
+        corners: .Squircle,
+        animate: true,
+    })
+    let filter_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border: .Some(c.border_soft),
+        hover_border: .Some(c.border),
+        pressed_border: .Some(c.accent),
+        border_w: 1.0,
+        color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(10.0, 6.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let sec_hdr_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let info_card_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 10.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(10.0),
+    })
+    let ws_title_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let mini_btn_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center),
+        pad: ui.Insets.xy(7.0, 4.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let del_btn_st = v.style(ui.Style {
+        hover_bg: .Some(c.danger_soft),
+        color: .Some(c.muted),
+        hover_color: .Some(c.danger),
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center),
+        pad: ui.Insets.xy(4.0, 1.0),
+        radius: 5.0,
+    })
+
+    let pulse = gui_active_pulse(s)
+    let halo_col = ui.Color.mix_srgb(c.accent_soft, c.accent.with_alpha(0.28), pulse)
+    let dot_col = ui.Color.mix_srgb(c.accent, c.accent_hi, pulse * 0.45)
+    let halo_st = v.style(ui.Style { bg: .Some(halo_col), corners: .Circle })
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+    let active_border = ui.Color.mix_srgb(c.border, c.accent, 0.30 + pulse * 0.16)
+    let age_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let div_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+
+    let filtered = gui_filtered_sessions(s)
+
+    v.row("gui_sidebar", ui.Box {
+        w: .Fixed { pt: width_pt },
+        h: .Fill,
+        justify: .End,
+        style: clip_st,
+    }) { mut v =>
+        v.col("sidebar_inner", ui.Box {
+            w: .Fixed { pt: GUI_SIDEBAR_W },
+            h: .Fill,
+            gap: 10.0,
+            style: side_st,
+        }) { mut v =>
+        // 1. Primary + New Session CTA
+        v.button_box("new_session", "+ New Session", .Fill, .Fixed { pt: 34.0 }, new_btn_st, .NewSession)
+
+        // 2. Live fuzzy session filter
+        v.field(
+            "sidebar_filter",
+            "Filter sessions…",
+            s.sidebar_filter,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: filter_st },
+            { move q => .SetSidebarFilter { query: q } },
+        )
+
+        // 3. Sessions section header
+        v.row("sess_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("lbl", "SESSIONS", sec_hdr_st)
+            v.text("cnt", "${filtered.len()}/${s.app.sessions.len()}", age_st)
+        }
+
+        // 4. Scrollable session list
+        v.scroll("gui_sessions", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            if filtered.is_empty() {
+                v.text("empty", if s.app.sessions.is_empty() { "No saved sessions yet." } else { "No matching sessions." }, muted_st)
+            } else {
+                for i in 0..filtered.len() {
+                    let item = filtered[i]
+                    let active = item.id == s.app.active_session_id
+                    let row_id = v.id_at("sess_pill", item.id.to_u64())
+                    let hovered = v.hover_within(row_id)
+                    let pill_st = v.style(ui.Style {
+                        bg: .Some(if active { c.card_elev } else if hovered { c.hover } else { c.sidebar }),
+                        border: .Some(if active { active_border } else { c.border_soft }),
+                        border_w: if active { 1.0 } else { 0.0 },
+                        radius: 9.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(10.0, 6.0),
+                        animate: true,
+                    })
+                    let title_st = v.style(ui.Style {
+                        color: .Some(if active { c.text } else if hovered { c.text } else { c.text_soft }),
+                        font: ui.Font.sized(12.2, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                    })
+                    let sub_st = v.style(ui.Style {
+                        color: .Some(c.muted),
+                        font: ui.Font.sized(10.5, ui.FACE_MONO),
+                    })
+                    v.row_at("sess_pill", item.id.to_u64(), ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 8.0,
+                        align: .Center,
+                        style: pill_st,
+                    }) { mut v =>
+                        v.on_click(.SelectSession { id: item.id })
+                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("t", gui_clip_str(item.title, 26u64), title_st)
+                            if active {
+                                let live_m = gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model)
+                                v.text("m", gui_clip_str(live_m, 28u64), sub_st)
+                            }
+                        }
+                        if hovered && active && s.app.sessions.len() > 1u64 {
+                            v.button_box("del", "×", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }, del_btn_st, .DeleteActiveSession)
+                        } else if active {
+                            v.row("halo", ui.Box {
+                                w: .Fixed { pt: 14.0 },
+                                h: .Fixed { pt: 14.0 },
+                                align: .Center,
+                                justify: .Center,
+                                style: halo_st,
+                            }) { mut v =>
+                                v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                            }
+                        } else {
+                            v.text("age", session_age(s.now_unix_s, item.updated_at), age_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        v.rect("side_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // 5. Workspace & Harness Status Card
+        let auth_ok = is_cli_provider(s.app.cfg.provider) || !s.app.cfg.auth_profile.is_empty() || !s.app.cfg.api_key.is_empty()
+        let auth_lbl = if cli_provider_id(s.app.cfg.provider) is .Some(cid) {
+            if cid == "opencode" && !s.app.opencode_warm_status.is_empty() {
+                "opencode · ${s.app.opencode_warm_status}"
+            } else {
+                "cli · ${cid}"
+            }
+        } else if !s.app.cfg.auth_profile.is_empty() {
+            "oauth · ${s.app.cfg.auth_profile}"
+        } else if !s.app.cfg.api_key.is_empty() {
+            "api key · connected"
+        } else {
+            "connect provider"
+        }
+        let status_dot_st = v.style(ui.Style {
+            bg: .Some(if auth_ok { c.ok } else { c.warn }),
+            corners: .Circle,
+        })
+        let auth_txt_st = v.style(ui.Style {
+            color: .Some(if auth_ok { c.ok } else { c.warn }),
+            font: ui.Font.sized(11.2, ui.FACE_MEDIUM),
+        })
+
+        v.col("ws_card", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: info_card_st }) { mut v =>
+            let ws_lbl = if !s.workspace_display.is_empty() {
+                s.workspace_display.clone()
+            } else {
+                gui_workspace_name(s.app.cfg.workspace)
+            }
+            v.row("ws_top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("name", gui_clip_str(ws_lbl, 18u64), ws_title_st)
+                v.text("files", "${s.app.workspace_files.len()} files", age_st)
+            }
+            v.row("auth_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.rect("adot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: status_dot_st })
+                v.text("albl", gui_clip_str(auth_lbl, 26u64), auth_txt_st)
+            }
+            v.text(
+                "harness",
+                "skills ${s.app.skills.len()} · tpls ${s.app.templates.len()} · hooks ${s.app.ext_reg.hooks.len()}",
+                age_st,
+            )
+            v.row("util_btns", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.button_box("btn_setup", "Setup", .Fill, .Fixed { pt: 25.0 }, mini_btn_st, .OpenSetupWizard)
+                v.button_box("btn_reload", "Reload", .Fill, .Fixed { pt: 25.0 }, mini_btn_st, .ReloadHarness)
+                v.button_box("btn_export", "Export", .Fill, .Fixed { pt: 25.0 }, mini_btn_st, .ExportSession)
+            }
+        }
+        }
+    }
+}

@@ -8,30 +8,13 @@ priv const DT_DEFAULT_FONT_PT: f32 = 13.5
 priv const DT_POLL_WAIT_MS: u64 = 8u64
 
 @derive(Copy, Eq)
-priv enum DotMatrixMode {
-    LedGrid
-    FlipDot
-    Swarm
-}
-
-@derive(Copy, Eq)
-priv enum DotMatrixScene {
-    Auto
-    Droplet
-    Code
-    Shell
-    Mind
-    Wave
-    Orbit
-}
-
-@derive(Copy, Eq)
 priv enum DesktopTabKind {
     Agent
     Shell
     Linux
 }
 
+@derive(Copy, Eq)
 priv enum DesktopMsg {
     SelectTab { idx: u64 }
     CloseTab { idx: u64 }
@@ -45,25 +28,6 @@ priv enum DesktopMsg {
     WinMinimize
     WinToggleMaximize
     WinClose
-    // Native GPU Agent GUI messages
-    App { msg: AppMsg }
-    PromptChanged { text: str }
-    PromptSubmit
-    PromptHistoryUp
-    PromptHistoryDown
-    QuickPrompt { text: str }
-    InsertPrefix { prefix: str }
-    FilterChanged { modal: u8, text: str }
-    ModalMove { delta: i64 }
-    ModalConfirm
-    GuiEscape
-    DismissNotice
-    CopyText { text: str }
-    FocusPrompt
-    // Kinetic Dot-Matrix Art controls
-    SetDotMode { mode: DotMatrixMode }
-    CycleDotMode
-    SetDotScene { scene: DotMatrixScene }
 }
 
 /// Pure UI state for one terminal tab (linear PTY `LocalSession` lives in a parallel `Vec` so
@@ -121,95 +85,6 @@ priv struct DesktopState {
     wsl_exe: str = ""
     wsl_args: Vec<str> = []
     shell_only_binary: bool = false
-    // Native GPU Agent GUI state (in-process, zero PTY child process)
-    agent_gui_enabled: bool = false
-    agent: AppState = AppState.new(Config {})
-    agent_now_s: i64 = 0
-    pending_app_msgs: Vec<AppMsg> = []
-    pending_submit_prompt: bool = false
-    pending_clipboard: Option<str> = .None
-    pending_scroll_bottom: bool = false
-    pending_focus_target: u8 = 0u8
-    // Kinetic Dot-Matrix Art display state (Hybrid: LED Grid / Flip-Dot / Particle Swarm)
-    dot_mode: DotMatrixMode = .LedGrid
-    dot_scene: DotMatrixScene = .Auto
-}
-
-priv const FOCUS_NONE: u8 = 0u8
-priv const FOCUS_PROMPT: u8 = 1u8
-priv const FOCUS_MODEL_FILTER: u8 = 2u8
-priv const FOCUS_PALETTE_FILTER: u8 = 3u8
-priv const FOCUS_FILE_FILTER: u8 = 4u8
-
-priv const MODAL_FILTER_MODEL: u8 = 1u8
-priv const MODAL_FILTER_PALETTE: u8 = 2u8
-priv const MODAL_FILTER_FILE: u8 = 3u8
-
-priv fn active_tab_is_agent_gui(s: DesktopState) -> bool {
-    s.agent_gui_enabled && s.active_idx < s.tabs.len() && s.tabs[s.active_idx].kind == .Agent
-}
-
-priv fn tab_is_agent_gui(s: DesktopState, idx: u64) -> bool {
-    s.agent_gui_enabled && idx < s.tabs.len() && s.tabs[idx].kind == .Agent
-}
-
-priv fn any_agent_modal_open(s: DesktopState) -> bool {
-    s.agent_gui_enabled && (
-        s.agent.show_model_picker
-            || s.agent.show_palette
-            || s.agent.show_file_picker
-            || s.agent.show_onboarding
-            || s.agent.pending_approval is .Some(_)
-            || s.agent.oauth_prompt is .Some(_)
-    )
-}
-
-priv fn agent_pane_root_id(s: DesktopState) -> ui.Id {
-    let vp = ui.key("desktop_root").child("viewport_stack")
-    if split_is_active(s) {
-        if tab_is_agent_gui(s, s.split_left_idx) {
-            vp.child("split_body").child("pane_left").child("agent_gui")
-        } else {
-            vp.child("split_body").child("pane_right").child("agent_gui")
-        }
-    } else {
-        vp.child("single_body").child("agent_gui")
-    }
-}
-
-priv fn gui_prompt_field_id(s: DesktopState) -> ui.Id {
-    agent_pane_root_id(s)
-        .child("agent_body")
-        .child("agent_main")
-        .child("composer_wrap")
-        .child("composer_box")
-        .child("gui_prompt")
-}
-
-priv fn gui_transcript_scroll_id(s: DesktopState) -> ui.Id {
-    agent_pane_root_id(s)
-        .child("agent_body")
-        .child("agent_main")
-        .child("gui_transcript")
-}
-
-priv fn gui_modal_filter_id(target: u8) -> ui.Id {
-    let vp = ui.key("desktop_root").child("viewport_stack")
-    if target == FOCUS_MODEL_FILTER {
-        vp.child("gui_modal_model").child("center").child("middle").child("panel").child("gui_model_filter")
-    } else if target == FOCUS_PALETTE_FILTER {
-        vp.child("gui_modal_palette").child("center").child("middle").child("panel").child("gui_palette_filter")
-    } else if target == FOCUS_FILE_FILTER {
-        vp.child("gui_modal_file").child("center").child("middle").child("panel").child("gui_file_filter")
-    } else {
-        ui.Id.none()
-    }
-}
-
-priv fn pointer_hits_agent_gui(s: DesktopState, px: f32, py: f32) -> bool {
-    if !s.agent_gui_enabled || !inside_terminal(s, py) { return false }
-    let target = target_pane_for_pointer(s, px)
-    tab_is_agent_gui(s, target)
 }
 
 // ---------------------------------------------------------------------------
@@ -369,8 +244,7 @@ priv fn step_desktop_animations(mut s: DesktopState, now_ns: u64) -> bool {
     let changed = false
 
     // Smoothly advance GPU shader clock at 60 Hz when Motion FX is active and window is focused
-    let dot_anim_active = s.focused && s.fx == .Motion && (s.shader_ready || active_tab_is_agent_gui(s))
-    if dot_anim_active {
+    if s.focused && s.shader_ready && s.fx == .Motion {
         s.anim_time_s += dt_s
         if s.anim_time_s >= 512.0 {
             s.anim_time_s -= 512.0

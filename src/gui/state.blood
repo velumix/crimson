@@ -1,0 +1,716 @@
+namespace crimson
+
+priv const GUI_TITLE_BAR_H: f32 = 42.0
+priv const GUI_STATUS_BAR_H: f32 = 26.0
+priv const GUI_SIDEBAR_W: f32 = 264.0
+priv const GUI_TERM_HDR_H: f32 = 34.0
+priv const GUI_TERM_BOTTOM_H: f32 = 250.0
+priv const GUI_TERM_BOTTOM_TALL_H: f32 = 390.0
+priv const GUI_TERM_RIGHT_W: f32 = 470.0
+priv const GUI_POLL_WAIT_MS: u64 = 8u64
+
+priv const SHADER_TAG_DOT_HERO: u32 = 0x50000000u32
+priv const SHADER_TAG_DOT_STATUS: u32 = 0x51000000u32
+priv const SHADER_TAG_DOT_BOOT: u32 = 0x52000000u32
+priv const SHADER_TAG_DOT_BG: u32 = 0x53000000u32
+
+@derive(Copy, Eq)
+pub enum GuiFocusTarget {
+    Composer
+    Terminal
+}
+
+@derive(Copy, Eq)
+pub enum GuiTermDock {
+    Bottom
+    Right
+}
+
+@derive(Copy, Eq)
+pub enum GuiTermAction {
+    NewTab { kind: DesktopTabKind }
+    CloseTab { idx: u64 }
+    Tool { tool: PaneTool }
+    ResizeAll
+}
+
+/// Pure UI messages dispatched by Crimson's native GPU Agent GUI (`pkg/ui`).
+@derive(Eq)
+pub enum GuiMsg {
+    // Window chrome
+    WinMinimize
+    WinToggleMaximize
+    WinClose
+    CycleFx
+    FocusComposer
+    FocusTerminal
+
+    // Sidebar & sessions
+    ToggleSidebar
+    SetSidebarFilter { query: str }
+    NewSession
+    SelectSession { id: i64 }
+    DeleteActiveSession
+
+    // Agent controls & actions
+    ToggleMode
+    ToggleApproval
+    ToggleCodeMode
+    ToggleShellEngine
+    CycleTheme
+    CycleThinking
+    ToggleThinking
+    ToggleExpandTools
+    ReloadHarness
+    ExportSession
+    SaveConfig
+    ClearChat
+    CompactSession
+    OpenSetupWizard
+    CloseSetupWizard
+    SetupSelectStep { step: u8 }
+    StartOpenCodeSetup { with_ai: bool }
+    SelectCliBackend { preset: str }
+
+    // Modals & pickers
+    OpenModelPicker
+    CloseModelPicker
+    SetModelQuery { query: str }
+    ModelMove { delta: i64 }
+    ModelConfirm
+    SelectModelEntry { provider: str, model: str, base_url: str }
+
+    OpenPalette
+    ClosePalette
+    SetPaletteQuery { query: str }
+    PaletteMove { delta: i64 }
+    PaletteConfirm
+    RunPaletteIdx { idx: u64 }
+
+    OpenFilePicker
+    CloseFilePicker
+    SetFileQuery { query: str }
+    FileMove { delta: i64 }
+    FileConfirm
+    ChooseFileEntry { path: str }
+
+    ApproveTool { approved: bool }
+    CancelRequest
+    DismissNotice
+
+    // Transcript interactions
+    JumpToBottom
+    ToggleToolCard { idx: u64 }
+    ToggleToolItem { idx: u64 }
+    ToggleThinkCard { idx: u64 }
+    ToggleSysCard { idx: u64 }
+    CopyText { text: str, label: str }
+    UseStarterPrompt { prompt: str }
+
+    // Composer
+    SubmitPrompt
+    SteerPrompt
+    ClearComposer
+
+    // Embedded terminal drawer (crsh / Linux)
+    ToggleTerminal
+    ToggleTermDock
+    ToggleTermTall
+    SelectTermTab { idx: u64 }
+    CloseTermTab { idx: u64 }
+    NewTermTab { kind: DesktopTabKind }
+    TermTool { tool: PaneTool }
+    ZoomTermIn
+    ZoomTermOut
+}
+
+/// GPU-ready color tokens derived directly from `ThemePalette` so all 5 built-in themes
+/// (`crimson`, `dark`, `light`, `midnight`, `amber`) and custom JSON themes work natively.
+pub struct GuiColors {
+    pub is_light: bool
+    pub bg: ui.Color
+    pub bar: ui.Color
+    pub sidebar: ui.Color
+    pub surface: ui.Color
+    pub surface_hover: ui.Color
+    pub card: ui.Color
+    pub card_elev: ui.Color
+    pub hover: ui.Color
+    pub pressed: ui.Color
+    pub code_bg: ui.Color
+    pub think_bg: ui.Color
+    pub input_bg: ui.Color
+    pub border: ui.Color
+    pub border_soft: ui.Color
+    pub border_subtle: ui.Color
+    pub accent: ui.Color
+    pub accent_hi: ui.Color
+    pub accent_soft: ui.Color
+    pub text: ui.Color
+    pub text_soft: ui.Color
+    pub muted: ui.Color
+    pub ok: ui.Color
+    pub ok_soft: ui.Color
+    pub warn: ui.Color
+    pub warn_soft: ui.Color
+    pub info: ui.Color
+    pub info_soft: ui.Color
+    pub danger: ui.Color
+    pub danger_soft: ui.Color
+    pub purple: ui.Color
+    pub purple_soft: ui.Color
+    pub orange: ui.Color
+    pub diff_add_bg: ui.Color
+    pub diff_del_bg: ui.Color
+    pub backdrop: ui.Color
+    pub on_accent: ui.Color
+}
+
+priv fn packed_to_ui(c: ui.tokens.PackedColor, alpha: f32) -> ui.Color {
+    if c.tag() == ui.tokens.COLOR_TAG_RGB {
+        ui.Color.from_rgb(c.raw() & 0x00FF_FFFFu32, alpha)
+    } else {
+        ui.Color.from_rgb(0x181822, alpha)
+    }
+}
+
+priv fn packed_is_light(c: ui.tokens.PackedColor) -> bool {
+    let raw = c.raw()
+    let r = ((raw >> 16u32) & 0xFFu32).to_i64()
+    let g = ((raw >> 8u32) & 0xFFu32).to_i64()
+    let b = (raw & 0xFFu32).to_i64()
+    (r * 299 + g * 587 + b * 114) > 128_000
+}
+
+pub fn gui_colors_from_palette(pal: ThemePalette) -> GuiColors {
+    let is_light = packed_is_light(pal.bg)
+    let bg = packed_to_ui(pal.bg, 1.0)
+    let sidebar = packed_to_ui(pal.sidebar, 1.0)
+    let card = packed_to_ui(pal.card, 1.0)
+    let code_bg = packed_to_ui(pal.code_bg, 1.0)
+    let think_bg = packed_to_ui(pal.think_bg, 1.0)
+    let input_bg = packed_to_ui(pal.input_bg, 1.0)
+    let border = packed_to_ui(pal.border, 1.0)
+    let accent = packed_to_ui(pal.crimson, 1.0)
+    let text = packed_to_ui(pal.text, 1.0)
+    let muted = packed_to_ui(pal.muted, 1.0)
+    let ok = packed_to_ui(pal.ok, 1.0)
+    let warn = packed_to_ui(pal.warn, 1.0)
+    let info = packed_to_ui(pal.info, 1.0)
+    let danger = packed_to_ui(pal.danger, 1.0)
+    let purple = packed_to_ui(pal.purple, 1.0)
+    let orange = packed_to_ui(pal.orange, 1.0)
+    let diff_add_bg = packed_to_ui(pal.diff_add_bg, 1.0)
+    let diff_del_bg = packed_to_ui(pal.diff_del_bg, 1.0)
+
+    let white = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    let black = ui.Color.from_rgb(0x000000, 1.0)
+    let bar = if is_light {
+        ui.Color.mix_srgb(sidebar, bg, 0.35)
+    } else {
+        ui.Color.mix_srgb(bg, sidebar, 0.45)
+    }
+    let card_elev = if is_light {
+        ui.Color.mix_srgb(card, sidebar, 0.45)
+    } else {
+        ui.Color.over_srgb(card, white, 0.04)
+    }
+    let hover = if is_light {
+        ui.Color.over_srgb(card, black, 0.05)
+    } else {
+        ui.Color.over_srgb(card, white, 0.07)
+    }
+    let pressed = if is_light {
+        ui.Color.over_srgb(card, accent, 0.14)
+    } else {
+        ui.Color.over_srgb(card, accent, 0.22)
+    }
+    let surface = ui.Color.mix_srgb(sidebar, card, 0.65)
+    let surface_hover = hover
+    let border_soft = ui.Color.mix_srgb(bg, border, 0.58)
+    let border_subtle = border_soft
+    let accent_hi = ui.Color.mix_srgb(accent, white, 0.22)
+    let accent_soft = ui.Color.over_srgb(card, accent, if is_light { 0.13 } else { 0.20 })
+    let text_soft = ui.Color.mix_srgb(text, muted, 0.28)
+    let ok_soft = ui.Color.over_srgb(card, ok, if is_light { 0.14 } else { 0.16 })
+    let warn_soft = ui.Color.over_srgb(card, warn, if is_light { 0.15 } else { 0.17 })
+    let info_soft = ui.Color.over_srgb(card, info, if is_light { 0.14 } else { 0.16 })
+    let danger_soft = ui.Color.over_srgb(card, danger, if is_light { 0.14 } else { 0.18 })
+    let purple_soft = ui.Color.over_srgb(card, purple, if is_light { 0.14 } else { 0.18 })
+    let backdrop = ui.Color.from_rgb(0x06070B, if is_light { 0.36 } else { 0.62 })
+    let on_accent = ui.Color.from_rgb(0xFFFFFF, 1.0)
+
+    GuiColors {
+        is_light,
+        bg,
+        bar,
+        sidebar,
+        surface,
+        surface_hover,
+        card,
+        card_elev,
+        hover,
+        pressed,
+        code_bg,
+        think_bg,
+        input_bg,
+        border,
+        border_soft,
+        border_subtle,
+        accent,
+        accent_hi,
+        accent_soft,
+        text,
+        text_soft,
+        muted,
+        ok,
+        ok_soft,
+        warn,
+        warn_soft,
+        info,
+        info_soft,
+        danger,
+        danger_soft,
+        purple,
+        purple_soft,
+        orange,
+        diff_add_bg,
+        diff_del_bg,
+        backdrop,
+        on_accent,
+    }
+}
+
+pub fn gui_tint(base: ui.Color, tint: ui.Color, amount: f32) -> ui.Color {
+    ui.Color.mix_srgb(base, tint, amount)
+}
+
+/// Complete discardable UI state for Crimson's native GPU Agent-first desktop window.
+/// Linear PTY handles (`Vec<Option<ui.terminal.LocalSession>>`) and worker channels live
+/// alongside it in `run_crimson_gui` so `GuiState` satisfies `Discard` for `ui.Scene`.
+pub struct GuiState {
+    pub app: AppState
+    pub win_w: f32 = 1380.0
+    pub win_h: f32 = 880.0
+    pub pointer_x: f32 = 0.0
+    pub pointer_y: f32 = 0.0
+    pub focused: bool = true
+    pub focus_target: GuiFocusTarget = .Composer
+    pub should_quit: bool = false
+    pub native_chrome: bool = false
+    pub win_maximized: bool = false
+    pub chrome_dirty: bool = true
+    pub logo_img: ui.ImageId = ui.ImageId.none()
+
+    // Shader & smooth animations
+    pub fx: RetroMode = .Motion
+    pub shader_pending: bool = false
+    pub shader_ready: bool = false
+    pub now_ns: u64 = 0
+    pub now_unix_s: i64 = 0
+    pub anim_time_s: f32 = 0.0
+    pub last_anim_ns: u64 = 0
+    pub frame: u32 = 0u32
+    pub stream_energy: f32 = 0.0
+    pub accent_flash: f32 = 0.0
+    // Critically-damped spring channels (0.0..1.0) for smooth sidebar, drawer & modal motion
+    pub sidebar_anim: f32 = 1.0
+    pub sidebar_vel: f32 = 0.0
+    pub term_anim: f32 = 0.0
+    pub term_vel: f32 = 0.0
+    pub modal_anim: f32 = 0.0
+    pub modal_vel: f32 = 0.0
+    // Subtle startup loading sequence (stage 0..4 active, 5 = finished & unmounted)
+    pub boot_stage: u8 = 5u8
+    pub boot_progress: f32 = 1.0
+    pub boot_fade: f32 = 0.0
+    pub boot_label: str = ""
+    pub boot_start_ns: u64 = 0u64
+
+    // Sidebar filter & transcript per-card toggles
+    pub sidebar_filter: str = ""
+    pub toggled_tool_cards: Vec<u64> = []
+    pub toggled_tool_items: Vec<u64> = []
+    pub toggled_think_cards: Vec<u64> = []
+    pub toggled_sys_cards: Vec<u64> = []
+    pub transcript_scroll_y: f32 = 0.0
+    pub transcript_scroll_most: f32 = 0.0
+    pub need_scroll_bottom: bool = false
+
+    // Embedded terminal drawer (crsh / Linux)
+    pub show_terminal: bool = false
+    pub term_dock: GuiTermDock = .Bottom
+    pub term_tall: bool = false
+    pub term_tabs: Vec<DesktopTab> = []
+    pub term_active_idx: u64 = 0
+    pub term_next_id: u64 = 1
+    pub term_font_size: f32 = 13.0
+    pub term_metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    pub term_pointer_down: bool = false
+    pub self_exe: str = ""
+    pub workspace_display: str = ""
+    pub shell_args: Vec<str> = ["sh"]
+    pub wsl_exe: str = ""
+    pub wsl_args: Vec<str> = []
+
+    // Side-effect queues drained in the native window loop (keeps `on_gui_msg` 100% pure)
+    pub pending_app_msgs: Vec<AppMsg> = []
+    pub pending_submit: bool = false
+    pub pending_steer: Option<str> = .None
+    pub pending_copy: Option<str> = .None
+    pub pending_win_action: u8 = 0u8
+    pub pending_term_actions: Vec<GuiTermAction> = []
+    pub pending_term_zoom: f32 = 0.0
+}
+
+pub fn GuiState.new(cfg: Config) -> GuiState {
+    GuiState {
+        app: AppState.new(cfg),
+    }
+}
+
+pub fn gui_has_modal(s: GuiState) -> bool {
+    s.app.pending_approval is .Some(_)
+        || s.app.oauth_prompt is .Some(_)
+        || s.app.show_onboarding
+        || s.app.show_model_picker
+        || s.app.show_file_picker
+        || s.app.show_palette
+}
+
+pub fn gui_toggle_u64(mut list: Vec<u64>, val: u64) {
+    let out: Vec<u64> = []
+    let found = false
+    for x in list {
+        if x == val {
+            found = true
+        } else {
+            out.push(x)
+        }
+    }
+    if !found {
+        out.push(val)
+    }
+    list = out
+}
+
+pub fn gui_tool_card_expanded(s: GuiState, idx: u64) -> bool {
+    let toggled = s.toggled_tool_cards.contains(idx)
+    if toggled { !s.app.cfg.expand_tools } else { s.app.cfg.expand_tools }
+}
+
+pub fn gui_tool_item_expanded(s: GuiState, idx: u64) -> bool {
+    s.toggled_tool_items.contains(idx)
+}
+
+pub fn gui_think_card_expanded(s: GuiState, idx: u64) -> bool {
+    let toggled = s.toggled_think_cards.contains(idx)
+    if toggled { !s.app.cfg.show_thinking } else { s.app.cfg.show_thinking }
+}
+
+pub fn gui_sys_card_expanded(s: GuiState, idx: u64) -> bool {
+    s.toggled_sys_cards.contains(idx)
+}
+
+/// Computes the exact `(x, y, w, h)` viewport rect of the embedded terminal drawer body
+/// (excluding its header bar) so rendering, mouse hit-testing, and ConPTY sizing match pixel-for-pixel.
+pub fn gui_term_pane_rect(s: GuiState) -> ui.Rect {
+    let open_t = if s.fx == .Motion {
+        if s.term_anim < 0.02 { 0.0 } else if s.term_anim > 1.0 { 1.0 } else { s.term_anim }
+    } else if s.show_terminal {
+        1.0
+    } else {
+        0.0
+    }
+    if open_t <= 0.0 {
+        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let bar_h = GUI_TITLE_BAR_H
+    let body_top = bar_h
+    let body_h = std.num.max(80.0f32, s.win_h - bar_h - GUI_STATUS_BAR_H)
+    let side_t = if s.win_w < 860.0 {
+        0.0
+    } else if s.fx == .Motion {
+        if s.sidebar_anim < 0.02 { 0.0 } else if s.sidebar_anim > 1.0 { 1.0 } else { s.sidebar_anim }
+    } else if s.app.show_sidebar {
+        1.0
+    } else {
+        0.0
+    }
+    let side_w = if side_t > 0.0 { GUI_SIDEBAR_W * side_t + 1.0 } else { 0.0 }
+    let main_w = std.num.max(160.0f32, s.win_w - side_w)
+
+    match s.term_dock {
+        .Bottom => {
+            let want_h = if s.term_tall { GUI_TERM_BOTTOM_TALL_H } else { GUI_TERM_BOTTOM_H }
+            let drawer_h = std.num.min(want_h, body_h * 0.62) * open_t
+            let pane_h = std.num.max(0.0f32, drawer_h - GUI_TERM_HDR_H - 1.0)
+            let y = body_top + body_h - pane_h
+            ui.Rect { x: side_w, y, w: main_w, h: pane_h }
+        }
+        .Right => {
+            let drawer_w = std.num.min(GUI_TERM_RIGHT_W, main_w * 0.52) * open_t
+            let x = side_w + (main_w - drawer_w) + 1.0
+            let w = std.num.max(0.0f32, drawer_w - 1.0)
+            let pane_h = std.num.max(60.0f32, body_h - GUI_TERM_HDR_H)
+            ui.Rect { x, y: body_top + GUI_TERM_HDR_H, w, h: pane_h }
+        }
+    }
+}
+
+pub fn gui_point_in_rect(x: f32, y: f32, r: ui.Rect) -> bool {
+    r.w > 0.0 && r.h > 0.0 && x >= r.x && x < (r.x + r.w) && y >= r.y && y < (r.y + r.h)
+}
+
+/// Estimates left and right interactive widths in the titlebar so Win32 `WM_NCHITTEST`
+/// keeps the middle stretch draggable (`HTCAPTION`) without stealing clicks from buttons.
+pub fn gui_estimate_chrome_bounds(s: GuiState) -> (f32, f32) {
+    let left_w: f32 = 340.0
+    if !s.app.git_branch.is_empty() {
+        left_w += 105.0
+    }
+    let right_w: f32 = 430.0
+    if s.win_w >= 1120.0 {
+        right_w += 180.0
+    }
+    if s.native_chrome {
+        right_w += 144.0
+    }
+    let max_left = s.win_w * 0.42
+    let max_right = s.win_w * 0.52
+    (
+        if left_w > max_left { max_left } else { left_w },
+        if right_w > max_right { max_right } else { right_w },
+    )
+}
+
+pub fn gui_pack_shader_params(s: GuiState) -> (ui.Color, ui.Color, ui.Color) {
+    let total_s = s.anim_time_s
+    let hi_chunks = (total_s / 8.0).to_u64() % 64u64
+    let lo_frac = (total_s - (total_s / 8.0).to_u64().to_f32() * 8.0) / 8.0
+    let clamped_lo = if lo_frac < 0.0 { 0.0 } else if lo_frac > 1.0 { 1.0 } else { lo_frac }
+    let ptr_nx = if s.win_w > 1.0 {
+        let p = s.pointer_x / s.win_w
+        if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    } else {
+        0.5
+    }
+    let motion_f: f32 = if s.fx == .Motion { 1.0 } else { 0.0 }
+    let is_light = packed_is_light(s.app.palette.bg)
+    let acc = packed_to_ui(s.app.palette.crimson, if is_light { 0.75 } else { 0.45 })
+    let ca = ui.Color { r: clamped_lo, g: hi_chunks.to_f32(), b: s.stream_energy, a: 1.0 }
+    let cb = ui.Color { r: s.accent_flash, g: ptr_nx, b: motion_f, a: 1.0 }
+    (ca, cb, acc)
+}
+
+/// Steps a critically-damped harmonic spring (`stiffness`, `damping`) in seconds.
+priv fn gui_spring_step(mut val: f32, mut vel: f32, target: f32, stiffness: f32, damping: f32, dt_s: f32, instant: bool) -> bool {
+    if instant {
+        let moved = val != target || vel != 0.0
+        val = target
+        vel = 0.0
+        return moved
+    }
+    let disp = val - target
+    let abs_d = if disp < 0.0 { -disp } else { disp }
+    let abs_v = if vel < 0.0 { -vel } else { vel }
+    if abs_d < 0.002 && abs_v < 0.005 {
+        let moved = val != target
+        val = target
+        vel = 0.0
+        return moved
+    }
+    let acc = -stiffness * disp - damping * vel
+    vel = vel + acc * dt_s
+    val = val + vel * dt_s
+    if val < 0.0 { val = 0.0; vel = 0.0 }
+    if val > 1.0 { val = 1.0; vel = 0.0 }
+    true
+}
+
+pub fn gui_step_animations(mut s: GuiState, now_ns: u64) -> bool {
+    let dt_ns = if s.last_anim_ns > 0 && now_ns > s.last_anim_ns {
+        let raw = now_ns - s.last_anim_ns
+        if raw > 50_000_000u64 { 50_000_000u64 } else { raw }
+    } else {
+        16_666_667u64
+    }
+    s.last_anim_ns = now_ns
+    let dt_s = dt_ns.to_f32() / 1_000_000_000.0
+    let instant = s.fx != .Motion
+    let changed = false
+
+    if s.focused && s.fx == .Motion && (s.shader_ready || s.app.streaming) {
+        s.anim_time_s += dt_s
+        if s.anim_time_s >= 512.0 {
+            s.anim_time_s -= 512.0
+        }
+        let next_frame = ((s.anim_time_s * 60.0).to_u64() % 65536u64).to_u32()
+        if next_frame != s.frame {
+            s.frame = next_frame
+            changed = true
+        }
+    }
+
+    // Spring-animated sidebar (critically damped, zero overshoot)
+    let side_target: f32 = if s.app.show_sidebar && s.win_w >= 860.0 { 1.0 } else { 0.0 }
+    if gui_spring_step(mut s.sidebar_anim, mut s.sidebar_vel, side_target, 300.0, 35.0, dt_s, instant) {
+        changed = true
+    }
+
+    // Spring-animated terminal drawer (critically damped, zero overshoot)
+    let term_target: f32 = if s.show_terminal { 1.0 } else { 0.0 }
+    if gui_spring_step(mut s.term_anim, mut s.term_vel, term_target, 280.0, 34.0, dt_s, instant) {
+        changed = true
+    }
+
+    // Spring-animated modal pop-in
+    let modal_target: f32 = if gui_has_modal(s) { 1.0 } else { 0.0 }
+    if gui_spring_step(mut s.modal_anim, mut s.modal_vel, modal_target, 360.0, 38.0, dt_s, instant) {
+        changed = true
+    }
+
+    // Smoothly ramp reactive energy while agent is streaming, decay smoothly when idle
+    let target_energy: f32 = if s.app.streaming { 0.90 } else { 0.0 }
+    let diff = target_energy - s.stream_energy
+    let abs_diff = if diff < 0.0 { -diff } else { diff }
+    if abs_diff > 0.004 {
+        let rate = if s.app.streaming { dt_s * 4.5 } else { dt_s * 1.4 }
+        let step = if rate > 1.0 { 1.0 } else { rate }
+        s.stream_energy = s.stream_energy + diff * step
+        if s.shader_ready && s.fx != .Off { changed = true }
+    } else if s.stream_energy != target_energy {
+        s.stream_energy = target_energy
+        if s.shader_ready && s.fx != .Off { changed = true }
+    }
+
+    if s.accent_flash > 0.0 {
+        let next_fl = s.accent_flash - dt_s * 2.5
+        s.accent_flash = if next_fl <= 0.002 { 0.0 } else { next_fl }
+        if s.shader_ready && s.fx != .Off { changed = true }
+    }
+
+    // Subtle startup boot loader progression & smooth dissolve
+    if s.boot_stage < 5u8 {
+        if instant {
+            s.boot_progress = 1.0
+            s.boot_fade = 0.0
+            s.boot_stage = 5u8
+            changed = true
+        } else {
+            let target_p: f32 = match s.boot_stage {
+                0u8 => 0.24
+                1u8 => 0.48
+                2u8 => 0.74
+                3u8 => 0.92
+                _ => 1.00
+            }
+            let dp = target_p - s.boot_progress
+            if dp > 0.003 {
+                let step = std.num.min(1.0f32, dt_s * 5.2)
+                s.boot_progress = s.boot_progress + dp * step
+                if s.boot_progress > 1.0 { s.boot_progress = 1.0 }
+                changed = true
+            } else if s.boot_progress != target_p {
+                s.boot_progress = target_p
+                changed = true
+            }
+            if s.boot_stage == 4u8 {
+                let elapsed_ms = if now_ns > s.boot_start_ns { (now_ns - s.boot_start_ns) / 1_000_000u64 } else { 0u64 }
+                if s.boot_progress >= 0.985 && elapsed_ms >= 680u64 {
+                    s.boot_fade = s.boot_fade - dt_s * 3.8
+                    if s.boot_fade <= 0.004 {
+                        s.boot_fade = 0.0
+                        s.boot_stage = 5u8
+                    }
+                    changed = true
+                } else {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+pub fn gui_begin_boot(mut s: GuiState, now_ns: u64) {
+    if s.fx == .Off {
+        s.boot_stage = 5u8
+        s.boot_progress = 1.0
+        s.boot_fade = 0.0
+        s.boot_label = ""
+        return
+    }
+    s.boot_stage = 0u8
+    s.boot_progress = 0.06
+    s.boot_fade = 1.0
+    s.boot_label = "initializing gpu"
+    s.boot_start_ns = now_ns
+}
+
+pub fn gui_active_pulse(s: GuiState) -> f32 {
+    if s.fx != .Motion || !s.app.streaming { return 0.35 }
+    let cyc = (s.anim_time_s * 0.65) - ((s.anim_time_s * 0.65).to_u64().to_f32())
+    let tri = if cyc < 0.5 { cyc * 2.0 } else { (1.0 - cyc) * 2.0 }
+    0.30 + tri * 0.55
+}
+
+pub fn gui_format_model_label(provider: str, model: str) -> str {
+    let p = provider.trim()
+    let m = model.trim()
+    if m.is_empty() || m == "default" {
+        return p.clone()
+    }
+    let pref = "${p}/"
+    if !p.is_empty() && m.starts_with(pref) {
+        return m.clone()
+    }
+    if p.is_empty() { m.clone() } else { "${p}/${m}" }
+}
+
+pub fn gui_workspace_name(ws: str) -> str {
+    let trimmed = ws.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return "workspace"
+    }
+    let last_sep: i64 = -1i64
+    let end = trimmed.len()
+    while end > 1u64 && (trimmed.byte(end - 1u64) == 47u8 || trimmed.byte(end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    for i in 0..end {
+        let b = trimmed.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep >= 0i64 && (last_sep + 1i64).to_u64() < end {
+        let v: view str = trimmed[(last_sep + 1i64).to_u64()..end]
+        v.to_owned()
+    } else {
+        let v: view str = trimmed[0..end]
+        v.to_owned()
+    }
+}
+
+pub fn gui_filtered_sessions(s: GuiState) -> Vec<SessionSummary> {
+    let q = s.sidebar_filter.trim()
+    if q.is_empty() {
+        return s.app.sessions.clone()
+    }
+    let out: Vec<SessionSummary> = []
+    for item in s.app.sessions {
+        if tui.fuzzy_score(q, item.title) is .Some(_) || tui.fuzzy_score(q, item.model) is .Some(_) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn gui_clip_str(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    if max_bytes <= 3u64 { return "…" }
+    let cut = text.floor_char_boundary(max_bytes - 1u64)
+    let v: view str = text[0..cut]
+    "${v}…"
+}

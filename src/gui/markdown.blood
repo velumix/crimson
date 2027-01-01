@@ -1,0 +1,564 @@
+namespace crimson
+
+priv fn gui_syntax_tone_color(tone: syntax.Tone, c: GuiColors) -> ui.Color {
+    match tone {
+        .Keyword => c.accent_hi
+        .StringLit => c.ok
+        .Comment => c.muted
+        .Number | .Constant => c.orange
+        .Type => c.warn
+        .Function => c.info
+        .Property | .Parameter => c.purple
+        .Addition => c.ok
+        .Deletion => c.danger
+        .Info => c.info
+        _ => c.text
+    }
+}
+
+/// Renders one syntax-highlighted code line inside a GPU fenced code block card using
+/// Blood's first-party `syntax` lexer.
+priv fn draw_gui_code_line(
+    mut v: ui.View<GuiMsg>,
+    line_idx: u64,
+    mut lexer: syntax.Lexer,
+    line: str,
+    c: GuiColors,
+    mono_font: ui.Font,
+    mono_bold: ui.Font,
+) {
+    let num_st = v.style(ui.Style {
+        color: .Some(c.muted.with_alpha(0.55)),
+        font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right),
+    })
+    let plain_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: mono_font,
+    })
+
+    v.row_ix(line_idx, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+        v.text_box("ln", "${line_idx + 1}", .Fixed { pt: 28.0 }, .Hug, num_st)
+        v.spacer("gap", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+        if line.is_empty() {
+            v.text("empty", " ", plain_st)
+            return
+        }
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        if spans.is_empty() || spans.len() > 48u64 {
+            v.text_box("raw", line, .Fill, .Hug, plain_st)
+            return
+        }
+        v.row("toks", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+            let pos: u64 = 0
+            let seg_idx: u64 = 0
+            for sp in spans {
+                if sp.start > pos && sp.start <= line.len() && line.is_char_boundary(pos) && line.is_char_boundary(sp.start) {
+                    let gap: view str = line[pos..sp.start]
+                    v.text_box("g_${seg_idx}", gap.to_owned(), .Hug, .Hug, plain_st)
+                    seg_idx += 1
+                }
+                if sp.end > sp.start && sp.end <= line.len() && line.is_char_boundary(sp.start) && line.is_char_boundary(sp.end) {
+                    let seg: view str = line[sp.start..sp.end]
+                    let is_kw = sp.tone == .Keyword
+                    let tok_st = v.style(ui.Style {
+                        color: .Some(gui_syntax_tone_color(sp.tone, c)),
+                        font: if is_kw { mono_bold } else { mono_font },
+                    })
+                    v.text_box("s_${seg_idx}", seg.to_owned(), .Hug, .Hug, tok_st)
+                    seg_idx += 1
+                    pos = sp.end
+                }
+            }
+            if pos < line.len() && line.is_char_boundary(pos) {
+                let tail: view str = line[pos..]
+                v.text_box("t_end", tail.to_owned(), .Hug, .Hug, plain_st)
+            }
+        }
+    }
+}
+
+priv fn draw_gui_code_block(
+    mut v: ui.View<GuiMsg>,
+    block_idx: u64,
+    lang: str,
+    code_lines: Vec<str>,
+    c: GuiColors,
+) {
+    let raw_code = std.bytes.Bytes.new()
+    for i in 0..code_lines.len() {
+        if i > 0u64 { raw_code.push_byte('\n') }
+        raw_code.push_str(code_lines[i])
+    }
+    let code_str = raw_code.to_str() ?? ""
+    let lang_label = if lang.is_empty() { "code" } else { lang.clone() }
+    let lex_lang = if lang.is_empty() { "blood" } else { lang.clone() }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 10.0,
+        corners: .Squircle,
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(ui.Color.mix_srgb(c.code_bg, c.card, 0.55)),
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let div_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+    let lang_st = v.style(ui.Style {
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+    })
+    let lines_cnt_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    let copy_btn_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(8.0, 3.0),
+        radius: 5.0,
+        corners: .Squircle,
+    })
+    let body_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 9.0),
+    })
+    let mono_font = ui.Font {
+        scale: 12.2 / 13.0,
+        face: ui.FACE_MONO,
+        size_pt: 12.2,
+        explicit_face: true,
+        line_height: 17.5,
+    }
+    let mono_bold = ui.Font {
+        scale: 12.2 / 13.0,
+        face: ui.FACE_MONO,
+        size_pt: 12.2,
+        explicit_face: true,
+        line_height: 17.5,
+    }
+
+    v.col_at("code_blk", block_idx, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
+            v.row("left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("lang", lang_label, lang_st)
+                v.text("cnt", "${code_lines.len()} lines", lines_cnt_st)
+            }
+            v.button_styled("copy", "Copy", copy_btn_st, .CopyText { text: code_str, label: "Copied ${lang_label} snippet" })
+        }
+        v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: body_st }) { mut v =>
+            let lexer = syntax.start(lex_lang)
+            let max_lines: u64 = 120u64
+            let show_n = std.num.min(code_lines.len(), max_lines)
+            for li in 0..show_n {
+                draw_gui_code_line(mut v, li, mut lexer, code_lines[li], c, mono_font, mono_bold)
+            }
+            if code_lines.len() > max_lines {
+                let more = code_lines.len() - max_lines
+                v.text("more", "… (+${more} more lines — click Copy for full block)", lines_cnt_st)
+            }
+        }
+    }
+}
+
+priv fn gui_strip_inline_md(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 1u64 < n && text.byte(i) == '*' && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            continue
+        }
+        if text.byte(i) == '`' {
+            i += 1u64
+            continue
+        }
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Renders one short Markdown line with true inline `**bold**` and `` `code` `` chips.
+/// Falls back to cleanly formatted wrapping prose for longer lines so text never overflows.
+priv fn draw_gui_inline_md(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    text: str,
+    c: GuiColors,
+    body_st: ui.StyleId,
+) {
+    let has_md = text.contains("**") || text.contains("`")
+    if !has_md {
+        v.text_box(key, text, .Fill, .Hug, body_st)
+        return
+    }
+    if text.len() > 86u64 || text.contains("\n") {
+        v.text_box(key, gui_strip_inline_md(text), .Fill, .Hug, body_st)
+        return
+    }
+
+    let bold_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { scale: 14.0 / 13.0, face: ui.FACE_SEMIBOLD, size_pt: 14.0, explicit_face: true, line_height: 22.5 },
+    })
+    let code_pill_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        pad: ui.Insets.xy(5.0, 1.0),
+        radius: 5.0,
+        corners: .Squircle,
+    })
+    let code_txt_st = v.style(ui.Style {
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        let n = text.len()
+        let i: u64 = 0
+        let seg_i: u64 = 0
+        let plain = std.bytes.Bytes.new()
+        while i < n {
+            if i + 1u64 < n && text.byte(i) == '*' && text.byte(i + 1u64) == '*' {
+                let start = i + 2u64
+                let close = start
+                let found = false
+                while close + 1u64 < n {
+                    if text.byte(close) == '*' && text.byte(close + 1u64) == '*' {
+                        found = true
+                        break
+                    }
+                    close += 1u64
+                }
+                if found && close > start {
+                    if !plain.is_empty() {
+                        v.text("p_${seg_i}", plain.to_str() ?? "", body_st)
+                        plain.clear()
+                        seg_i += 1
+                    }
+                    let bv: view str = text[start..close]
+                    v.text("b_${seg_i}", bv.to_owned(), bold_st)
+                    seg_i += 1
+                    i = close + 2u64
+                    continue
+                }
+            }
+            if text.byte(i) == '`' {
+                let start = i + 1u64
+                let close = start
+                let found = false
+                while close < n {
+                    if text.byte(close) == '`' {
+                        found = true
+                        break
+                    }
+                    close += 1u64
+                }
+                if found && close > start {
+                    if !plain.is_empty() {
+                        v.text("p_${seg_i}", plain.to_str() ?? "", body_st)
+                        plain.clear()
+                        seg_i += 1
+                    }
+                    let cv: view str = text[start..close]
+                    v.row("c_${seg_i}", ui.Box { w: .Hug, h: .Hug, style: code_pill_st }) { mut v =>
+                        v.text("t", cv.to_owned(), code_txt_st)
+                    }
+                    seg_i += 1
+                    i = close + 1u64
+                    continue
+                }
+            }
+            plain.push_byte(text.byte(i))
+            i += 1u64
+        }
+        if !plain.is_empty() {
+            v.text("p_${seg_i}", plain.to_str() ?? "", body_st)
+        }
+    }
+}
+
+/// Renders Markdown assistant content into structured native GPU blocks: headings, bullet/numbered
+/// lists, blockquotes, horizontal rules, syntax-highlighted fenced code cards, and clean body copy.
+pub fn draw_gui_markdown(mut v: ui.View<GuiMsg>, text: str, c: GuiColors) {
+    let lines = text.lines()
+    let h1_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { scale: 17.0 / 13.0, face: ui.FACE_BOLD, size_pt: 17.0, explicit_face: true, line_height: 23.0 },
+    })
+    let h2_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { scale: 15.0 / 13.0, face: ui.FACE_BOLD, size_pt: 15.0, explicit_face: true, line_height: 21.0 },
+    })
+    let h3_st = v.style(ui.Style {
+        color: .Some(c.accent_hi),
+        font: ui.Font { scale: 13.5 / 13.0, face: ui.FACE_SEMIBOLD, size_pt: 13.5, explicit_face: true, line_height: 19.5 },
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { scale: 14.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 14.0, explicit_face: true, line_height: 22.5 },
+    })
+    let bullet_dot_st = v.style(ui.Style {
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+    })
+    let quote_box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(c.bg, c.card, 0.55)),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let quote_bar_st = v.style(ui.Style {
+        bg: .Some(c.accent),
+        radius: 2.0,
+    })
+    let quote_txt_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: ui.Font { scale: 13.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 13.0, explicit_face: true, line_height: 19.5 },
+    })
+    let rule_st = v.style(ui.Style {
+        bg: .Some(c.border_soft),
+    })
+
+    let i: u64 = 0
+    let blk: u64 = 0
+    let para = std.bytes.Bytes.new()
+
+    while i < lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+
+        // Fenced code block
+        if trimmed.starts_with("```") {
+            if !para.is_empty() {
+                draw_gui_inline_md(mut v, "p_${blk}", para.to_str() ?? "", c, body_st)
+                para.clear()
+                blk += 1
+            }
+            let lang_v: view str = trimmed[3..]
+            let lang = lang_v.to_owned().trim()
+            let code_lines: Vec<str> = []
+            i += 1
+            while i < lines.len() {
+                if lines[i].trim().starts_with("```") {
+                    i += 1
+                    break
+                }
+                code_lines.push(lines[i].clone())
+                i += 1
+            }
+            draw_gui_code_block(mut v, blk, lang, code_lines, c)
+            blk += 1
+            continue
+        }
+
+        // Blank line flushes accumulated paragraph
+        if trimmed.is_empty() {
+            if !para.is_empty() {
+                draw_gui_inline_md(mut v, "p_${blk}", para.to_str() ?? "", c, body_st)
+                para.clear()
+                blk += 1
+            }
+            i += 1
+            continue
+        }
+
+        // Horizontal rule
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            if !para.is_empty() {
+                draw_gui_inline_md(mut v, "p_${blk}", para.to_str() ?? "", c, body_st)
+                para.clear()
+                blk += 1
+            }
+            v.rect("hr_${blk}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+            blk += 1
+            i += 1
+            continue
+        }
+
+        // Headings
+        if trimmed.starts_with("### ") || trimmed.starts_with("## ") || trimmed.starts_with("# ") {
+            if !para.is_empty() {
+                draw_gui_inline_md(mut v, "p_${blk}", para.to_str() ?? "", c, body_st)
+                para.clear()
+                blk += 1
+            }
+            let (st, heading_txt) = if trimmed.starts_with("### ") {
+                let hv: view str = trimmed[4..]
+                (h3_st, hv.to_owned())
+            } else if trimmed.starts_with("## ") {
+                let hv: view str = trimmed[3..]
+                (h2_st, hv.to_owned())
+            } else {
+                let hv: view str = trimmed[2..]
+                (h1_st, hv.to_owned())
+            }
+            v.text_box("h_${blk}", heading_txt, .Fill, .Hug, st)
+            blk += 1
+            i += 1
+            continue
+        }
+
+        // Blockquote
+        if trimmed.starts_with("> ") || trimmed == ">" {
+            if !para.is_empty() {
+                draw_gui_inline_md(mut v, "p_${blk}", para.to_str() ?? "", c, body_st)
+                para.clear()
+                blk += 1
+            }
+            let qbuf = std.bytes.Bytes.new()
+            while i < lines.len() {
+                let qt = lines[i].trim()
+                if qt.starts_with("> ") {
+                    if !qbuf.is_empty() { qbuf.push_byte('\n') }
+                    let qv: view str = qt[2..]
+                    qbuf.push_str(qv.to_owned())
+                    i += 1
+                } else if qt == ">" {
+                    if !qbuf.is_empty() { qbuf.push_byte('\n') }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            v.row_at("bq", blk, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start, style: quote_box_st }) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: quote_bar_st })
+                draw_gui_inline_md(mut v, "txt", qbuf.to_str() ?? "", c, quote_txt_st)
+            }
+            blk += 1
+            continue
+        }
+
+        // Bullet list item
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• ") {
+            if !para.is_empty() {
+                draw_gui_inline_md(mut v, "p_${blk}", para.to_str() ?? "", c, body_st)
+                para.clear()
+                blk += 1
+            }
+            let body_v: view str = if trimmed.starts_with("• ") {
+                trimmed[4..]
+            } else {
+                trimmed[2..]
+            }
+            v.row_at("li", blk, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("dot", "•", bullet_dot_st)
+                draw_gui_inline_md(mut v, "txt", body_v.to_owned(), c, body_st)
+            }
+            blk += 1
+            i += 1
+            continue
+        }
+
+        // Plain paragraph line
+        if !para.is_empty() { para.push_byte('\n') }
+        para.push_str(line)
+        i += 1
+    }
+
+    if !para.is_empty() {
+        draw_gui_inline_md(mut v, "p_${blk}", para.to_str() ?? "", c, body_st)
+    }
+}
+
+/// Renders tool execution output with colorized unified diff highlighting (`+`, `-`, `@@`, `+++`/`---`).
+pub fn draw_gui_tool_body(mut v: ui.View<GuiMsg>, text: str, expanded: bool, c: GuiColors) {
+    let lines = text.lines()
+    let limit: u64 = if expanded { 100u64 } else { 8u64 }
+    let shown = std.num.min(lines.len(), limit)
+
+    let mono = ui.Font {
+        scale: 11.8 / 13.0,
+        face: ui.FACE_MONO,
+        size_pt: 11.8,
+        explicit_face: true,
+        line_height: 17.0,
+    }
+    let plain_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: mono,
+    })
+    let plain_row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 1.5),
+    })
+    let hdr_row_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        pad: ui.Insets.xy(8.0, 3.0),
+        radius: 5.0,
+    })
+    let hdr_txt_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(11.8, ui.FACE_BOLD),
+    })
+    let hunk_row_st = v.style(ui.Style {
+        bg: .Some(c.info_soft),
+        pad: ui.Insets.xy(8.0, 3.0),
+        radius: 5.0,
+    })
+    let hunk_txt_st = v.style(ui.Style {
+        color: .Some(c.info),
+        font: mono,
+    })
+    let add_bg = if c.is_light { c.diff_add_bg } else { ui.Color.over_srgb(c.code_bg, c.ok, 0.16) }
+    let del_bg = if c.is_light { c.diff_del_bg } else { ui.Color.over_srgb(c.code_bg, c.danger, 0.17) }
+    let add_row_st = v.style(ui.Style {
+        bg: .Some(add_bg),
+        pad: ui.Insets.xy(8.0, 2.0),
+        radius: 4.0,
+    })
+    let add_txt_st = v.style(ui.Style {
+        color: .Some(c.ok),
+        font: mono,
+    })
+    let del_row_st = v.style(ui.Style {
+        bg: .Some(del_bg),
+        pad: ui.Insets.xy(8.0, 2.0),
+        radius: 4.0,
+    })
+    let del_txt_st = v.style(ui.Style {
+        color: .Some(c.danger),
+        font: mono,
+    })
+    let more_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.2, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+
+    v.col("tool_lines", ui.Box { w: .Fill, h: .Hug, gap: 1.5 }) { mut v =>
+        for i in 0..shown {
+            let line = lines[i]
+            let (row_st, txt_st) = if line.starts_with("+++ ") || line.starts_with("--- ") {
+                (hdr_row_st, hdr_txt_st)
+            } else if line.starts_with("@@ ") {
+                (hunk_row_st, hunk_txt_st)
+            } else if line.starts_with("+") {
+                (add_row_st, add_txt_st)
+            } else if line.starts_with("-") {
+                (del_row_st, del_txt_st)
+            } else {
+                (plain_row_st, plain_st)
+            }
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: row_st }) { mut v =>
+                v.text_box("t", if line.is_empty() { " " } else { line }, .Fill, .Hug, txt_st)
+            }
+        }
+        if lines.len() > limit {
+            let rem = lines.len() - limit
+            v.text("more", "… +${rem} more lines (click card header or Ctrl+T to expand)", more_st)
+        }
+    }
+}

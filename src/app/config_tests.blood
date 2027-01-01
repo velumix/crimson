@@ -42,7 +42,9 @@ test "provider presets cli flags onboarding and config persistence work" {
         assert should_auto_oauth(cfg) == .Some("google")
 
         let action = apply_cli_args(mut cfg, ["--model", "gemini-2.5-pro", "--plan", "--ask", "--workspace", "src"])
-        assert action == .RunDesktop
+        assert action == .RunGui
+        let term_action = apply_cli_args(mut cfg, ["--terminal"])
+        assert term_action == .RunDesktop
         let tui_action = apply_cli_args(mut cfg, ["--tui"])
         assert tui_action == .RunTui
         let setup_act = apply_cli_args(mut cfg, ["setup", "--quick"])

@@ -232,7 +232,7 @@ pub fn draw_setup_gui(s: SetupGuiState, mut v: ui.View<SetupMsg>) {
                         }
                         v.text_box(
                             "sub",
-                            "Pure-Blood GPU coding agent, Blood Code Mode, and crsh shell. Installs per-user with zero admin UAC prompt.",
+                            "A native GPU coding studio built in Blood — zero Electron, zero bloat. Includes Blood Code Mode and crsh; installs per-user with zero admin UAC prompt.",
                             .Fill,
                             .Hug,
                             sub_st,

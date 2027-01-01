@@ -1,0 +1,1131 @@
+namespace crimson
+
+priv fn gui_first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { "" } else { lines[0].trim() }
+}
+
+priv fn gui_body_after_first_line(text: str) -> str {
+    if (try text.find("\n")) is .Ok(nl) {
+        if nl + 1u64 < text.len() {
+            let v: view str = text[(nl + 1u64)..]
+            return v.to_owned()
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn gui_clean_tool_summary(line: str) -> str {
+    let t = line.trim()
+    if t.starts_with("✓ ") {
+        let v: view str = t[4u64..]
+        return v.trim()
+    }
+    if t.starts_with("✗ ") {
+        let v: view str = t[4u64..]
+        return v.trim()
+    }
+    t.clone()
+}
+
+priv fn gui_is_worker_tool_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == "cli_run" || low == "spawn_worker" || low == "delegate" || low == "worker"
+        || low.starts_with("worker:") || low.starts_with("agent:") || low.starts_with("cli:")
+}
+
+priv fn gui_worker_badge_style(
+    mut v: ui.View<GuiMsg>,
+    slot: u64,
+    c: GuiColors,
+) -> (str, ui.StyleId) {
+    let idx = slot % 4u64
+    let glyph = match idx {
+        0u64 => "☀"
+        1u64 => "❖"
+        2u64 => "✦"
+        _ => "◉"
+    }
+    let col = match idx {
+        0u64 => c.orange
+        1u64 => c.purple
+        2u64 => c.warn
+        _ => c.info
+    }
+    let st = v.style(ui.Style {
+        color: .Some(col),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+    })
+    (glyph, st)
+}
+
+priv fn gui_tool_icon(tool_name: str) -> str {
+    let low = std.text.ascii_lower_str(tool_name)
+    if low == "run_blood" || low == "sdk_docs" || low.contains("codemode") || low.starts_with("mcp_") {
+        return "⌘"
+    }
+    if low == "run_command" || low == "shell" || low == "bash" || low == "crsh" || low == "exec" {
+        return "›_"
+    }
+    if low == "edit_file" || low == "write_file" || low == "patch_file" || low == "create_file" {
+        return "✎"
+    }
+    if low == "read_file" || low == "list_files" || low == "search_files" || low == "grep" || low == "glob" {
+        return "≡"
+    }
+    if gui_is_worker_tool_name(low) {
+        return "✦"
+    }
+    "⚙"
+}
+
+priv fn gui_summarize_tool_group(msgs: Vec<ChatMessage>, start: u64, end_excl: u64) -> str {
+    let count = end_excl - start
+    if count == 1u64 {
+        let m = msgs[start]
+        let sum = gui_clean_tool_summary(gui_first_line(m.content))
+        if !sum.is_empty() {
+            return gui_clip_str(sum, 82u64)
+        }
+        return if m.tool_name.is_empty() { "Used tool" } else { "Used ${m.tool_name}" }
+    }
+
+    let codemode_n: u64 = 0
+    let edit_n: u64 = 0
+    let read_n: u64 = 0
+    let cmd_n: u64 = 0
+    let other_n: u64 = 0
+    for i in start..end_excl {
+        let low = std.text.ascii_lower_str(msgs[i].tool_name)
+        if low == "run_blood" || low == "sdk_docs" || low.contains("codemode") || low.starts_with("mcp_") {
+            codemode_n += 1
+        } else if low == "edit_file" || low == "write_file" || low == "patch_file" || low == "create_file" || low == "delete_file" {
+            edit_n += 1
+        } else if low == "read_file" || low == "list_files" || low == "search_files" || low == "grep" || low == "glob" || low == "find_files" {
+            read_n += 1
+        } else if low == "run_command" || low == "shell" || low == "bash" || low == "crsh" || low == "exec" {
+            cmd_n += 1
+        } else {
+            other_n += 1
+        }
+    }
+
+    let parts: Vec<str> = []
+    if codemode_n > 0u64 {
+        parts.push("Used Blood Code Mode")
+    }
+    if edit_n == 1u64 {
+        parts.push("edited a file")
+    } else if edit_n > 1u64 {
+        parts.push("edited ${edit_n} files")
+    }
+    if read_n == 1u64 {
+        parts.push("read a file")
+    } else if read_n > 1u64 {
+        parts.push("read ${read_n} files")
+    }
+    if cmd_n == 1u64 {
+        parts.push("ran a command")
+    } else if cmd_n > 1u64 {
+        parts.push("ran ${cmd_n} commands")
+    }
+    if other_n == 1u64 {
+        parts.push("ran 1 tool")
+    } else if other_n > 1u64 {
+        parts.push("ran ${other_n} tools")
+    }
+
+    if parts.is_empty() {
+        return "Completed ${count} steps"
+    }
+    let out = std.bytes.Bytes.new()
+    for p_i in 0..parts.len() {
+        if p_i > 0u64 { out.push_str(", ") }
+        let seg = parts[p_i]
+        if p_i == 0u64 && !seg.is_empty() {
+            // Capitalize first letter cleanly
+            let b0 = seg.byte(0u64)
+            if b0 >= 'a' && b0 <= 'z' {
+                out.push_byte(b0 - 32u8)
+                if seg.len() > 1u64 {
+                    let rest: view str = seg[1u64..]
+                    out.push_str(rest)
+                }
+            } else {
+                out.push_str(seg)
+            }
+        } else {
+            out.push_str(seg)
+        }
+    }
+    out.to_str() ?? "Completed ${count} steps"
+}
+
+priv fn gui_worker_name_from_msg(m: ChatMessage) -> str {
+    let tn = m.tool_name.trim()
+    if tn.starts_with("worker:") && tn.len() > 7u64 {
+        let v: view str = tn[7u64..]
+        return v.trim()
+    }
+    if tn.starts_with("agent:") && tn.len() > 6u64 {
+        let v: view str = tn[6u64..]
+        return v.trim()
+    }
+    if tn.starts_with("cli:") && tn.len() > 4u64 {
+        let v: view str = tn[4u64..]
+        return v.trim()
+    }
+    let first = gui_clean_tool_summary(gui_first_line(m.content))
+    if (try first.find(" ")) is .Ok(sp) {
+        if sp > 0u64 && sp <= 20u64 {
+            let v: view str = first[0..sp]
+            return v.to_owned()
+        }
+    }
+    "Worker"
+}
+
+priv fn gui_has_conversation_turns(msgs: Vec<ChatMessage>) -> bool {
+    for m in msgs {
+        if m.role == .User || m.role == .Assistant {
+            return true
+        }
+    }
+    false
+}
+
+priv fn draw_gui_dot_status(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    w: f32,
+    h: f32,
+    activity_override: f32,
+    _c: GuiColors,
+) {
+    if !s.shader_ready || s.fx == .Off { return }
+    let (ca0, cb, cc) = gui_pack_shader_params(s)
+    let ca = ui.Color { r: ca0.r, g: ca0.g, b: activity_override, a: ca0.a }
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center }) { mut v =>
+        v.canvas_static("led", ui.Size { w, h }) { mut canvas =>
+            canvas.tri(
+                ui.canvas.Pt.new(0.0, 0.0),
+                ui.canvas.Pt.new(w, 0.0),
+                ui.canvas.Pt.new(0.0, h),
+                ca, cb, cc,
+                SHADER_TAG_DOT_STATUS,
+            )
+        }
+    }
+}
+
+priv fn draw_gui_starter_grid(mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let starter_card_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        border: .Some(c.border_soft),
+        hover_border: .Some(c.accent.with_alpha(0.55)),
+        border_w: 1.0,
+        radius: 12.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(14.0),
+        animate: true,
+        fade_enter: true,
+        enter_dy: 4.0,
+    })
+    let starter_title_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+    })
+    let starter_desc_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font { scale: 12.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true, line_height: 17.5 },
+    })
+
+    let starters: Vec<(str, str, str)> = [
+        (
+            "Inspect Workspace",
+            "Map the repo layout, active git branch, and uncommitted changes.",
+            "Summarize this workspace layout, current git branch/status, and key entrypoints.",
+        ),
+        (
+            "Trace Architecture",
+            "Walk through core modules, entrypoints, and how data flows.",
+            "Explain the architecture and key modules of this project concisely.",
+        ),
+        (
+            "Run Build & Tests",
+            "Typecheck, lint, and run the test suite to verify build health.",
+            "Run the project's typecheck and test suite and report any failures.",
+        ),
+        (
+            "Explore Code Mode",
+            "List sandboxed Blood SDK helpers and connected MCP tools.",
+            "/sdk",
+        ),
+    ]
+    let tracks: [ui.GridTrack; 2] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+    v.grid("starters", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, tracks) { mut v =>
+        for si in 0..starters.len() {
+            let (st_title, st_desc, st_prompt) = starters[si]
+            v.col_ix(si, ui.Box { w: .Fill, h: .Fixed { pt: 82.0 }, gap: 5.0, style: starter_card_st }) { mut v =>
+                v.on_click(.UseStarterPrompt { prompt: st_prompt.clone() })
+                v.text("st", st_title, starter_title_st)
+                v.text_box("sd", st_desc, .Fill, .Hug, starter_desc_st)
+            }
+        }
+    }
+
+    let kbd_pill_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let kbd_txt_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let kbd_items: Vec<str> = [
+        "Ctrl+K Cmds", "Ctrl+M Models", "Ctrl+P @File", "Ctrl+` Terminal",
+        "Ctrl+B Sidebar", "Tab Mode", "Esc Stop",
+    ]
+    v.row("kbd_row", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+        for ki in 0..kbd_items.len() {
+            v.row_ix(ki, ui.Box { w: .Hug, h: .Hug, style: kbd_pill_st }) { mut v =>
+                v.text("t", kbd_items[ki], kbd_txt_st)
+            }
+        }
+    }
+}
+
+priv fn draw_gui_welcome(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let hero_card_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 16.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(20.0),
+        animate: true,
+        fade_enter: true,
+        enter_dy: 4.0,
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(24.0, ui.FACE_BOLD),
+    })
+    let ver_pill_st = v.style(ui.Style {
+        bg: .Some(c.accent_soft),
+        border: .Some(c.accent.with_alpha(0.45)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(9.0, 3.0),
+        radius: 12.0,
+        corners: .Capsule,
+    })
+    let ver_txt_st = v.style(ui.Style {
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(11.0, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: ui.Font { scale: 13.5 / 13.0, face: ui.FACE_REGULAR, size_pt: 13.5, explicit_face: true, line_height: 20.0 },
+    })
+    let chip_btn_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(11.0, 6.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let primary_chip_st = v.style(ui.Style {
+        bg: .Some(c.accent_soft),
+        hover_bg: .Some(c.pressed),
+        border: .Some(c.accent.with_alpha(0.5)),
+        border_w: 1.0,
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(11.0, 6.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+
+    v.col("welcome", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        max_w: 840.0,
+        gap: 16.0,
+        pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 12.0 },
+    }) { mut v =>
+        v.col("hero", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: hero_card_st }) { mut v =>
+            if s.shader_ready && s.fx != .Off {
+                let side_w = if s.app.show_sidebar && s.win_w >= 860.0 { GUI_SIDEBAR_W * s.sidebar_anim + 1.0 } else { 0.0 }
+                let term_w = if s.show_terminal && s.term_dock == .Right { gui_term_pane_rect(s).w + 1.0 } else { 0.0 }
+                let avail_w = std.num.max(320.0f32, std.num.min(840.0f32, s.win_w - side_w - term_w - 48.0) - 42.0)
+                let art_h: f32 = 86.0
+                let (ca, cb, cc) = gui_pack_shader_params(s)
+                let plate_bg = if c.is_light { ui.Color.from_rgb(0xF3F4F8, 1.0) } else { ui.Color.from_rgb(0x0D0E12, 1.0) }
+                let oled_st = v.style(ui.Style {
+                    bg: .Some(plate_bg),
+                    border: .Some(c.border_soft),
+                    border_w: 1.0,
+                    radius: 11.0,
+                    corners: .Squircle,
+                    clip_children: true,
+                })
+                v.row("hero_dot_oled", ui.Box { w: .Fill, h: .Fixed { pt: art_h }, style: oled_st }) { mut v =>
+                    v.canvas_static("dot_hero", ui.Size { w: avail_w, h: art_h }) { mut canvas =>
+                        canvas.tri(
+                            ui.canvas.Pt.new(0.0, 0.0),
+                            ui.canvas.Pt.new(avail_w, 0.0),
+                            ui.canvas.Pt.new(0.0, art_h),
+                            ca, cb, cc,
+                            SHADER_TAG_DOT_HERO,
+                        )
+                    }
+                }
+            }
+            v.row("hero_hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                if !s.logo_img.is_none() {
+                    v.image("hero_logo", ui.Size { w: 34.0, h: 34.0 }, s.logo_img)
+                }
+                v.text("hero_title", "Crimson Studio", title_st)
+                v.row("hero_ver", ui.Box { w: .Hug, h: .Hug, style: ver_pill_st }) { mut v =>
+                    v.text("t", "v0.3.1", ver_txt_st)
+                }
+            }
+            v.text_box(
+                "hero_sub",
+                "A native GPU coding studio built in Blood — zero Electron, zero bloat. Bring any model, review clean diffs, and drop into crsh in one keystroke.",
+                .Fill,
+                .Hug,
+                sub_st,
+            )
+            v.row("hero_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let model_lbl = "${gui_clip_str(gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model), 28u64)} ▾"
+                v.button_styled("w_model", model_lbl, primary_chip_st, .OpenModelPicker)
+                v.button_styled("w_files", "@ Attach File", chip_btn_st, .OpenFilePicker)
+                v.button_styled("w_term", "❯ Open crsh Terminal", chip_btn_st, .ToggleTerminal)
+                v.button_styled("w_setup", "⚙ Setup & CLIs", chip_btn_st, .OpenSetupWizard)
+            }
+        }
+
+        draw_gui_starter_grid(mut v, c)
+    }
+}
+
+/// Renders an organized, collapsible group of consecutive tool or worker steps with a
+/// clean 1px vertical guide rail and expandable per-step unified diffs / output.
+priv fn draw_gui_tool_group(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    start_idx: u64,
+    end_excl: u64,
+    c: GuiColors,
+) {
+    let expanded = gui_tool_card_expanded(s, start_idx)
+    let is_worker_group = gui_is_worker_tool_name(s.app.messages[start_idx].tool_name)
+    let count = end_excl - start_idx
+
+    let hdr_st = v.style(ui.Style {
+        hover_bg: .Some(c.hover.with_alpha(0.55)),
+        radius: 8.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(6.0, 4.0),
+        animate: true,
+    })
+    let hdr_open_st = v.style(ui.Style {
+        bg: .Some(c.card.with_alpha(0.55)),
+        hover_bg: .Some(c.hover.with_alpha(0.65)),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(8.0, 4.0),
+        animate: true,
+    })
+    let icon_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(12.2, ui.FACE_MONO),
+    })
+    let sum_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        hover_color: .Some(c.text_soft),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let sum_open_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
+    let chev_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let rail_st = v.style(ui.Style {
+        bg: .Some(c.border_soft),
+    })
+    let child_row_st = v.style(ui.Style {
+        hover_bg: .Some(c.hover.with_alpha(0.45)),
+        radius: 6.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(6.0, 3.0),
+    })
+    let child_txt_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let child_err_st = v.style(ui.Style {
+        color: .Some(c.danger),
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+    })
+    let detail_card_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 9.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(8.0, 7.0),
+    })
+    let copy_btn_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        hover_bg: .Some(c.hover),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(10.5, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(7.0, 2.0),
+        radius: 5.0,
+        corners: .Squircle,
+    })
+
+    // Collect unique worker names if this is an organized worker group
+    let worker_names: Vec<str> = []
+    if is_worker_group {
+        for wi in start_idx..end_excl {
+            let wn = gui_worker_name_from_msg(s.app.messages[wi])
+            let seen = false
+            for ex in worker_names {
+                if ex == wn { seen = true }
+            }
+            if !seen { worker_names.push(wn) }
+        }
+    }
+
+    let summary_text = if is_worker_group {
+        let joined = std.bytes.Bytes.new()
+        for k in 0..worker_names.len() {
+            if k > 0u64 {
+                if k + 1u64 == worker_names.len() { joined.push_str(", and ") } else { joined.push_str(", ") }
+            }
+            joined.push_str(worker_names[k])
+        }
+        "${joined.to_str() ?? "Workers"} finished"
+    } else {
+        gui_summarize_tool_group(s.app.messages, start_idx, end_excl)
+    }
+
+    v.col_ix(start_idx, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.col("tool_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            // Single clean disclosure row (click to expand/collapse the whole run)
+            v.row("hdr", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 7.0,
+                align: .Center,
+                style: if expanded { hdr_open_st } else { hdr_st },
+            }) { mut v =>
+                v.on_click(.ToggleToolCard { idx: start_idx })
+                if is_worker_group {
+                    let badge_n = std.num.min(worker_names.len(), 4u64)
+                    v.row("wicons", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                        for bi in 0..badge_n {
+                            let (glyph, bst) = gui_worker_badge_style(mut v, bi, c)
+                            v.text("wb_${bi}", glyph, bst)
+                        }
+                    }
+                } else {
+                    let lead_icon = if count == 1u64 { gui_tool_icon(s.app.messages[start_idx].tool_name) } else { "⌘" }
+                    v.text("ticon", lead_icon, icon_st)
+                }
+                v.text("tsum", summary_text, if expanded { sum_open_st } else { sum_st })
+                v.text("chev", if expanded { "⌄" } else { "›" }, chev_st)
+            }
+
+            // Expanded 1px vertical-rail activity tree
+            if expanded {
+                v.row("tree_wrap", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 12.0,
+                    align: .Start,
+                    pad: ui.Insets { left: 8.0, top: 2.0, right: 0.0, bottom: 4.0 },
+                }) { mut v =>
+                    v.rect("rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rail_st })
+                    v.col("items", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        let ti = start_idx
+                        while ti < end_excl {
+                            let item = s.app.messages[ti]
+                            // Collapse consecutive identical short `run_blood` calls into "Run blood · N calls"
+                            let low_n = std.text.ascii_lower_str(item.tool_name)
+                            let batch_end = ti + 1u64
+                            if low_n == "run_blood" && gui_body_after_first_line(item.content).is_empty() {
+                                while batch_end < end_excl
+                                    && std.text.ascii_lower_str(s.app.messages[batch_end].tool_name) == "run_blood"
+                                    && gui_body_after_first_line(s.app.messages[batch_end].content).is_empty()
+                                {
+                                    batch_end += 1u64
+                                }
+                            }
+                            let batch_n = batch_end - ti
+                            let is_err = item.content.starts_with("✗")
+                            let detail_body = gui_body_after_first_line(item.content)
+                            let has_detail = !detail_body.is_empty()
+                            // Single-item groups open their diff/output immediately; multi-item groups toggle per row
+                            let show_detail = has_detail && (count == 1u64 || gui_tool_item_expanded(s, ti))
+
+                            v.col_ix(ti, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.row("crow", ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 8.0,
+                                    justify: .SpaceBetween,
+                                    align: .Center,
+                                    style: child_row_st,
+                                }) { mut v =>
+                                    if has_detail {
+                                        v.on_click(.ToggleToolItem { idx: ti })
+                                    }
+                                    v.row("cleft", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        if is_worker_group {
+                                            let wname = gui_worker_name_from_msg(item)
+                                            let wslot: u64 = 0
+                                            for k in 0..worker_names.len() {
+                                                if worker_names[k] == wname { wslot = k }
+                                            }
+                                            let (glyph, bst) = gui_worker_badge_style(mut v, wslot, c)
+                                            v.text("wi", glyph, bst)
+                                        } else {
+                                            v.text("ci", gui_tool_icon(item.tool_name), icon_st)
+                                        }
+                                        let row_lbl = if batch_n > 1u64 {
+                                            "Run blood · ${batch_n} calls"
+                                        } else {
+                                            let s1 = gui_clean_tool_summary(gui_first_line(item.content))
+                                            if s1.is_empty() { item.tool_name.clone() } else { gui_clip_str(s1, 92u64) }
+                                        }
+                                        v.text_box("clbl", row_lbl, .Fill, .Hug, if is_err { child_err_st } else { child_txt_st })
+                                    }
+                                    if has_detail {
+                                        v.row("cright", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                            if show_detail {
+                                                v.button_styled("ccopy", "Copy", copy_btn_st, .CopyText { text: item.content.clone(), label: "Copied output" })
+                                            }
+                                            v.text("cchev", if show_detail { "⌄" } else { "›" }, chev_st)
+                                        }
+                                    }
+                                }
+
+                                if show_detail {
+                                    v.col("cdet", ui.Box { w: .Fill, h: .Hug, style: detail_card_st }) { mut v =>
+                                        draw_gui_tool_body(mut v, detail_body, true, c)
+                                    }
+                                }
+                            }
+                            ti = batch_end
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders an onboarding/setup system message as a clean collapsible vertical-rail worker/setup disclosure
+/// instead of a raw yellow monospace log dump.
+priv fn draw_gui_setup_disclosure(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    idx: u64,
+    m: ChatMessage,
+    c: GuiColors,
+) {
+    let expanded = gui_sys_card_expanded(s, idx)
+    let hdr_st = v.style(ui.Style {
+        hover_bg: .Some(c.hover.with_alpha(0.55)),
+        radius: 8.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(6.0, 4.0),
+        animate: true,
+    })
+    let hdr_open_st = v.style(ui.Style {
+        bg: .Some(c.card.with_alpha(0.60)),
+        hover_bg: .Some(c.hover.with_alpha(0.70)),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(8.0, 4.0),
+        animate: true,
+    })
+    let sum_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(12.2, ui.FACE_REGULAR),
+    })
+    let ok_st = v.style(ui.Style {
+        color: .Some(c.ok),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    let rail_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+    let chip_btn_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        hover_bg: .Some(c.hover),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let cli_row_st = v.style(ui.Style {
+        hover_bg: .Some(c.hover.with_alpha(0.45)),
+        radius: 6.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(6.0, 3.0),
+    })
+
+    // Summarize ready CLIs cleanly from live state
+    let ready_names: Vec<str> = []
+    for cli in s.app.detected_clis {
+        if cli.installed { ready_names.push(cli.label.clone()) }
+    }
+    let active_m = gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model)
+    let hdr_lbl = if ready_names.is_empty() {
+        "Workspace ready · ${active_m}"
+    } else {
+        let joined = std.bytes.Bytes.new()
+        for k in 0..ready_names.len() {
+            if k > 0u64 { joined.push_str(", ") }
+            joined.push_str(ready_names[k])
+        }
+        "${joined.to_str() ?? "CLIs"} ready · ${active_m}"
+    }
+
+    v.col("sys_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("shdr", ui.Box {
+            w: .Hug,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+            style: if expanded { hdr_open_st } else { hdr_st },
+        }) { mut v =>
+            v.on_click(.ToggleSysCard { idx })
+            let dots_n = std.num.max(1u64, std.num.min(ready_names.len(), 4u64))
+            v.row("sdots", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                for bi in 0..dots_n {
+                    let (glyph, bst) = gui_worker_badge_style(mut v, bi, c)
+                    v.text("sb_${bi}", glyph, bst)
+                }
+            }
+            v.text("slbl", hdr_lbl, sum_st)
+            v.text("schev", if expanded { "⌄" } else { "›" }, muted_st)
+        }
+
+        if expanded {
+            v.row("stree", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 12.0,
+                align: .Start,
+                pad: ui.Insets { left: 8.0, top: 2.0, right: 0.0, bottom: 6.0 },
+            }) { mut v =>
+                v.rect("rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rail_st })
+                v.col("sbody", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    for ci in 0..s.app.detected_clis.len() {
+                        let cli = s.app.detected_clis[ci]
+                        v.row_ix(ci, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: cli_row_st }) { mut v =>
+                            v.on_click(.SelectCliBackend { preset: cli.id.clone() })
+                            let (glyph, bst) = gui_worker_badge_style(mut v, ci, c)
+                            v.text("g", if cli.installed { glyph } else { "○" }, if cli.installed { bst } else { muted_st })
+                            let st_s = if cli.installed { "ready · click to switch" } else { "not installed" }
+                            v.text("n", "${cli.label} (${cli.binary})", if cli.installed { sum_st } else { muted_st })
+                            v.text("s", "— ${st_s}", if cli.installed { ok_st } else { muted_st })
+                        }
+                    }
+                    v.text("sdk", "⌘ Blood Code Mode SDK initialized (.crimson/codemode/sdk.blood)", muted_st)
+                    v.row("sacts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.button_styled("sm", "Change Model", chip_btn_st, .OpenModelPicker)
+                        v.button_styled("st", "Open crsh", chip_btn_st, .ToggleTerminal)
+                        v.button_styled("sc", "Copy Full Log", chip_btn_st, .CopyText { text: m.content.clone(), label: "Copied setup log" })
+                        v.button_styled("sd", "Dismiss", chip_btn_st, .ClearChat)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_message_card(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    idx: u64,
+    m: ChatMessage,
+    c: GuiColors,
+) {
+    let copy_btn_st = v.style(ui.Style {
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(7.0, 2.5),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+
+    match m.role {
+        .User => {
+            // Sleek right-aligned warm-accent pill bubble (zero heavy chrome or "YOU" label)
+            let pill_bg = if c.is_light {
+                ui.Color.over_srgb(c.card_elev, c.accent, 0.13)
+            } else {
+                ui.Color.over_srgb(c.card_elev, c.accent, 0.24)
+            }
+            let user_pill_st = v.style(ui.Style {
+                bg: .Some(pill_bg),
+                border: .Some(c.accent.with_alpha(if c.is_light { 0.24 } else { 0.30 })),
+                border_w: 1.0,
+                radius: 18.0,
+                corners: .Squircle,
+                pad: ui.Insets.xy(16.0, 10.0),
+                animate: true,
+                fade_enter: true,
+                enter_dy: 4.0,
+            })
+            let body_st = v.style(ui.Style {
+                color: .Some(c.text),
+                font: ui.Font { scale: 14.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 14.0, explicit_face: true, line_height: 21.5 },
+            })
+            v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, align: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                v.col("user_card", ui.Box { w: .Hug, h: .Hug, max_w: 620.0, style: user_pill_st }) { mut v =>
+                    v.text_box("utxt", m.content, .Hug, .Hug, body_st)
+                }
+            }
+        }
+
+        .Assistant => {
+            v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                // Quiet single-line collapsible Thinking disclosure with 1px vertical rail
+                if !m.thinking.is_empty() {
+                    let think_open = gui_think_card_expanded(s, idx)
+                    let thdr_st = v.style(ui.Style {
+                        hover_bg: .Some(c.hover.with_alpha(0.55)),
+                        radius: 8.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(6.0, 3.0),
+                    })
+                    let thdr_txt = v.style(ui.Style {
+                        color: .Some(c.muted),
+                        hover_color: .Some(c.text_soft),
+                        font: ui.Font.sized(12.8, ui.FACE_REGULAR),
+                    })
+                    let rail_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+                    let think_body_st = v.style(ui.Style {
+                        color: .Some(c.muted),
+                        font: ui.Font { scale: 12.8 / 13.0, face: ui.FACE_REGULAR, size_pt: 12.8, explicit_face: true, line_height: 19.5 },
+                    })
+                    v.col("think_card", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        let chev = if think_open { "⌄" } else { "›" }
+                        v.row("thdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: thdr_st }) { mut v =>
+                            v.on_click(.ToggleThinkCard { idx })
+                            v.text("tlbl", "Thought (${m.thinking.len()} chars)  ${chev}", thdr_txt)
+                        }
+                        if think_open {
+                            v.row("ttrack", ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                gap: 12.0,
+                                align: .Start,
+                                pad: ui.Insets { left: 8.0, top: 2.0, right: 0.0, bottom: 4.0 },
+                            }) { mut v =>
+                                v.rect("rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rail_st })
+                                v.text_box("tbody", m.thinking, .Fill, .Hug, think_body_st)
+                            }
+                        }
+                    }
+                }
+
+                // Pure open-canvas editorial Assistant prose (zero boxy outer border!)
+                if !m.content.is_empty() {
+                    let asst_st = v.style(ui.Style {
+                        pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 6.0 },
+                        animate: true,
+                        fade_enter: true,
+                        enter_dy: 4.0,
+                    })
+                    let quiet_copy_st = v.style(ui.Style {
+                        bg: .Some(c.bg.with_alpha(0.0)),
+                        hover_bg: .Some(c.hover.with_alpha(0.6)),
+                        color: .Some(c.muted.with_alpha(0.45)),
+                        hover_color: .Some(c.text),
+                        font: ui.Font.sized(10.8, ui.FACE_MEDIUM),
+                        pad: ui.Insets.xy(6.0, 2.0),
+                        radius: 5.0,
+                        corners: .Squircle,
+                    })
+                    v.col("asst_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: asst_st }) { mut v =>
+                        draw_gui_markdown(mut v, m.content, c)
+                        v.row("afoot", ui.Box { w: .Fill, h: .Hug, justify: .Start, align: .Center }) { mut v =>
+                            v.button_styled("acopy", "Copy", quiet_copy_st, .CopyText { text: m.content.clone(), label: "Copied response" })
+                        }
+                    }
+                }
+            }
+        }
+
+        .Tool => {
+            draw_gui_tool_group(s, mut v, idx, idx + 1u64, c)
+        }
+
+        .System => {
+            v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                if m.content.starts_with("=== Crimson Setup") {
+                    draw_gui_setup_disclosure(s, mut v, idx, m, c)
+                } else if m.content.starts_with("Error:") {
+                    let err_st = v.style(ui.Style {
+                        bg: .Some(c.danger_soft),
+                        border: .Some(c.danger.with_alpha(0.40)),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(14.0, 10.0),
+                    })
+                    let err_txt = v.style(ui.Style {
+                        color: .Some(c.danger),
+                        font: ui.Font { scale: 13.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 13.0, explicit_face: true, line_height: 19.5 },
+                    })
+                    v.row("sys_card", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Start, gap: 10.0, style: err_st }) { mut v =>
+                        v.text_box("stxt", m.content, .Fill, .Hug, err_txt)
+                        v.button_styled("scopy", "Copy", copy_btn_st, .CopyText { text: m.content.clone(), label: "Copied error" })
+                    }
+                } else {
+                    // Clean collapsible vertical-rail Markdown disclosure for system info (/sdk, /help, etc.)
+                    let lines_n = m.content.lines().len()
+                    let is_long = lines_n > 4u64
+                    let expanded = !is_long || gui_sys_card_expanded(s, idx)
+                    let hdr_st = v.style(ui.Style {
+                        hover_bg: .Some(c.hover.with_alpha(0.55)),
+                        radius: 8.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(6.0, 4.0),
+                    })
+                    let lbl_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.8, ui.FACE_REGULAR) })
+                    let rail_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+                    v.col("sys_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        if is_long {
+                            let first = gui_clip_str(gui_first_line(m.content), 80u64)
+                            v.row("shdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: hdr_st }) { mut v =>
+                                v.on_click(.ToggleSysCard { idx })
+                                v.text("slbl", "ℹ  ${first}  ${if expanded { "⌄" } else { "›" }}", lbl_st)
+                            }
+                        }
+                        if expanded {
+                            v.row("strack", ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                gap: 12.0,
+                                align: .Start,
+                                pad: ui.Insets { left: 8.0, top: 2.0, right: 0.0, bottom: 4.0 },
+                            }) { mut v =>
+                                v.rect("rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rail_st })
+                                v.col("sbody", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                    draw_gui_markdown(mut v, m.content, c)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_streaming_card(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let elapsed = format_elapsed_tenths(s.now_ns, s.app.stream_start_ns)
+    let dot_live = s.shader_ready && s.fx != .Off
+    let muted_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let rail_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+    let think_txt_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font { scale: 12.8 / 13.0, face: ui.FACE_REGULAR, size_pt: 12.8, explicit_face: true, line_height: 19.5 },
+    })
+
+    v.col("stream_wrap", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 2.0, top: 4.0, right: 2.0, bottom: 4.0 } }) { mut v =>
+        // Live streaming prose directly on open canvas (zero boxy border, zero jittery block cursor)
+        if !s.app.streaming_text.is_empty() {
+            draw_gui_markdown(mut v, s.app.streaming_text, c)
+        }
+
+        // Calm minimal "Thinking" / activity line at the bottom of the live stream (matches reference!)
+        v.col("stream_status", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("srow", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if dot_live {
+                    let act_v: f32 = if !s.app.streaming_thinking.is_empty() && s.app.streaming_text.is_empty() { 0.45 } else { 0.92 }
+                    draw_gui_dot_status(s, mut v, "stream_led", 24.0, 12.0, act_v, c)
+                }
+                let status_lbl = if !s.app.streaming_thinking.is_empty() && s.app.streaming_text.is_empty() {
+                    "Thinking"
+                } else if !s.app.status_activity.is_empty() {
+                    s.app.status_activity.clone()
+                } else {
+                    "Thinking"
+                }
+                let el_s = if elapsed.is_empty() { "" } else { " · ${elapsed}" }
+                v.text("slbl", "${status_lbl}${el_s}", muted_st)
+            }
+            if !s.app.streaming_thinking.is_empty() && s.app.cfg.show_thinking {
+                v.row("sthink_rail", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 12.0,
+                    align: .Start,
+                    pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 2.0 },
+                }) { mut v =>
+                    v.rect("rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rail_st })
+                    v.text_box("st_body", s.app.streaming_thinking, .Fill, .Hug, think_txt_st)
+                }
+            }
+        }
+    }
+}
+
+/// Renders the scrollable native GPU transcript viewport with whisper-quiet drafting dot grid.
+pub fn draw_gui_transcript(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let scroll_st = v.style(ui.Style {
+        scroll_fade_top: 14u8,
+    })
+    let bg_st = v.style(ui.Style {
+        bg: .Some(c.bg),
+        clip_children: true,
+    })
+    let jump_bar_st = v.style(ui.Style {
+        bg: .Some(c.bar),
+        pad: ui.Insets.xy(20.0, 5.0),
+        animate: true,
+        fade_enter: true,
+        enter_dy: 6.0,
+    })
+    let jump_btn_st = v.style(ui.Style {
+        bg: .Some(c.accent),
+        hover_bg: .Some(c.accent_hi),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(12.0, 4.0),
+        radius: 12.0,
+        corners: .Capsule,
+        animate: true,
+    })
+    let hist_txt_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+
+    v.col("transcript_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: bg_st }) { mut v =>
+        v.stack("tr_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Layer 0: Whisper-quiet static architectural drafting dot grid
+            if s.shader_ready && s.fx != .Off {
+                let side_w = if s.app.show_sidebar && s.win_w >= 860.0 { GUI_SIDEBAR_W * s.sidebar_anim + 1.0 } else { 0.0 }
+                let term_rect = gui_term_pane_rect(s)
+                let bg_w = std.num.max(200.0f32, s.win_w - side_w - (if s.term_dock == .Right { term_rect.w } else { 0.0 }))
+                let bg_h = std.num.max(160.0f32, s.win_h - GUI_TITLE_BAR_H - GUI_STATUS_BAR_H - 130.0 - (if s.term_dock == .Bottom { term_rect.h } else { 0.0 }))
+                let (ca, cb, cc) = gui_pack_shader_params(s)
+                v.canvas_static("dot_bg", ui.Size { w: bg_w, h: bg_h }) { mut canvas =>
+                    canvas.tri(
+                        ui.canvas.Pt.new(0.0, 0.0),
+                        ui.canvas.Pt.new(bg_w, 0.0),
+                        ui.canvas.Pt.new(0.0, bg_h),
+                        ca, cb, cc,
+                        SHADER_TAG_DOT_BG,
+                    )
+                }
+            }
+
+            // Layer 1: Scrollable welcome / editorial conversation stream
+            v.scroll("gui_transcript", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                style: scroll_st,
+                pad: ui.Insets.xy(24.0, 18.0),
+            }) { mut v =>
+                v.col("center_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    if s.app.messages.is_empty() && !s.app.streaming {
+                        draw_gui_welcome(s, mut v, c)
+                    } else {
+                        v.col("msg_stream", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 14.0 }) { mut v =>
+                            let total = s.app.messages.len()
+                            let start: u64 = if total > 64u64 { total - 64u64 } else { 0u64 }
+                            if start > 0u64 {
+                                v.text("older_hint", "Showing latest 64 of ${total} messages (full history saved in SQLite)", hist_txt_st)
+                            }
+                            let i = start
+                            while i < total {
+                                if s.app.messages[i].role == .Tool {
+                                    let is_w = gui_is_worker_tool_name(s.app.messages[i].tool_name)
+                                    let end_i = i + 1u64
+                                    while end_i < total
+                                        && s.app.messages[end_i].role == .Tool
+                                        && gui_is_worker_tool_name(s.app.messages[end_i].tool_name) == is_w
+                                    {
+                                        end_i += 1u64
+                                    }
+                                    draw_gui_tool_group(s, mut v, i, end_i, c)
+                                    i = end_i
+                                } else {
+                                    draw_gui_message_card(s, mut v, i, s.app.messages[i], c)
+                                    i += 1u64
+                                }
+                            }
+                            if s.app.streaming {
+                                draw_gui_streaming_card(s, mut v, c)
+                            }
+                            // After onboarding/system-only message (0 conversation turns yet), keep starter cards ready!
+                            if !s.app.streaming && !gui_has_conversation_turns(s.app.messages) {
+                                v.spacer("setup_sp", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+                                draw_gui_starter_grid(mut v, c)
+                            }
+                            v.spacer("bottom_pad", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
+                        }
+                    }
+                }
+            }
+        }
+
+        if !s.app.follow_tail && s.transcript_scroll_most > 24.0 && (!s.app.messages.is_empty() || s.app.streaming) {
+            v.row("jump_bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: jump_bar_st }) { mut v =>
+                let lbl = if s.app.streaming {
+                    "Viewing earlier history · live output streaming below"
+                } else {
+                    "Viewing earlier history"
+                }
+                v.text("hlbl", lbl, hist_txt_st)
+                v.button_styled("jump_btn", "↓ Jump to latest", jump_btn_st, .JumpToBottom)
+            }
+        }
+    }
+}

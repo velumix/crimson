@@ -1,0 +1,292 @@
+namespace crimson
+
+priv fn gui_notice_kind(notice: str) -> u8 {
+    let low = std.text.ascii_lower_str(notice)
+    if low.contains("error") || low.contains("failed") || low.contains("denied") {
+        return 2u8
+    }
+    if low.contains("not found") || low.contains("warning") || low.contains("missing") || low.contains("cancelled") {
+        return 1u8
+    }
+    0u8
+}
+
+/// Renders one unified, homogeneous floating composer capsule (with optional integrated top
+/// status strip and seamless inline controls).
+pub fn draw_gui_composer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(c.bg),
+        pad: ui.Insets { left: 24.0, top: 6.0, right: 24.0, bottom: 14.0 },
+    })
+    let is_focused = s.focus_target == .Composer && !gui_has_modal(s)
+    let pulse = gui_active_pulse(s)
+    let comp_bg = if c.is_light { c.card } else { c.card_elev }
+    let cap_bg = ui.Color.mix_srgb(comp_bg, c.bg, if c.is_light { 0.30 } else { 0.28 })
+    let card_border = if s.app.streaming {
+        ui.Color.mix_srgb(c.border_soft, c.accent, 0.22 + pulse * 0.20)
+    } else if is_focused {
+        ui.Color.mix_srgb(c.border_soft, c.border, 0.85)
+    } else {
+        c.border_soft
+    }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(comp_bg),
+        border: .Some(card_border),
+        border_w: 1.0,
+        radius: 18.0,
+        corners: .Squircle,
+        clip_children: true,
+        animate: true,
+    })
+    let body_pad_st = v.style(ui.Style {
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 10.0 },
+    })
+    let div_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+
+    // Seamless flat controls directly on comp_bg (zero dark pill cutouts!)
+    let plus_btn_st = v.style(ui.Style {
+        bg: .Some(comp_bg),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.aligned(16.0, ui.FACE_REGULAR, .Center),
+        radius: 14.0,
+        corners: .Circle,
+    })
+    let subtle_chip_st = v.style(ui.Style {
+        bg: .Some(comp_bg),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(7.0, 4.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let access_col = if s.app.cfg.auto_approve { c.orange } else { c.info }
+    let access_chip_st = v.style(ui.Style {
+        bg: .Some(comp_bg),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(access_col),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(7.0, 4.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let model_chip_st = v.style(ui.Style {
+        bg: .Some(comp_bg),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(7.0, 4.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let think_chip_st = v.style(ui.Style {
+        bg: .Some(comp_bg),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.purple),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(6.0, 4.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let steer_chip_st = v.style(ui.Style {
+        bg: .Some(comp_bg),
+        hover_bg: .Some(c.purple_soft),
+        color: .Some(c.purple),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(8.0, 4.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let has_text = !s.app.editor.text.trim().is_empty()
+    let send_circle_st = v.style(ui.Style {
+        bg: .Some(if has_text { c.accent } else { c.hover }),
+        hover_bg: .Some(if has_text { c.accent_hi } else { c.pressed }),
+        pressed_bg: .Some(ui.Color.mix_srgb(c.accent, c.bg, 0.22)),
+        color: .Some(if has_text { c.on_accent } else { c.muted }),
+        font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center),
+        corners: .Circle,
+        animate: true,
+    })
+    let stop_circle_st = v.style(ui.Style {
+        bg: .Some(if c.is_light { c.text } else { ui.Color.from_rgb(0xF2F3F7, 1.0) }),
+        hover_bg: .Some(c.accent),
+        color: .Some(if c.is_light { c.bg } else { ui.Color.from_rgb(0x0D0E14, 1.0) }),
+        hover_color: .Some(c.on_accent),
+        font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Center),
+        corners: .Circle,
+        animate: true,
+    })
+    let input_txt_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { scale: 14.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 14.0, explicit_face: true, line_height: 21.0 },
+    })
+    let placeholder_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font { scale: 14.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 14.0, explicit_face: true, line_height: 21.0 },
+    })
+
+    let nk = gui_notice_kind(s.app.notice)
+    let n_dot_col = if nk == 2u8 { c.danger } else if nk == 1u8 { c.warn } else { c.ok }
+    let cap_st = v.style(ui.Style {
+        bg: .Some(cap_bg),
+        pad: ui.Insets.xy(16.0, 6.0),
+    })
+    let notice_dot_st = v.style(ui.Style {
+        bg: .Some(n_dot_col),
+        corners: .Circle,
+    })
+    let notice_txt_st = v.style(ui.Style {
+        color: .Some(if nk == 2u8 { c.danger } else if nk == 1u8 { c.warn } else { c.muted }),
+        font: ui.Font.sized(11.6, ui.FACE_REGULAR),
+    })
+    let dismiss_st = v.style(ui.Style {
+        bg: .Some(cap_bg),
+        hover_bg: .Some(c.hover),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+        pad: ui.Insets.xy(6.0, 1.5),
+        radius: 5.0,
+    })
+
+    v.col("composer_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 0.0, style: wrap_st }) { mut v =>
+        // Single unified sculptural composer capsule
+        v.col("composer_card", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 0.0, style: card_st }) { mut v =>
+            // Optional integrated top status strip (homogeneous part of the same rounded container)
+            if !s.app.notice.is_empty() {
+                v.row("notice_bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0, style: cap_st }) { mut v =>
+                    v.row("nl", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.rect("ndot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: notice_dot_st })
+                        v.text_box("ntxt", s.app.notice, .Fill, .Hug, notice_txt_st)
+                    }
+                    v.button_styled("ndismiss", "×", dismiss_st, .DismissNotice)
+                }
+                v.rect("cap_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            }
+
+            // Main input + seamless bottom controls
+            v.col("comp_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: body_pad_st }) { mut v =>
+                let is_empty = s.app.editor.text.is_empty()
+                let line_cnt = s.app.editor.line_count()
+                let editor_h = std.num.max(36.0f32, std.num.min(168.0f32, line_cnt.to_f32() * 21.5 + 8.0))
+                // Smoothly breathing constant-width 1.5pt GPU caret (zero horizontal text shift!)
+                let caret_alpha = if !is_focused {
+                    0.0f32
+                } else if s.fx != .Motion {
+                    0.90f32
+                } else {
+                    let phase = (s.anim_time_s * 5.2)
+                    let wave = 0.5f32 + 0.5f32 * std.f32.cos(phase)
+                    0.12f32 + 0.88f32 * wave * wave
+                }
+                let caret_st = v.style(ui.Style {
+                    bg: .Some(c.accent_hi.with_alpha(caret_alpha)),
+                    radius: 1.0,
+                    corners: .Capsule,
+                })
+
+                let input_area_st = v.style(ui.Style { pad: ui.Insets.xy(2.0, 2.0) })
+                v.scroll("composer_input", ui.Box { w: .Fill, h: .Fixed { pt: editor_h }, style: input_area_st }) { mut v =>
+                    v.col("input_hit", ui.Box { w: .Fill, h: .Hug, min_h: editor_h - 4.0 }) { mut v =>
+                        v.on_click(.FocusComposer)
+                        if is_empty {
+                            let ph = if s.app.streaming { "Steer mid-run…" } else { "Work with Crimson…" }
+                            v.row("ph_row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 18.0 }, style: caret_st })
+                                v.text_box("ph", ph, .Fill, .Hug, placeholder_st)
+                            }
+                        } else {
+                            let pos = s.app.editor.text.floor_char_boundary(
+                                if s.app.editor.cursor > s.app.editor.text.len() { s.app.editor.text.len() } else { s.app.editor.cursor }
+                            )
+                            let lines = s.app.editor.text.lines()
+                            if lines.len() <= 1u64 {
+                                let left_v: view str = s.app.editor.text[0..pos]
+                                let right_v: view str = s.app.editor.text[pos..]
+                                v.row("ed_line0", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                                    if !left_v.is_empty() {
+                                        v.text("ed_l", left_v.to_owned(), input_txt_st)
+                                    }
+                                    v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 18.0 }, style: caret_st })
+                                    if !right_v.is_empty() {
+                                        v.text_box("ed_r", right_v.to_owned(), .Fill, .Hug, input_txt_st)
+                                    }
+                                }
+                            } else {
+                                // Multi-line prompt: render each line cleanly with the stationary GPU caret on the active line
+                                v.col("ed_lines", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                    let off: u64 = 0u64
+                                    for li in 0..lines.len() {
+                                        let ln = lines[li]
+                                        let ln_end = off + ln.len()
+                                        let on_this = pos >= off && pos <= ln_end
+                                        if on_this {
+                                            let rel = ln.floor_char_boundary(pos - off)
+                                            let lv: view str = ln[0..rel]
+                                            let rv: view str = ln[rel..]
+                                            v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                                                if !lv.is_empty() {
+                                                    v.text("l", lv.to_owned(), input_txt_st)
+                                                }
+                                                v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 18.0 }, style: caret_st })
+                                                if !rv.is_empty() {
+                                                    v.text_box("r", rv.to_owned(), .Fill, .Hug, input_txt_st)
+                                                }
+                                            }
+                                        } else {
+                                            v.text_box("ln_${li}", if ln.is_empty() { " " } else { ln }, .Fill, .Hug, input_txt_st)
+                                        }
+                                        off = ln_end + 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Single clean seamless bottom row
+                v.row("comp_bot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                    v.row("cb_left", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        v.button_box("c_file", "+", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, plus_btn_st, .OpenFilePicker)
+                        let acc_lbl = if s.app.cfg.mode == .Plan {
+                            "Plan only"
+                        } else if s.app.cfg.auto_approve {
+                            "Full access"
+                        } else {
+                            "Ask before edit"
+                        }
+                        v.button_styled("c_acc", acc_lbl, access_chip_st, .ToggleApproval)
+                        v.button_styled("c_cmd", "/ Commands", subtle_chip_st, .OpenPalette)
+                        if !is_empty {
+                            v.button_styled("c_clear", "Clear", subtle_chip_st, .ClearComposer)
+                        }
+                    }
+
+                    v.row("cb_right", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        let model_short = gui_clip_str(gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model), 24u64)
+                        v.button_styled("c_model", model_short, model_chip_st, .OpenModelPicker)
+                        v.button_styled("c_think", thinking_level_label(s.app.cfg.thinking_level), think_chip_st, .CycleThinking)
+                        if s.app.streaming {
+                            if has_text {
+                                v.button_styled("btn_steer", "Steer", steer_chip_st, .SteerPrompt)
+                            }
+                            v.button_box("btn_stop", "■", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, stop_circle_st, .CancelRequest)
+                        } else {
+                            v.button_box("btn_send", "↑", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, send_circle_st, .SubmitPrompt)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,6 +1,7 @@
 // 1. Install strip tabs + click-to-copy (blood-lang.org style)
 const INSTALL_COMMANDS = {
-  win: "git clone https://github.com/velumix/crimson && cd crimson && blood build --release -o crimson.exe && .\\crimson.exe",
+  win: "git clone https://github.com/velumix/crimson && cd crimson && powershell -ExecutionPolicy Bypass -File installer\\build-installer.ps1",
+  winbin: "git clone https://github.com/velumix/crimson && cd crimson && blood build --release -o crimson.exe && .\\crimson.exe",
   unix: "git clone https://github.com/velumix/crimson && cd crimson && blood build --release -o crimson && ./crimson",
   codemode: "crimson codemode init && crimson mcp-serve   # 2-tool Blood Code Mode MCP server",
   crsh: "blood build crimson.sh.main --release -o crsh.exe && .\\crsh.exe install-shell",
@@ -46,12 +47,12 @@ if (installCmd) {
   });
 }
 
-// 2. Interactive TUI view tabs
+// 2. Interactive Native GPU Studio showcase tabs
 document.querySelectorAll(".tui-tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     const target = btn.getAttribute("data-tab");
     document.querySelectorAll(".tui-tab").forEach((b) => b.removeAttribute("data-current"));
-    document.querySelectorAll(".tui-pane").forEach((p) => p.classList.remove("is-active"));
+    document.querySelectorAll(".tui-pane, .gui-shot-pane").forEach((p) => p.classList.remove("is-active"));
     btn.setAttribute("data-current", "");
     const pane = document.getElementById(`pane-${target}`);
     if (pane) pane.classList.add("is-active");

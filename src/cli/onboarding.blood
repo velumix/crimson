@@ -1,5 +1,39 @@
 namespace crimson
 
+priv fn clean_cli_probe_summary(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let n = trimmed.len()
+        let i: u64 = 0
+        let seg = std.bytes.Bytes.new()
+        while i < n {
+            let b = trimmed.byte(i)
+            if b == 0xE2u8 && i + 2u64 < n {
+                let b1 = trimmed.byte(i + 1u64)
+                if b1 == 0x94u8 || b1 == 0x95u8 || b1 == 0x96u8 || b1 == 0x97u8 {
+                    i += 3u64
+                    continue
+                }
+            }
+            if b == 'T' && seg.is_empty() && i + 1u64 < n && trimmed.byte(i + 1u64) == ' ' {
+                i += 2u64
+                continue
+            }
+            seg.push_byte(b)
+            i += 1u64
+        }
+        let clean = (seg.to_str() ?? "").trim()
+        if clean.is_empty() || clean == "|" || clean == "-" { continue }
+        if !out.is_empty() {
+            out.push_str(" · ")
+        }
+        out.push_str(clean)
+    }
+    out.to_str() ?? ""
+}
+
 /// Runs Crimson's refined OpenCode-first onboarding setup:
 /// 1) Detects OpenCode, Antigravity (`agy`), Muse, and ChatGPT (`codex`) on PATH.
 /// 2) Inspects OpenCode version, stored auth, and MCP config.
@@ -69,14 +103,16 @@ pub fn run_opencode_onboarding_setup(
         }
         log.push_str("OpenCode environment:\n")
         if !oc_ver.is_empty() { log.push_str("  version: $oc_ver\n") }
-        if !oc_auth.is_empty() {
-            log.push_str("  auth: ${oc_auth.replace("\n", " | ")}\n")
+        let clean_auth = clean_cli_probe_summary(oc_auth)
+        if !clean_auth.is_empty() {
+            log.push_str("  auth: $clean_auth\n")
         }
         if chosen_model != "default" {
             log.push_str("  ready model: $chosen_model\n")
         }
-        if !oc_mcp.is_empty() {
-            log.push_str("  mcp: ${oc_mcp.replace("\n", " | ")}\n")
+        let clean_mcp = clean_cli_probe_summary(oc_mcp)
+        if !clean_mcp.is_empty() {
+            log.push_str("  mcp: $clean_mcp\n")
         }
         log.push_byte('\n')
     } else {

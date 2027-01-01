@@ -1,0 +1,1561 @@
+namespace crimson
+
+priv fn gui_transcript_scroll_id(s: GuiState) -> ui.Id {
+    let body = ui.key("gui_stack").child("gui_root").child("gui_body")
+    let agent_col = if (s.show_terminal || s.term_anim > 0.02) && s.term_dock == .Right {
+        body.child("main_split_h").child("agent_col")
+    } else {
+        body.child("agent_col")
+    }
+    agent_col.child("transcript_pane").child("tr_stack").child("gui_transcript")
+}
+
+priv fn gui_sidebar_filter_id() -> ui.Id {
+    ui.key("gui_stack").child("gui_root").child("gui_body").child("gui_sidebar").child("sidebar_filter")
+}
+
+priv fn gui_editor_backspace_word(mut ed: PromptEditor) {
+    if ed.cursor == 0u64 || ed.text.is_empty() { return }
+    while ed.cursor > 0u64 {
+        let prev = prev_char_boundary(ed.text, ed.cursor)
+        let b = ed.text.byte(prev)
+        if b != ' ' && b != '\t' && b != '\n' { break }
+        ed.backspace()
+    }
+    while ed.cursor > 0u64 {
+        let prev = prev_char_boundary(ed.text, ed.cursor)
+        let b = ed.text.byte(prev)
+        if b == ' ' || b == '\t' || b == '\n' { break }
+        ed.backspace()
+    }
+}
+
+priv fn gui_scroll_transcript_by(
+    mut s: GuiState,
+    mut scene: ui.Scene<GuiMsg>,
+    dy: f32,
+    now_ns: u64,
+) -> bool {
+    let tid = gui_transcript_scroll_id(s)
+    if scene.scroll_range_of(tid) is .Some(range) {
+        let moved = scene.eph.scroll_by(tid, dy, range.most, now_ns)
+        let cur = scene.scroll_of(tid)
+        s.transcript_scroll_y = cur
+        s.transcript_scroll_most = range.most
+        if dy < 0.0 && range.most > 0.0 {
+            s.app.follow_tail = false
+        } else if (range.most - cur) < 16.0 {
+            s.app.follow_tail = true
+        }
+        return moved
+    }
+    false
+}
+
+priv fn gui_handle_composer_key(
+    mut s: GuiState,
+    mut scene: ui.Scene<GuiMsg>,
+    ev: ui.engine.HostEvent,
+    sh: ui.Window,
+    now_ns: u64,
+) -> bool needs { ui.WindowHost } {
+    let is_ctrl = (ev.mods & 8u32) != 0u32 || (ev.mods & 1u32) != 0u32
+    let is_shift = (ev.mods & 2u32) != 0u32
+    let is_alt = (ev.mods & 4u32) != 0u32
+
+    if ev.kind == ui.engine.EV_COMMIT {
+        let txt = fetch_ime_text(sh, ev)
+        if !txt.is_empty() {
+            s.app.editor.insert_text(txt.replace("\r\n", "\n").replace("\r", "\n"))
+            return true
+        }
+        return false
+    }
+
+    if ev.kind == ui.engine.EV_TEXT {
+        if !is_ctrl && !is_alt && ev.b >= 32i32 {
+            s.app.editor.insert_scalar(ev.b.to_u32())
+            return true
+        }
+        return false
+    }
+
+    if ev.kind != ui.engine.EV_KEY { return false }
+
+    // Ctrl chords inside composer
+    if is_ctrl {
+        if ev.a == 118i32 || ev.a == 86i32 { // Ctrl+V paste
+            if sh.clipboard_read() is .Some(clip) {
+                if !clip.is_empty() {
+                    s.app.editor.insert_text(clip.replace("\r\n", "\n").replace("\r", "\n"))
+                    return true
+                }
+            }
+            return true
+        }
+        if ev.a == 117i32 || ev.a == 85i32 { // Ctrl+U clear
+            s.app.editor.clear()
+            return true
+        }
+        if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+            gui_editor_backspace_word(mut s.app.editor)
+            return true
+        }
+        if ev.a == ui.engine.HOST_KEY_HOME {
+            let _ = gui_scroll_transcript_by(mut s, mut scene, -1_000_000.0, now_ns)
+            return true
+        }
+        if ev.a == ui.engine.HOST_KEY_END {
+            s.app.follow_tail = true
+            s.need_scroll_bottom = true
+            return true
+        }
+        if ev.a == 111i32 || ev.a == 79i32 { // Ctrl+O thinking
+            s.pending_app_msgs.push(.ToggleThinking)
+            return true
+        }
+        if ev.a == 116i32 || ev.a == 84i32 { // Ctrl+T tool diffs
+            s.pending_app_msgs.push(.ToggleExpandTools)
+            return true
+        }
+        if is_shift && (ev.a == 65i32 || ev.a == 97i32) { // Ctrl+Shift+A approval
+            s.pending_app_msgs.push(.ToggleApproval)
+            return true
+        }
+        return false
+    }
+
+    if ev.a == ui.engine.HOST_KEY_ESCAPE {
+        if s.app.streaming {
+            s.pending_app_msgs.push(.CancelRequest)
+            return true
+        }
+        if !s.app.notice.is_empty() {
+            s.app.notice = ""
+            return true
+        }
+        return false
+    }
+    if ev.a == ui.engine.HOST_KEY_TAB && !is_shift && !is_alt {
+        s.pending_app_msgs.push(.ToggleMode)
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_ENTER {
+        if is_shift || is_alt {
+            s.app.editor.insert_newline()
+        } else if s.app.streaming && !s.app.editor.text.trim().is_empty() {
+            let txt = s.app.editor.submit()
+            if !txt.is_empty() {
+                s.pending_steer = .Some(txt.clone())
+                s.app.notice = "Queued mid-run steer: ${txt}"
+            }
+        } else if !s.app.editor.text.trim().is_empty() {
+            s.pending_submit = true
+            s.need_scroll_bottom = true
+        }
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_SPACE && !is_alt {
+        s.app.editor.insert_scalar(32u32)
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+        s.app.editor.backspace()
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_DELETE {
+        s.app.editor.delete_forward()
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_LEFT {
+        s.app.editor.move_left()
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_RIGHT {
+        s.app.editor.move_right()
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_HOME {
+        s.app.editor.move_home()
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_END {
+        s.app.editor.move_end()
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_UP {
+        if is_shift || is_alt {
+            let _ = gui_scroll_transcript_by(mut s, mut scene, -120.0, now_ns)
+        } else {
+            s.app.editor.history_prev()
+        }
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_DOWN {
+        if is_shift || is_alt {
+            let _ = gui_scroll_transcript_by(mut s, mut scene, 120.0, now_ns)
+        } else {
+            s.app.editor.history_next()
+        }
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_PAGE_UP {
+        let _ = gui_scroll_transcript_by(mut s, mut scene, -360.0, now_ns)
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_PAGE_DOWN {
+        let _ = gui_scroll_transcript_by(mut s, mut scene, 360.0, now_ns)
+        return true
+    }
+    false
+}
+
+/// Handles global GUI keyboard shortcuts before modal/pane routing.
+priv fn gui_try_global_shortcut(mut s: GuiState, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != ui.engine.EV_KEY { return false }
+    let is_ctrl = (ev.mods & 8u32) != 0u32 || (ev.mods & 1u32) != 0u32
+    let is_shift = (ev.mods & 2u32) != 0u32
+
+    // Modal-level fast keys for Approval / OAuth / Onboarding
+    if s.app.pending_approval is .Some(_) {
+        if !is_ctrl && (ev.a == 121i32 || ev.a == 89i32 || ev.a == ui.engine.HOST_KEY_ENTER) {
+            s.pending_app_msgs.push(.ApproveTool { approved: true })
+            return true
+        }
+        if !is_ctrl && (ev.a == 110i32 || ev.a == 78i32 || ev.a == ui.engine.HOST_KEY_ESCAPE) {
+            s.pending_app_msgs.push(.ApproveTool { approved: false })
+            return true
+        }
+        return false
+    }
+    if s.app.oauth_prompt is .Some(_) {
+        if ev.a == ui.engine.HOST_KEY_ESCAPE {
+            s.pending_app_msgs.push(.CancelRequest)
+            return true
+        }
+        return false
+    }
+    if s.app.show_onboarding {
+        if ev.a == ui.engine.HOST_KEY_ESCAPE {
+            if s.app.onboarding_step == 2u8 {
+                s.pending_app_msgs.push(.CancelRequest)
+            } else {
+                s.pending_app_msgs.push(.CloseSetupWizard)
+            }
+            return true
+        }
+        return false
+    }
+
+    if !is_ctrl {
+        if ev.a == ui.engine.HOST_KEY_F1 && s.focus_target != .Terminal && !gui_has_modal(s) {
+            s.pending_app_msgs.push(.OpenPalette)
+            return true
+        }
+        return false
+    }
+
+    // Ctrl+` or Ctrl+J -> Toggle integrated crsh terminal drawer
+    if !is_shift && (ev.a == 96i32 || ev.a == 126i32 || ev.a == 106i32 || ev.a == 74i32) {
+        s.show_terminal = !s.show_terminal
+        if s.show_terminal {
+            s.focus_target = .Terminal
+            if s.term_tabs.is_empty() {
+                s.pending_term_actions.push(.NewTab { kind: .Shell })
+            } else {
+                s.pending_term_actions.push(.ResizeAll)
+            }
+        } else {
+            s.focus_target = .Composer
+        }
+        s.accent_flash = 0.6
+        s.chrome_dirty = true
+        return true
+    }
+
+    // Ctrl+Shift+B -> Cycle GPU shader FX
+    if is_shift && (ev.a == 66i32 || ev.a == 98i32) && s.shader_ready {
+        s.fx = match s.fx {
+            .Motion => .Still
+            .Still => .Off
+            .Off => .Motion
+        }
+        if s.fx == .Motion { s.accent_flash = 0.65 }
+        s.chrome_dirty = true
+        return true
+    }
+
+    // Ctrl+Shift+T -> New crsh tab in drawer
+    if is_shift && (ev.a == 84i32 || ev.a == 116i32) {
+        s.show_terminal = true
+        s.focus_target = .Terminal
+        s.pending_term_actions.push(.NewTab { kind: .Shell })
+        return true
+    }
+
+    // Ctrl+Shift+L -> New Linux WSL tab in drawer
+    if is_shift && (ev.a == 76i32 || ev.a == 108i32) && !s.wsl_exe.is_empty() {
+        s.show_terminal = true
+        s.focus_target = .Terminal
+        s.pending_term_actions.push(.NewTab { kind: .Linux })
+        return true
+    }
+
+    if is_shift { return false }
+
+    // Ctrl+K -> Command Palette
+    if ev.a == 107i32 || ev.a == 75i32 {
+        if s.app.show_palette {
+            s.app.show_palette = false
+        } else {
+            s.pending_app_msgs.push(.OpenPalette)
+        }
+        return true
+    }
+    // Ctrl+M -> Model Picker
+    if ev.a == 109i32 || ev.a == 77i32 {
+        if s.app.show_model_picker {
+            s.app.show_model_picker = false
+        } else {
+            s.pending_app_msgs.push(.OpenModelPicker)
+        }
+        return true
+    }
+    // Ctrl+P -> File Picker (@file)
+    if ev.a == 112i32 || ev.a == 80i32 {
+        if s.app.show_file_picker {
+            s.app.show_file_picker = false
+        } else {
+            s.pending_app_msgs.push(.OpenFilePicker)
+        }
+        return true
+    }
+    // Ctrl+B -> Toggle Sessions Sidebar
+    if ev.a == 98i32 || ev.a == 66i32 {
+        s.app.show_sidebar = !s.app.show_sidebar
+        if s.show_terminal { s.pending_term_actions.push(.ResizeAll) }
+        s.chrome_dirty = true
+        return true
+    }
+    // Ctrl+N -> New Session
+    if ev.a == 110i32 || ev.a == 78i32 && s.focus_target != .Terminal {
+        s.pending_app_msgs.push(.NewSession)
+        s.focus_target = .Composer
+        return true
+    }
+    false
+}
+
+priv fn drain_gui_side_effects(
+    mut state: GuiState,
+    mut term_sessions: Vec<Option<ui.terminal.LocalSession>>,
+    mut sh: ui.Window,
+    now_ns: u64,
+    job_ch: std.sync.Channel<WorkerJob>,
+    approval_ch: std.sync.Channel<bool>,
+    steer_ch: std.sync.Channel<str>,
+    cancel_flag: Shared<Atomic<u64>>,
+) -> bool needs {
+    ui.WindowHost,
+    WinChrome,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    sql.Db,
+} {
+    let dirty = false
+
+    // 1. Native clipboard copies
+    let clip_opt = std.mem.replace(mut state.pending_copy, .None)
+    if move clip_opt is .Some(clip_txt) {
+        let _ = sh.clipboard_write(clip_txt)
+        dirty = true
+    }
+
+    // 2. Native window caption actions (minimize / maximize / hide-to-tray)
+    if state.pending_win_action != 0u8 {
+        let act = state.pending_win_action
+        state.pending_win_action = 0u8
+        if act == 1u8 {
+            WinChrome.minimize()
+        } else if act == 2u8 {
+            WinChrome.toggle_maximize()
+            state.win_maximized = WinChrome.is_maximized() != 0u32
+            state.chrome_dirty = true
+            dirty = true
+        } else if act == 3u8 {
+            WinChrome.hide_to_tray()
+        }
+    }
+
+    // 3. Mid-run steering
+    let steer_opt = std.mem.replace(mut state.pending_steer, .None)
+    if move steer_opt is .Some(steer_msg) {
+        let _ = steer_ch.send(move steer_msg)
+        dirty = true
+    }
+
+    // 4. Queued AppMsgs -> Crimson's canonical `handle_app_msg`
+    if !state.pending_app_msgs.is_empty() {
+        let queued = std.mem.replace(mut state.pending_app_msgs, [])
+        for amsg in move queued {
+            let act = handle_app_msg(
+                mut state.app,
+                move amsg,
+                { move job => let _ = job_ch.send(move job) },
+                { approved => let _ = approval_ch.send(approved) },
+                { rid => Shared.with(cancel_flag, { a => a.store(rid, .SeqCst) }) },
+            )
+            if act == .Quit {
+                state.should_quit = true
+            }
+            dirty = true
+        }
+    }
+
+    // 5. Prompt submission -> Crimson's canonical `submit_prompt`
+    if state.pending_submit {
+        state.pending_submit = false
+        let act = submit_prompt(
+            mut state.app,
+            { move job => let _ = job_ch.send(move job) },
+            { approved => let _ = approval_ch.send(approved) },
+            { rid => Shared.with(cancel_flag, { a => a.store(rid, .SeqCst) }) },
+            { msg => let _ = steer_ch.send(msg.clone()) },
+        )
+        if act == .Quit {
+            state.should_quit = true
+        }
+        state.need_scroll_bottom = true
+        dirty = true
+    }
+
+    // 6. Terminal zoom & drawer PTY actions
+    if state.pending_term_zoom != 0.0 {
+        let next_sz = state.term_font_size + state.pending_term_zoom
+        state.pending_term_zoom = 0.0
+        state.term_font_size = if next_sz < DT_MIN_FONT_PT { DT_MIN_FONT_PT } else if next_sz > DT_MAX_FONT_PT { DT_MAX_FONT_PT } else { next_sz }
+        state.term_metrics = measure_mono_metrics(sh, state.term_font_size)
+        state.pending_term_actions.push(.ResizeAll)
+        dirty = true
+    }
+
+    if !state.pending_term_actions.is_empty() {
+        let tacts = std.mem.replace(mut state.pending_term_actions, [])
+        let need_resize = false
+        for ta in move tacts {
+            match ta {
+                .NewTab { kind } => {
+                    let _ = gui_spawn_term_tab(mut state, mut term_sessions, kind, now_ns)
+                    need_resize = true
+                }
+                .CloseTab { idx } => {
+                    gui_close_term_tab(mut state, mut term_sessions, idx, mut sh)
+                    need_resize = true
+                }
+                .Tool { tool } => {
+                    let idx = state.term_active_idx
+                    if idx < state.term_tabs.len() {
+                        let inp: ui.terminal.PaneInput = match tool {
+                            .Find => .OpenFind
+                            .Copy => .Copy
+                            .Paste => .Paste("")
+                        }
+                        let acts: Vec<ui.terminal.PaneAction> = []
+                        state.term_tabs[idx].pane.handle_input(inp, now_ns, mut acts)
+                        drain_pane_actions(mut state.term_tabs[idx], mut term_sessions, idx, move acts, now_ns, mut sh)
+                    }
+                }
+                .ResizeAll => {
+                    need_resize = true
+                }
+            }
+            dirty = true
+        }
+        if need_resize {
+            gui_resize_all_term_tabs(mut state, mut term_sessions, now_ns, mut sh)
+        }
+    }
+
+    dirty
+}
+
+priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
+    std.sys.Host,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.tasks.Tasks,
+    ui.WindowHost,
+    WinChrome,
+    pty.PtySys,
+    terminal.TermWakeSys,
+    terminal.TermWakeCtlSys,
+    http.Client,
+    sql.Db,
+} {
+    let init_w: f32 = 1380.0
+    let init_h: f32 = 880.0
+    state.win_w = init_w
+    state.win_h = init_h
+
+    let sh = ui.Window.open(
+        init_w,
+        init_h,
+        "Crimson",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Standard {
+            min_w_pt: 820.0,
+            min_h_pt: 520.0,
+        },
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("crimson: failed to open native GPU GUI window (use --tui for terminal mode)")
+        return 2u8
+    }
+    defer sh.close()
+
+    // Upload Crimson's RGBA app logo onto the GPU
+    let logo_dim = WinChrome.logo_dim().to_u64()
+    let logo_img = if logo_dim > 0u64 {
+        let logo_bytes_n = logo_dim * logo_dim * 4u64
+        let logo_buf = std.buf.filled<u8>(logo_bytes_n, 0u8)
+        let copied = WinChrome.copy_logo_rgba(mut std.buf.slice_mut<u8>(mut logo_buf, 0u64, logo_bytes_n), 0u32)
+        if copied.to_u64() == logo_bytes_n {
+            sh.upload_image(std.buf.slice<u8>(logo_buf, 0u64, logo_bytes_n), logo_dim, logo_dim)
+        } else {
+            ui.ImageId.none()
+        }
+    } else {
+        ui.ImageId.none()
+    }
+    defer sh.release_image(logo_img)
+    state.logo_img = logo_img
+
+    let scene = ui.Scene.open<GuiMsg>(65536u64, init_w, init_h)
+    defer scene.close()
+
+    // Resolve paths for integrated crsh / Linux drawer
+    let self_exe = std.sys.Process.self_path() ?? "crimson.exe"
+    let dir_of_self = {
+        let last_sep: i64 = -1i64
+        for idx in 0..self_exe.len() {
+            let ch = self_exe.byte(idx)
+            if ch == 47u8 || ch == 92u8 { last_sep = idx.to_i64() }
+        }
+        if last_sep >= 0i64 { self_exe[0u64..last_sep.to_u64()] } else { "." }
+    }
+    let flavor = std.path.host_flavor()
+    let pty_exe = if std.os.target() is .Windows {
+        let crsh_sib = std.path.join_in(flavor, dir_of_self, "crsh.exe")
+        let cli_sib = std.path.join_in(flavor, dir_of_self, "crimson-cli.exe")
+        if std.sys.Fs.exists(crsh_sib) ?? false {
+            crsh_sib
+        } else if std.sys.Fs.exists(cli_sib) ?? false {
+            cli_sib
+        } else {
+            self_exe.clone()
+        }
+    } else {
+        self_exe.clone()
+    }
+    state.self_exe = pty_exe.clone()
+    let raw_ws = state.app.cfg.workspace.trim()
+    let resolved_ws = if raw_ws.is_empty() || raw_ws == "." {
+        std.sys.Fs.resolve(".") ?? raw_ws.clone()
+    } else {
+        raw_ws.clone()
+    }
+    state.workspace_display = gui_workspace_name(resolved_ws)
+    state.shell_args = if std.text.ascii_lower_str(pty_exe).ends_with("crsh.exe") { ["--repl"] } else { ["sh"] }
+    state.wsl_exe = if std.os.target() is .Windows {
+        wsl_program(std.sys.Env.var("SystemRoot") ?? "C:\\Windows")
+    } else { "" }
+    state.wsl_args = wsl_options(std.sys.Env.var("CRSH_WSL_DISTRO") ?? "", std.sys.Env.var("CRSH_WSL_USER") ?? "")
+    state.term_metrics = measure_mono_metrics(sh, state.term_font_size)
+
+    let t_start = ui.WindowHost.now_ns()
+    state.now_ns = t_start
+    state.last_anim_ns = t_start
+    state.now_unix_s = now_unix_s()
+    state.accent_flash = 0.0
+    state.fx = match std.sys.Env.var("CRIMSON_FX") ?? "motion" {
+        "off" => .Off
+        "still" => .Still
+        _ => .Motion
+    }
+    if std.os.target() is .Windows {
+        state.shader_pending = sh.reload_shaders(std.bytes.of_str(RETRO_HLSL))
+    }
+    gui_begin_boot(mut state, t_start)
+
+    // Activate native Windows 10/11 borderless integrated titlebar, taskbar icon & system tray
+    state.native_chrome = true
+    let (init_lw, init_rw) = gui_estimate_chrome_bounds(state)
+    let chrome_ok = WinChrome.init(GUI_TITLE_BAR_H, init_lw, init_rw, 0u32) != 0u32
+    state.native_chrome = chrome_ok
+    if chrome_ok {
+        state.win_maximized = WinChrome.is_maximized() != 0u32
+        state.chrome_dirty = true
+    }
+    defer WinChrome.cleanup_tray()
+
+    let term_sessions: Vec<Option<ui.terminal.LocalSession>> = []
+    defer gui_close_all_term_tabs(mut state, move term_sessions, mut sh)
+
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+
+    let tx_ch = std.sync.Channel.new<AppMsg>(256)
+    defer std.sync.Channel.release(tx_ch)
+    let job_ch = std.sync.Channel.new<WorkerJob>(16)
+    defer std.sync.Channel.release(job_ch)
+    let approval_ch = std.sync.Channel.new<bool>(8)
+    defer std.sync.Channel.release(approval_ch)
+    let steer_ch = std.sync.Channel.new<str>(16)
+    defer std.sync.Channel.release(steer_ch)
+    let cancel_flag = Shared.new_atomic<u64>(0u64)
+    defer Shared.release_atomic(move cancel_flag)
+
+    scope {
+        let worker = fork {
+            let worker_cancel = cancel_flag.share()
+            defer Shared.release_atomic(move worker_cancel)
+            agent_worker_loop(job_ch, tx_ch, approval_ch, steer_ch, worker_cancel, waker)
+        }
+
+        let watch_ws = state.app.cfg.workspace.clone()
+        let watch_waker = wake.waker()
+        let watch_stop = Shared.new_atomic<u64>(0u64)
+        defer Shared.release_atomic(move watch_stop)
+        let watcher = fork {
+            let stop = watch_stop.share()
+            defer Shared.release_atomic(move stop)
+            let last_fp = harness_fingerprint(watch_ws)
+            loop {
+                std.sys.Clock.sleep(std.time.millis(1200i64))
+                if Shared.with(stop, { a => a.load(.SeqCst) }) != 0u64 { break }
+                let fp = harness_fingerprint(watch_ws)
+                if fp != last_fp {
+                    last_fp = fp
+                    let _ = tx_ch.send(.ReloadHarness)
+                    let _ = watch_waker.wake()
+                }
+            }
+        }
+
+        // If user disabled FX, run startup hydration synchronously before first paint
+        if state.boot_stage >= 5u8 {
+            state.app.git_branch = detect_git_branch(state.app.cfg.workspace)
+            reload_harness(mut state.app)
+            state.app.workspace_files = collect_workspace_files(state.app.cfg.workspace, 500)
+            state.app.detected_clis = detect_installed_clis(state.app.shell.base_env)
+            init_app_sessions(mut state.app)
+            if should_show_onboarding(state.app.cfg) {
+                state.app.show_onboarding = true
+                state.app.onboarding_step = 0u8
+                state.app.notice = "Welcome! Step 1: Set up with OpenCode, or pick Antigravity, Muse, or ChatGPT."
+            } else if state.app.cfg.provider == .CliOpenCode {
+                state.app.opencode_warm_status = "warming..."
+                let _ = job_ch.send(.WarmupOpenCode {
+                    workspace: state.app.cfg.workspace.clone(),
+                    base_env: state.app.shell.base_env.clone(),
+                })
+            }
+        }
+
+        let ev_buf = std.buf.filled<ui.engine.HostEvent>(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+        let read_buf = std.bytes.Bytes.with_capacity(65_536u64)
+        let shader_log = std.buf.filled<u8>(512u64, 0u8)
+        let incoming_msgs: Vec<AppMsg> = []
+
+        // Render initial frame immediately so window appears crisp on first paint (<30ms)
+        scene.invalidate()
+        let init_kind = scene.step_host_with(state, mut sh, draw_gui)
+        let _ = sh.present(mut scene, init_kind, true)
+
+        while !state.should_quit && sh.is_open() {
+            let ev_n = sh.poll(GUI_POLL_WAIT_MS, mut std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64))
+            let now_ns = ui.WindowHost.now_ns()
+            state.now_ns = now_ns
+            state.now_unix_s = now_unix_s()
+
+            let any_dirty = state.chrome_dirty
+
+            if state.shader_pending {
+                let status = sh.shader_reload_status(mut std.buf.slice_mut<u8>(mut shader_log, 0u64, 512u64))
+                if status.state == ui.SHADER_RELOAD_OK || status.state == ui.SHADER_RELOAD_ERROR {
+                    state.shader_pending = false
+                    state.shader_ready = status.state == ui.SHADER_RELOAD_OK
+                    if state.shader_ready { any_dirty = true }
+                }
+            }
+
+            // Phased startup hydration (1 step per frame so the GPU dot-matrix loader stays 60 FPS smooth)
+            if state.boot_stage < 4u8 {
+                let boot_ms = if now_ns > state.boot_start_ns { (now_ns - state.boot_start_ns) / 1_000_000u64 } else { 0u64 }
+                if state.boot_stage == 0u8 {
+                    if !state.shader_pending || boot_ms >= 260u64 {
+                        state.boot_stage = 1u8
+                        state.boot_label = "loading harness"
+                        any_dirty = true
+                    }
+                } else if state.boot_stage == 1u8 && state.boot_progress >= 0.22 {
+                    state.app.git_branch = detect_git_branch(state.app.cfg.workspace)
+                    reload_harness(mut state.app)
+                    state.boot_stage = 2u8
+                    state.boot_label = "indexing workspace"
+                    any_dirty = true
+                } else if state.boot_stage == 2u8 && state.boot_progress >= 0.45 {
+                    state.app.workspace_files = collect_workspace_files(state.app.cfg.workspace, 500)
+                    state.app.detected_clis = detect_installed_clis(state.app.shell.base_env)
+                    state.boot_stage = 3u8
+                    state.boot_label = "restoring sessions"
+                    any_dirty = true
+                } else if state.boot_stage == 3u8 && state.boot_progress >= 0.70 {
+                    init_app_sessions(mut state.app)
+                    if should_show_onboarding(state.app.cfg) {
+                        state.app.show_onboarding = true
+                        state.app.onboarding_step = 0u8
+                        state.app.notice = "Welcome! Step 1: Set up with OpenCode, or pick Antigravity, Muse, or ChatGPT."
+                    } else if state.app.cfg.provider == .CliOpenCode {
+                        state.app.opencode_warm_status = "warming..."
+                        let _ = job_ch.send(.WarmupOpenCode {
+                            workspace: state.app.cfg.workspace.clone(),
+                            base_env: state.app.shell.base_env.clone(),
+                        })
+                    }
+                    state.boot_stage = 4u8
+                    state.boot_label = "ready"
+                    any_dirty = true
+                }
+            }
+
+            // 1. Drain worker channel messages (streaming deltas, tool outputs, OAuth, models)
+            incoming_msgs.clear()
+            let got = tx_ch.drain(mut incoming_msgs)
+            if got > 0u64 {
+                let drained = std.mem.replace(mut incoming_msgs, [])
+                for wmsg in move drained {
+                    let act = handle_app_msg(
+                        mut state.app,
+                        move wmsg,
+                        { move job => let _ = job_ch.send(move job) },
+                        { approved => let _ = approval_ch.send(approved) },
+                        { rid => Shared.with(cancel_flag, { a => a.store(rid, .SeqCst) }) },
+                    )
+                    if act == .Quit { state.should_quit = true }
+                    if state.app.follow_tail { state.need_scroll_bottom = true }
+                    any_dirty = true
+                }
+            }
+
+            // 2. Process native window & input events
+            for ei in 0..ev_n {
+                let ev = std.buf.get<ui.engine.HostEvent>(ev_buf, ei)
+                if ev.kind == ui.engine.EV_QUIT {
+                    state.should_quit = true
+                    break
+                }
+                if ev.kind == ui.engine.EV_FOCUS || ev.kind == ui.engine.EV_BLUR {
+                    state.focused = ev.kind == ui.engine.EV_FOCUS
+                    state.term_pointer_down = false
+                    if ev.kind == ui.engine.EV_BLUR {
+                        let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                    }
+                    any_dirty = true
+                    continue
+                }
+                if ev.kind == ui.engine.EV_RESIZE {
+                    let nw = ev.a.to_f32() / 16.0
+                    let nh = ev.b.to_f32() / 16.0
+                    if nw >= 100.0 && nh >= 100.0 {
+                        state.win_w = nw
+                        state.win_h = nh
+                        state.chrome_dirty = true
+                        if state.show_terminal {
+                            state.pending_term_actions.push(.ResizeAll)
+                        }
+                    }
+                    if state.native_chrome {
+                        state.win_maximized = WinChrome.is_maximized() != 0u32
+                    }
+                    let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                    any_dirty = true
+                    continue
+                }
+
+                // Track pointer coordinates & separate terminal drawer pane hits from GUI controls
+                let term_rect = gui_term_pane_rect(state)
+                if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+                    let px = ev.a.to_f32() / 16.0
+                    let py = ev.b.to_f32() / 16.0
+                    state.pointer_x = px
+                    state.pointer_y = py
+
+                    let in_term = !gui_has_modal(state) && gui_point_in_rect(px, py, term_rect)
+                    if ev.kind == ui.engine.EV_DOWN {
+                        if in_term {
+                            state.term_pointer_down = true
+                            state.focus_target = .Terminal
+                        } else {
+                            state.term_pointer_down = false
+                            if state.focus_target == .Terminal {
+                                state.focus_target = .Composer
+                            }
+                        }
+                    }
+                    let to_term = state.term_pointer_down || (in_term && ev.kind != ui.engine.EV_UP)
+                    if ev.kind == ui.engine.EV_UP {
+                        state.term_pointer_down = false
+                    }
+                    if to_term && state.term_active_idx < state.term_tabs.len() {
+                        let ti = state.term_active_idx
+                        let adj_ev = ui.engine.HostEvent {
+                            kind: ev.kind,
+                            mods: ev.mods,
+                            a: ev.a - (term_rect.x * 16.0).to_i32(),
+                            b: ev.b - (term_rect.y * 16.0).to_i32(),
+                            t_ns: ev.t_ns,
+                        }
+                        let ime_str = fetch_ime_text(sh, ev)
+                        let ctx = ui.terminal.InputContext {
+                            overlay_open: !(state.term_tabs[ti].pane.overlay is ui.terminal.Overlay.None),
+                            has_selection: state.term_tabs[ti].pane.selected_html() is .Some(_),
+                            platform: ui.terminal.HostPlatform.current(),
+                        }
+                        let pane_size = state.term_tabs[ti].pane.snap.size
+                        if ui.terminal.translate_host_event(
+                            adj_ev,
+                            state.term_metrics,
+                            pane_size,
+                            px - term_rect.x,
+                            py - term_rect.y,
+                            ctx,
+                            ime_str,
+                            mut state.term_tabs[ti].tracker,
+                        ) is .Some(pane_inp) {
+                            let acts: Vec<ui.terminal.PaneAction> = []
+                            state.term_tabs[ti].pane.handle_input(pane_inp, now_ns, mut acts)
+                            drain_pane_actions(mut state.term_tabs[ti], mut term_sessions, ti, move acts, now_ns, mut sh)
+                        }
+                        any_dirty = true
+                        continue
+                    }
+
+                    let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                    any_dirty = true
+                    continue
+                }
+
+                if ev.kind == ui.engine.EV_SCROLL {
+                    if !gui_has_modal(state) && gui_point_in_rect(state.pointer_x, state.pointer_y, term_rect) && state.term_active_idx < state.term_tabs.len() {
+                        let ti = state.term_active_idx
+                        let ctx = ui.terminal.InputContext {
+                            overlay_open: !(state.term_tabs[ti].pane.overlay is ui.terminal.Overlay.None),
+                            has_selection: state.term_tabs[ti].pane.selected_html() is .Some(_),
+                            platform: ui.terminal.HostPlatform.current(),
+                        }
+                        let pane_size = state.term_tabs[ti].pane.snap.size
+                        if ui.terminal.translate_host_event(
+                            ev,
+                            state.term_metrics,
+                            pane_size,
+                            state.pointer_x - term_rect.x,
+                            state.pointer_y - term_rect.y,
+                            ctx,
+                            "",
+                            mut state.term_tabs[ti].tracker,
+                        ) is .Some(pane_inp) {
+                            let acts: Vec<ui.terminal.PaneAction> = []
+                            state.term_tabs[ti].pane.handle_input(pane_inp, now_ns, mut acts)
+                            drain_pane_actions(mut state.term_tabs[ti], mut term_sessions, ti, move acts, now_ns, mut sh)
+                        }
+                        any_dirty = true
+                        continue
+                    }
+                    // Track user upward scroll to pause follow_tail
+                    if ev.b > 0i32 && !gui_has_modal(state) {
+                        state.app.follow_tail = false
+                    }
+                    let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                    any_dirty = true
+                    continue
+                }
+
+                // Keyboard, text & IME events
+                if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
+                    if gui_try_global_shortcut(mut state, ev) {
+                        any_dirty = true
+                        continue
+                    }
+
+                    // Active modals route directly into `pkg/ui` (native v.field + v.on_key)
+                    if gui_has_modal(state) {
+                        let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                        any_dirty = true
+                        continue
+                    }
+
+                    // Focused sidebar session search field
+                    let focused_id = scene.focused()
+                    if focused_id == gui_sidebar_filter_id() {
+                        if ev.kind == ui.engine.EV_KEY && (ev.a == ui.engine.HOST_KEY_ESCAPE || ev.a == ui.engine.HOST_KEY_ENTER) {
+                            scene.input_with(mut state, .Focus { id: ui.Id.none() }, draw_gui, on_gui_msg)
+                            state.focus_target = .Composer
+                            any_dirty = true
+                            continue
+                        }
+                        let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                        any_dirty = true
+                        continue
+                    }
+
+                    // Integrated terminal drawer owns keys when focused
+                    if state.show_terminal && state.focus_target == .Terminal && state.term_active_idx < state.term_tabs.len() {
+                        let ti = state.term_active_idx
+                        let ime_str = fetch_ime_text(sh, ev)
+                        let ctx = ui.terminal.InputContext {
+                            overlay_open: !(state.term_tabs[ti].pane.overlay is ui.terminal.Overlay.None),
+                            has_selection: state.term_tabs[ti].pane.selected_html() is .Some(_),
+                            platform: ui.terminal.HostPlatform.current(),
+                        }
+                        let pane_size = state.term_tabs[ti].pane.snap.size
+                        if ui.terminal.translate_host_event(
+                            ev,
+                            state.term_metrics,
+                            pane_size,
+                            state.pointer_x - term_rect.x,
+                            state.pointer_y - term_rect.y,
+                            ctx,
+                            ime_str,
+                            mut state.term_tabs[ti].tracker,
+                        ) is .Some(pane_inp) {
+                            let acts: Vec<ui.terminal.PaneAction> = []
+                            state.term_tabs[ti].pane.handle_input(pane_inp, now_ns, mut acts)
+                            drain_pane_actions(mut state.term_tabs[ti], mut term_sessions, ti, move acts, now_ns, mut sh)
+                        }
+                        any_dirty = true
+                        continue
+                    }
+
+                    // Default: Prompt Composer
+                    if gui_handle_composer_key(mut state, mut scene, ev, sh, now_ns) {
+                        any_dirty = true
+                    }
+                }
+            }
+
+            // 3. Windows system tray context menu
+            if state.native_chrome {
+                let tcmd = WinChrome.poll_tray_cmd()
+                if tcmd == 1u32 {
+                    state.pending_app_msgs.push(.NewSession)
+                    any_dirty = true
+                } else if tcmd == 2u32 {
+                    state.show_terminal = true
+                    state.focus_target = .Terminal
+                    state.pending_term_actions.push(.NewTab { kind: .Shell })
+                    any_dirty = true
+                } else if tcmd == 3u32 {
+                    state.should_quit = true
+                    break
+                }
+            }
+
+            // 4. Execute queued DB / Worker / PTY / Clipboard / WinChrome side effects
+            if drain_gui_side_effects(
+                mut state,
+                mut term_sessions,
+                mut sh,
+                now_ns,
+                job_ch,
+                approval_ch,
+                steer_ch,
+                cancel_flag,
+            ) {
+                any_dirty = true
+            }
+            if state.should_quit { break }
+
+            // 5. Update WinChrome drag bounds when layout changed
+            if state.chrome_dirty && state.native_chrome {
+                let (lw, rw) = gui_estimate_chrome_bounds(state)
+                WinChrome.set_drag_bounds(GUI_TITLE_BAR_H, lw, rw)
+            }
+            state.chrome_dirty = false
+
+            // 6. Step smooth 60 FPS GPU animations & composer caret blink
+            if gui_step_animations(mut state, now_ns) {
+                any_dirty = true
+            }
+
+            // 7. Poll embedded terminal drawer PTY sessions
+            let dead_term: Option<u64> = .None
+            for i in 0..state.term_tabs.len() {
+                if i < term_sessions.len() {
+                    let sess_opt = std.mem.replace(mut term_sessions[i], .None)
+                    if move sess_opt is .Some(sess) {
+                        if sess.has_pending_tx() {
+                            try {
+                                let _ = sess.flush_tx()?
+                            } catch {
+                                std.sys.IoError { .. } => { state.term_tabs[i].exited = true }
+                            }
+                        }
+                        let fed_actions: Vec<ui.terminal.PaneAction> = []
+                        for _ in 0..8 {
+                            read_buf.clear()
+                            let poll_res = try {
+                                sess.poll_read(mut read_buf)?
+                            } catch {
+                                std.sys.IoError { .. } => ui.terminal.PollRead.Eof
+                            }
+                            match poll_res {
+                                .Ready(_) => {
+                                    state.term_tabs[i].pane.feed(read_buf.view_of(), now_ns, mut fed_actions)
+                                }
+                                .Pending => break
+                                .Eof => {
+                                    state.term_tabs[i].exited = true
+                                    break
+                                }
+                            }
+                        }
+                        let status = sess.try_wait()
+                        if status is .Some(_) {
+                            state.term_tabs[i].exited = true
+                        }
+                        if state.term_tabs[i].kind == .Linux && (status is .Some(code)) && code != .Exited(0u32) {
+                            state.term_tabs[i].title = "Linux · stopped"
+                            state.term_tabs[i].exited = false
+                            let _ = sess.kill_and_close()
+                        } else {
+                            put_session(mut term_sessions, i, .Some(move sess))
+                        }
+                        if !fed_actions.is_empty() {
+                            drain_pane_actions(mut state.term_tabs[i], mut term_sessions, i, move fed_actions, now_ns, mut sh)
+                        }
+                    }
+                }
+                let tick_acts: Vec<ui.terminal.PaneAction> = []
+                state.term_tabs[i].pane.tick(now_ns, mut tick_acts)
+                drain_pane_actions(mut state.term_tabs[i], mut term_sessions, i, move tick_acts, now_ns, mut sh)
+                if state.term_tabs[i].pane.has_pending_media_sync() {
+                    state.term_tabs[i].pane.sync_gpu_media(mut sh)
+                }
+                if state.term_tabs[i].pane.dirty {
+                    any_dirty = true
+                }
+                if state.term_tabs[i].exited && dead_term is .None {
+                    dead_term = .Some(i)
+                }
+            }
+            if dead_term is .Some(didx) {
+                gui_close_term_tab(mut state, mut term_sessions, didx, mut sh)
+                any_dirty = true
+            }
+
+            // 8. Present native GPU frame + auto-scroll transcript tail
+            if any_dirty || scene.wants_frame() {
+                scene.invalidate()
+                let kind = scene.step_host_with(state, mut sh, draw_gui)
+                let tid = gui_transcript_scroll_id(state)
+                if scene.scroll_range_of(tid) is .Some(range) {
+                    let cur_y = scene.scroll_of(tid)
+                    state.transcript_scroll_y = cur_y
+                    state.transcript_scroll_most = range.most
+                    if (state.need_scroll_bottom || state.app.follow_tail) && range.most > cur_y + 0.5 {
+                        let _ = scene.eph.scroll_by(tid, range.most - cur_y, range.most, now_ns)
+                        state.transcript_scroll_y = range.most
+                        let kind2 = scene.step_host_with(state, mut sh, draw_gui)
+                        let _ = sh.present(mut scene, kind2, scene.wants_frame())
+                    } else {
+                        if !state.app.follow_tail && range.most > 0.0 && (range.most - cur_y) < 16.0 {
+                            state.app.follow_tail = true
+                        }
+                        let _ = sh.present(mut scene, kind, scene.wants_frame())
+                    }
+                } else {
+                    let _ = sh.present(mut scene, kind, scene.wants_frame())
+                }
+                state.need_scroll_bottom = false
+                for i in 0..state.term_tabs.len() {
+                    state.term_tabs[i].pane.mark_presented()
+                }
+            }
+        }
+
+        // Clean worker & watcher shutdown
+        let stop_id = if state.app.onboarding_request_id > 0 {
+            state.app.onboarding_request_id
+        } else if state.app.oauth_request_id > 0 {
+            state.app.oauth_request_id
+        } else {
+            state.app.active_request_id
+        }
+        Shared.with(cancel_flag, { a => a.store(stop_id, .SeqCst) })
+        std.sync.Channel.close(approval_ch)
+        std.sync.Channel.close(steer_ch)
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.join_ok(move worker)
+        Shared.with(watch_stop, { a => a.store(1u64, .SeqCst) })
+        std.tasks.Task.join_ok(move watcher)
+    }
+
+    0u8
+}
+
+/// Entrypoint for Crimson's dedicated Agent-first Native GPU GUI window (`crimson` / `crimson --gui`).
+pub fn run_crimson_gui(cfg: Config) -> u8 needs {
+    std.sys.Host,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.tasks.Tasks,
+    ui.WindowHost,
+    WinChrome,
+    pty.PtySys,
+    terminal.TermWakeSys,
+    terminal.TermWakeCtlSys,
+    http.Client,
+} {
+    let db_path = cfg.db_path.clone()
+    let state = GuiState.new(cfg)
+    state.app.shell.load_host_env()
+    let upd_notice = update_cached_notice()
+    if !upd_notice.is_empty() {
+        state.app.notice = upd_notice
+    }
+
+    try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            run_crimson_gui_with_db(mut state)
+        }
+    } catch {
+        err => {
+            state.app.notice = "SQLite file fallback to memory: $err"
+            try {
+                provide { sql.sqlite.Memory } {
+                    run_crimson_gui_with_db(mut state)
+                }
+            } catch {
+                mem_err => {
+                    std.sys.Stdio.eprintln("crimson: failed to initialize session store: $mem_err")
+                    1u8
+                }
+            }
+        }
+    }
+}
+
+/// Populates deterministic rich sample data for offscreen GPU screenshot verification.
+priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
+    let low = std.text.ascii_lower_str(scene_name.trim())
+    state.app.git_branch = "main"
+    state.app.cfg.workspace = "C:\\Users\\TheRe\\Desktop\\crimson"
+    state.app.cfg.provider = .Anthropic
+    state.app.cfg.model = "claude-sonnet-4-6"
+    state.app.cfg.api_key = "demo-connected"
+    state.app.active_title = "Native GPU GUI Architecture"
+    state.app.active_session_id = 1
+    state.app.session_tokens = 14_820
+    state.app.session_cost_micro_usd = 42_500
+    state.app.workspace_files = [
+        "main.blood", "package.blood", "cli_args.blood", "config.blood",
+        "gui/state.blood", "gui/view.blood", "gui/markdown.blood", "gui/transcript.blood",
+        "gui/composer.blood", "gui/sidebar.blood", "gui/modals.blood", "gui/terminal_drawer.blood",
+    ]
+    state.now_unix_s = 1_700_000_000
+    state.app.sessions = [
+        SessionSummary { id: 1, title: "Native GPU GUI Architecture", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 9200, completion_tokens: 5620, updated_at: 1_700_000_000 },
+        SessionSummary { id: 2, title: "Optimize Blood Code Mode Bridge", provider: "opencode", model: "default", prompt_tokens: 4100, completion_tokens: 1850, updated_at: 1_699_998_200 },
+        SessionSummary { id: 3, title: "crsh Phase 1 Typed Row Pipelines", provider: "antigravity", model: "gemini-2.5-pro", prompt_tokens: 6400, completion_tokens: 2300, updated_at: 1_699_985_600 },
+        SessionSummary { id: 4, title: "Fix WinChrome Maximized Hit Test", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 2100, completion_tokens: 980, updated_at: 1_699_913_600 },
+    ]
+
+    if low == "light" {
+        state.app.cfg.theme_name = "light"
+        state.app.palette = builtin_theme_palette("light")
+    } else if low == "midnight" {
+        state.app.cfg.theme_name = "midnight"
+        state.app.palette = builtin_theme_palette("midnight")
+    } else if low == "amber" {
+        state.app.cfg.theme_name = "amber"
+        state.app.palette = builtin_theme_palette("amber")
+    }
+
+    if low == "welcome" || low == "boot" || low == "onboarding" {
+        state.app.active_title = "New Session"
+        state.app.messages = []
+        if low == "boot" {
+            state.boot_stage = 2u8
+            state.boot_progress = 0.68
+            state.boot_fade = 1.0
+            state.boot_label = "indexing workspace"
+        } else if low == "onboarding" {
+            state.app.show_onboarding = true
+            state.app.onboarding_step = 0u8
+            state.app.detected_clis = [
+                CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", role_hint: "Primary workspace setup", installed: true, resolved_path: "opencode" },
+                CliBackendInfo { id: "antigravity", label: "Antigravity", binary: "agy", role_hint: "Google Antigravity CLI", installed: true, resolved_path: "agy" },
+                CliBackendInfo { id: "muse", label: "Muse", binary: "muse", role_hint: "Meta Muse coding CLI", installed: false, resolved_path: "" },
+                CliBackendInfo { id: "chatgpt", label: "ChatGPT", binary: "codex", role_hint: "OpenAI Codex CLI", installed: false, resolved_path: "" },
+            ]
+        }
+        return
+    }
+
+    if low == "setup-done" {
+        state.app.active_title = "New Session"
+        state.app.detected_clis = [
+            CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", role_hint: "Primary setup", installed: true, resolved_path: "opencode" },
+            CliBackendInfo { id: "antigravity", label: "Antigravity", binary: "agy", role_hint: "Antigravity CLI", installed: true, resolved_path: "agy" },
+            CliBackendInfo { id: "muse", label: "Muse", binary: "muse", role_hint: "Muse CLI", installed: true, resolved_path: "muse" },
+            CliBackendInfo { id: "chatgpt", label: "ChatGPT", binary: "codex", role_hint: "Codex CLI", installed: false, resolved_path: "" },
+        ]
+        state.app.messages = [
+            ChatMessage {
+                id: 1,
+                session_id: 1,
+                role: .System,
+                content: "=== Crimson Setup & Onboarding (OpenCode-First) ===\nDetected 3/4 CLIs ready.\nBlood Code Mode SDK ready at .crimson/codemode/sdk.blood",
+            },
+        ]
+        state.toggled_sys_cards = [0u64]
+        state.app.notice = "Onboarding complete! Active: opencode (3/4 CLIs ready)"
+        return
+    }
+
+    if low == "workers" {
+        state.app.messages = [
+            ChatMessage { id: 1, session_id: 1, role: .User, content: "do it all." },
+            ChatMessage { id: 2, session_id: 1, role: .Assistant, content: "I'll trace how the workspace handles sessions, diffs, and workers first, then wire the collapsible trees and verify all tests pass." },
+            ChatMessage { id: 3, session_id: 1, role: .Tool, tool_name: "worker:OpenCode", content: "✓ OpenCode started working" },
+            ChatMessage { id: 4, session_id: 1, role: .Tool, tool_name: "worker:Antigravity", content: "✓ Antigravity started working" },
+            ChatMessage { id: 5, session_id: 1, role: .Tool, tool_name: "worker:Muse", content: "✓ Muse started working" },
+            ChatMessage { id: 6, session_id: 1, role: .Tool, tool_name: "worker:OpenCode", content: "✓ OpenCode finished\nVerified 14 layout bounds and unified diff styling." },
+            ChatMessage { id: 7, session_id: 1, role: .Tool, tool_name: "worker:Antigravity", content: "✓ Antigravity finished\nUpdated shader uniforms and spring physics." },
+            ChatMessage { id: 8, session_id: 1, role: .Tool, tool_name: "worker:Muse", content: "✓ Muse finished\nAll 64 tests green." },
+            ChatMessage { id: 9, session_id: 1, role: .Tool, tool_name: "run_blood", content: "✓ Run blood" },
+            ChatMessage { id: 10, session_id: 1, role: .Tool, tool_name: "run_blood", content: "✓ Run blood" },
+            ChatMessage { id: 11, session_id: 1, role: .Tool, tool_name: "run_blood", content: "✓ Run blood" },
+            ChatMessage { id: 12, session_id: 1, role: .Tool, tool_name: "sdk_docs", content: "✓ Sdk docs" },
+            ChatMessage { id: 13, session_id: 1, role: .Tool, tool_name: "read_file", content: "✓ Read gui/transcript.blood" },
+            ChatMessage {
+                id: 14,
+                session_id: 1,
+                role: .Tool,
+                tool_name: "edit_file",
+                content: "✓ Edited gui/view.blood (+14 / -3)\n--- a/gui/view.blood\n+++ b/gui/view.blood\n@@ -218,7 +218,12 @@\n     v.row(\"gui_body\", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>\n-        draw_legacy_terminal_tabs(s, mut v)\n+        if show_side {\n+            draw_gui_sidebar(s, mut v, c, side_w_pt)\n+        }\n+        draw_gui_transcript(s, mut v, c)\n+        draw_gui_composer(s, mut v, c)\n     }",
+            },
+            ChatMessage { id: 15, session_id: 1, role: .Tool, tool_name: "run_command", content: "✓ Ran blood check; blood lint; blood test\nok: check\nok: 0 lint findings\nok passed=64 failed=0" },
+            ChatMessage { id: 16, session_id: 1, role: .Assistant, content: "All worker passes are complete and the full suite is green. Consecutive Code Mode calls, file edits, and shell commands now roll up into expandable vertical-rail timelines so the transcript stays focused." },
+        ]
+        state.app.cfg.expand_tools = false
+        state.toggled_tool_cards = [2u64, 8u64]
+        state.toggled_tool_items = [13u64]
+        return
+    }
+
+    state.app.messages = [
+        ChatMessage {
+            id: 1,
+            session_id: 1,
+            role: .User,
+            content: "Build a native GPU GUI for Crimson with rich Markdown, unified diffs, and an integrated crsh drawer.",
+        },
+        ChatMessage {
+            id: 2,
+            session_id: 1,
+            role: .Tool,
+            tool_name: "run_blood",
+            content: "✓ Run blood",
+        },
+        ChatMessage {
+            id: 3,
+            session_id: 1,
+            role: .Tool,
+            tool_name: "read_file",
+            content: "✓ Read gui/view.blood",
+        },
+        ChatMessage {
+            id: 4,
+            session_id: 1,
+            role: .Tool,
+            tool_name: "edit_file",
+            content: "✓ Edited gui/view.blood (+14 / -3)\n--- a/gui/view.blood\n+++ b/gui/view.blood\n@@ -218,7 +218,12 @@\n     v.row(\"gui_body\", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>\n-        draw_legacy_terminal_tabs(s, mut v)\n+        if show_side {\n+            draw_gui_sidebar(s, mut v, c, side_w_pt)\n+        }\n+        draw_gui_transcript(s, mut v, c)\n+        draw_gui_composer(s, mut v, c)\n     }",
+        },
+        ChatMessage {
+            id: 5,
+            session_id: 1,
+            role: .Tool,
+            tool_name: "run_command",
+            content: "✓ Ran blood test\nok passed=64 failed=0",
+        },
+        ChatMessage {
+            id: 6,
+            session_id: 1,
+            role: .Assistant,
+            thinking: "Reusing AppState, handle_app_msg, submit_prompt, and agent_worker_loop keeps all 100% Pure-Blood tools, SQLite branching sessions, and Blood Code Mode intact while upgrading the entire frontend to native pkg/ui GPU widgets.",
+            content: "## Native GPU Studio Ready\n\nI wired Crimson's dedicated **Agent-first GPU GUI** directly onto `pkg/ui` while keeping `--tui` and `--terminal` intact:\n\n- Collapsible **Sessions Sidebar** with live fuzzy filter and calm status dots\n- Rich **Markdown & Syntax Cards** via Blood's `syntax` lexer with one-click Copy\n- Grouped, expandable **Code Mode, Diff & Worker Trees** on a clean vertical rail\n- Toggleable **crsh / Linux Terminal Drawer** (`Ctrl+J`) on bottom or right\n\n```blood\npub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {\n    let c = gui_colors_from_palette(s.app.palette)\n    v.col(\"gui_root\", ui.Box { w: .Fill, h: .Fill }) { mut v =>\n        draw_gui_transcript(s, mut v, c)\n    }\n}\n```\n\n> Tip: Press `Ctrl+K` for the Command Palette or `Ctrl+M` to switch providers and models live.",
+        },
+    ]
+    state.app.cfg.expand_tools = low == "chat" || low == "light" || low == "midnight" || low == "amber"
+    if state.app.cfg.expand_tools {
+        state.toggled_tool_items = [3u64]
+    }
+
+    if low == "modal" || low == "models" {
+        state.app.show_model_picker = true
+    } else if low == "palette" {
+        state.app.show_palette = true
+    } else if low == "files" {
+        state.app.show_file_picker = true
+    } else if low == "approval" {
+        state.app.pending_approval = .Some(PendingApproval {
+            request_id: 9,
+            name: "run_command",
+            preview: "blood build --release -o crimson-cli.exe\n# Runs in workspace C:\\Users\\TheRe\\Desktop\\crimson (BUILD / ASK mode)",
+        })
+    } else if low == "streaming" {
+        state.app.streaming = true
+        state.app.status_activity = "streaming..."
+        state.app.stream_start_ns = 1_000_000_000u64
+        state.now_ns = 4_400_000_000u64
+        state.app.streaming_thinking = "Verifying D3D12 shader uniform packing and scroll auto-tail clamps across narrow and wide viewports."
+        state.app.streaming_text = "### Live Streaming Update\n\nCompiling the final release targets and confirming all **62 unit & headless UI tests** pass cleanly:\n\n- `blood check` — zero type or ownership errors\n- `blood lint` — zero lint findings"
+        state.app.editor.insert_text("Also check light theme contrast")
+        state.app.notice = "Streaming live response — type in composer and press Enter to steer mid-run."
+    } else if low == "terminal" || low == "terminal-right" || low == "motion" {
+        if low != "motion" {
+            state.show_terminal = true
+            state.focus_target = .Terminal
+        }
+        if low == "terminal-right" {
+            state.term_dock = .Right
+        }
+        let pane = ui.terminal.PaneState.new(if low == "terminal-right" { 36 } else { 12 }, if low == "terminal-right" { 56 } else { 110 }, ui.terminal.ThemeKind.Dark)
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("\x1b[1;31m◆ Crimson Shell (crsh)\x1b[0m  Tab complete · Ctrl+R search · 'help'\r\n\r\n")
+        mb.push_str("\x1b[1;31m◆ crsh\x1b[0m \x1b[36mC:\\Users\\TheRe\\Desktop\\crimson\x1b[0m \x1b[35m(main)\x1b[0m > blood test\r\n")
+        mb.push_str("\x1b[32mok\x1b[0m passed=62 failed=0 skipped=0\r\n")
+        mb.push_str("\x1b[1;31m◆ crsh\x1b[0m \x1b[36mC:\\Users\\TheRe\\Desktop\\crimson\x1b[0m \x1b[35m(main)\x1b[0m > ")
+        let acts: Vec<ui.terminal.PaneAction> = []
+        pane.feed(mb.view_of(), 0u64, mut acts)
+        state.term_tabs.push(DesktopTab {
+            id: 1,
+            kind: .Shell,
+            title: "❯ crsh",
+            pane: move pane,
+            tracker: ui.terminal.InputTracker.new(),
+            exited: false,
+        })
+    }
+    if low == "terminal" || low == "terminal-right" {
+        state.term_anim = 1.0
+    }
+}
+
+/// Renders an offscreen native GPU screenshot (or multi-frame animation sequence when `frames > 1`)
+/// with Crimson's full D3D12 HLSL dot-matrix pixel art and plasma shaders loaded.
+pub fn run_crimson_gui_screenshot(cfg: Config, out_path: str, scene_name: str, frames: u64) -> u8 needs {
+    ui.WindowHost,
+    WinChrome,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let w: f32 = 1380.0
+    let h: f32 = 880.0
+    let sh = ui.Window.open(
+        w,
+        h,
+        "Crimson",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: .Retina2x },
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("crimson: headless GPU surface unavailable")
+        return 2u8
+    }
+    defer sh.close()
+
+    // Compile and bind Crimson's HLSL dot-matrix pixel art & plasma shaders on the headless GPU
+    let shader_ready = false
+    if std.os.target() is .Windows {
+        if sh.reload_shaders(std.bytes.of_str(RETRO_HLSL)) {
+            let shader_log = std.buf.filled<u8>(1024u64, 0u8)
+            for _ in 0..200 {
+                let st = sh.shader_reload_status(mut std.buf.slice_mut<u8>(mut shader_log, 0u64, 1024u64))
+                if st.state == ui.SHADER_RELOAD_OK {
+                    shader_ready = true
+                    break
+                }
+                if st.state == ui.SHADER_RELOAD_ERROR {
+                    let msg_b = std.bytes.Bytes.new()
+                    let n = std.num.min(st.msg_len.to_u64(), 1024u64)
+                    msg_b.push_bytes(std.buf.slice<u8>(shader_log, 0u64, n))
+                    std.sys.Stdio.eprintln("crimson: HLSL shader error: ${msg_b.to_str() ?? ""}")
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(15i64))
+            }
+        }
+    }
+
+    let logo_dim = WinChrome.logo_dim().to_u64()
+    let logo_img = if logo_dim > 0u64 {
+        let logo_bytes_n = logo_dim * logo_dim * 4u64
+        let logo_buf = std.buf.filled<u8>(logo_bytes_n, 0u8)
+        let copied = WinChrome.copy_logo_rgba(mut std.buf.slice_mut<u8>(mut logo_buf, 0u64, logo_bytes_n), 0u32)
+        if copied.to_u64() == logo_bytes_n {
+            sh.upload_image(std.buf.slice<u8>(logo_buf, 0u64, logo_bytes_n), logo_dim, logo_dim)
+        } else {
+            ui.ImageId.none()
+        }
+    } else {
+        ui.ImageId.none()
+    }
+    defer sh.release_image(logo_img)
+
+    let state = GuiState.new(cfg)
+    state.win_w = w
+    state.win_h = h
+    state.logo_img = logo_img
+    state.native_chrome = true
+    state.shader_ready = shader_ready
+    state.fx = .Motion
+    state.pointer_x = w * 0.62
+    state.pointer_y = 140.0
+    state.anim_time_s = 1.85
+    state.accent_flash = 0.0
+    state.sidebar_anim = 1.0
+    state.term_metrics = measure_mono_metrics(sh, state.term_font_size)
+    populate_gui_demo_scene(mut state, scene_name)
+    state.stream_energy = if state.app.streaming { 0.85 } else { 0.0 }
+    if state.show_terminal {
+        state.term_anim = 1.0
+    }
+
+    let scene = ui.Scene.open<GuiMsg>(65536u64, w, h)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    // Warm up 2 frames so DirectWrite text caches settle
+    for _ in 0..2 {
+        scene.invalidate()
+        let kind = scene.step_host_with(state, mut sh, draw_gui)
+        if scene_name == "code" || scene_name == "streaming" {
+            let tid = gui_transcript_scroll_id(state)
+            if scene.scroll_range_of(tid) is .Some(range) {
+                let _ = scene.eph.scroll_by(tid, range.most, range.most, 0u64)
+            }
+        }
+        let _ = sh.present(mut scene, kind, false)
+    }
+
+    if frames <= 1u64 {
+        scene.invalidate()
+        let kind = scene.step_host_with(state, mut sh, draw_gui)
+        let _ = sh.present(mut scene, kind, false)
+        if sh.screenshot(out_path) {
+            print_out("Saved GPU GUI screenshot (shader=${shader_ready}): ${out_path}\n")
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("crimson: failed writing screenshot to '${out_path}'")
+            1u8
+        }
+    } else {
+        // Multi-frame GPU animation sequence (for GIF / motion inspection)
+        let ok_all = true
+        let low_scene = std.text.ascii_lower_str(scene_name)
+        let is_motion = low_scene == "motion"
+        let is_boot = low_scene == "boot"
+        let sim_ns: u64 = 1_000_000_000u64
+        state.last_anim_ns = sim_ns
+        if is_boot {
+            gui_begin_boot(mut state, sim_ns)
+        }
+        for fi in 0..frames {
+            let frac = fi.to_f32() / frames.to_f32()
+            if is_boot {
+                let p_frac = fi.to_f32() / std.num.max(1.0f32, (frames - 1u64).to_f32())
+                state.anim_time_s = 0.15 + fi.to_f32() * 0.06
+                state.now_ns = sim_ns + fi * 60_000_000u64
+                if p_frac < 0.72 {
+                    let norm = p_frac / 0.72
+                    state.boot_progress = 0.04 + norm * 0.96
+                    state.boot_fade = 1.0
+                    state.boot_label = if norm < 0.24 {
+                        "initializing gpu"
+                    } else if norm < 0.50 {
+                        "loading harness"
+                    } else if norm < 0.76 {
+                        "indexing workspace"
+                    } else if norm < 0.94 {
+                        "restoring sessions"
+                    } else {
+                        "ready"
+                    }
+                } else if p_frac < 0.88 {
+                    let f_norm = (p_frac - 0.72) / 0.16
+                    state.boot_progress = 1.0
+                    state.boot_fade = 1.0 - f_norm
+                    state.boot_label = "ready"
+                } else {
+                    state.boot_progress = 1.0
+                    state.boot_fade = 0.0
+                    state.boot_stage = 5u8
+                    state.boot_label = ""
+                }
+            } else if is_motion {
+                // Critically-damped spring choreography: open drawer -> collapse sidebar -> restore
+                let p1 = frames / 10u64
+                let p2 = (frames * 4u64) / 10u64
+                let p3 = (frames * 68u64) / 100u64
+                if fi == p1 {
+                    state.show_terminal = true
+                    state.focus_target = .Terminal
+                    state.accent_flash = 0.0
+                } else if fi == p2 {
+                    state.app.show_sidebar = false
+                    state.accent_flash = 0.0
+                } else if fi == p3 {
+                    state.app.show_sidebar = true
+                    state.show_terminal = false
+                    state.focus_target = .Composer
+                    state.accent_flash = 0.0
+                }
+                // Integrate 2×24ms spring sub-steps (48ms per captured frame)
+                for _ in 0..2 {
+                    sim_ns += 24_000_000u64
+                    state.now_ns = sim_ns
+                    let _ = gui_step_animations(mut state, sim_ns)
+                }
+                state.pointer_x = w * (0.28 + 0.56 * (0.5 + 0.5 * std.f32.sin(frac * 6.283185)))
+            } else {
+                state.anim_time_s = 0.25 + fi.to_f32() * 0.12
+                state.now_ns = 1_000_000_000u64 + fi * 120_000_000u64
+                state.pointer_x = w * 0.50
+                state.accent_flash = 0.0
+            }
+            scene.invalidate()
+            let kind = scene.step_host_with(state, mut sh, draw_gui)
+            let _ = sh.present(mut scene, kind, false)
+            let idx_str = if fi < 10u64 { "0${fi}" } else { "${fi}" }
+            let frame_path = "${out_path}_${idx_str}.png"
+            if !sh.screenshot(frame_path) {
+                ok_all = false
+            }
+        }
+        if ok_all {
+            print_out("Saved ${frames} GPU animation frames (shader=${shader_ready}) -> ${out_path}_XX.png\n")
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("crimson: one or more animation frames failed to write")
+            1u8
+        }
+    }
+}

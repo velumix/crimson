@@ -3,6 +3,8 @@ namespace crimson
 /// CLI parse result for `crimson`.
 @derive(Eq)
 pub enum CliAction {
+    RunGui
+    GuiScreenshot { path: str, scene: str, frames: u64 }
     RunDesktop
     RunShellDesktop
     RunTui
@@ -113,7 +115,11 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
 
     let i: u64 = 0
     let want_tui = false
+    let want_terminal_desktop = false
     let want_shell_window = false
+    let screenshot_path = ""
+    let screenshot_scene = "chat"
+    let screenshot_frames: u64 = 1u64
     let run_mode = ""
     let print_prompt = ""
     while i < args.len() {
@@ -126,8 +132,21 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
             want_tui = true
         } else if a == "--shell-window" {
             want_shell_window = true
-        } else if a == "--desktop" || a == "--window" {
+        } else if a == "--terminal" || a == "--desktop-terminal" {
             want_tui = false
+            want_terminal_desktop = true
+        } else if a == "--gui" || a == "--desktop" || a == "--window" {
+            want_tui = false
+            want_terminal_desktop = false
+        } else if a == "--gui-screenshot" && i + 1 < args.len() {
+            i += 1
+            screenshot_path = args[i].clone()
+        } else if a == "--gui-scene" && i + 1 < args.len() {
+            i += 1
+            screenshot_scene = args[i].clone()
+        } else if a == "--gui-frames" && i + 1 < args.len() {
+            i += 1
+            screenshot_frames = parse_u64_digits(args[i]) ?? 1u64
         } else if (a == "-p" || a == "--print") && i + 1 < args.len() {
             i += 1
             if run_mode.is_empty() { run_mode = "print" }
@@ -181,11 +200,13 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
         }
         i += 1
     }
+    if !screenshot_path.is_empty() { return .GuiScreenshot { path: screenshot_path, scene: screenshot_scene, frames: screenshot_frames } }
     if run_mode == "rpc" { return .RpcMode }
     if run_mode == "json" { return .JsonMode { prompt: print_prompt } }
     if run_mode == "print" || !print_prompt.is_empty() { return .PrintMode { prompt: print_prompt } }
     if want_shell_window { return .RunShellDesktop }
-    if want_tui { .RunTui } else { .RunDesktop }
+    if want_tui { return .RunTui }
+    if want_terminal_desktop { .RunDesktop } else { .RunGui }
 }
 
 pub fn help_text() -> str {
@@ -226,8 +247,12 @@ Options:
   --classic-tools       Use classic 10-tool JSON calling instead of Blood Code Mode
   --host-shell          Use host PowerShell/sh instead of bundled pure-Blood crsh
   --crimson-shell       Use bundled pure-Blood crsh shell for run_command (default)
-  --desktop             Open standalone native GPU desktop terminal window (default)
-  --tui                 Run TUI directly in the current terminal instead of desktop window
+  --gui                 Open Agent-first native GPU coding studio window (default)
+  --terminal            Open legacy multi-tab GPU terminal host (TUI-in-ConPTY + crsh tabs)
+  --tui                 Run TUI directly in the current terminal instead of GPU window
+  --gui-screenshot PATH Render deterministic headless D3D12 Studio screenshot to PNG
+  --gui-scene NAME      Studio scene preset for --gui-screenshot (welcome, workers, chat, boot, ...)
+  --gui-frames N        Render N sequential GPU animation frames for --gui-screenshot
   --skip-setup          Skip the first-run OpenCode onboarding wizard
   --no-auto-login       Alias for --skip-setup / skip automatic OAuth on startup
   -v, --version         Print version

@@ -1,0 +1,272 @@
+namespace crimson
+
+/// Spawns a new `crsh` or `Linux` (WSL) ConPTY tab inside the GUI's integrated terminal drawer.
+pub fn gui_spawn_term_tab(
+    mut s: GuiState,
+    mut term_sessions: Vec<Option<ui.terminal.LocalSession>>,
+    kind: DesktopTabKind,
+    now_ns: u64,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let rect = gui_term_pane_rect(s)
+    let pw = std.num.max(240.0f32, rect.w)
+    let ph = std.num.max(120.0f32, rect.h)
+    let grid = s.term_metrics.grid_for(pw, ph)
+
+    let pane = ui.terminal.PaneState.new(grid.rows, grid.cols, ui.terminal.ThemeKind.Dark)
+    pane.set_metrics(s.term_metrics, s.term_font_size)
+    let init_actions: Vec<ui.terminal.PaneAction> = []
+    pane.handle_input(ui.terminal.PaneInput.Resize { width_pt: pw, height_pt: ph }, now_ns, mut init_actions)
+    pane.handle_input(ui.terminal.PaneInput.Focus(s.focus_target == .Terminal), now_ns, mut init_actions)
+
+    let spawn_args: Vec<str> = match kind {
+        .Linux => s.wsl_args.clone()
+        _ => s.shell_args.clone()
+    }
+    let program = if kind == .Linux { s.wsl_exe.clone() } else { s.self_exe.clone() }
+    let sess_opt: Option<ui.terminal.LocalSession> = try {
+        .Some(ui.terminal.LocalSession.spawn(program, spawn_args.view_of(), s.app.cfg.workspace, grid)?)
+    } catch {
+        std.sys.IoError { path, kind: io_kind } => {
+            let msg = "\x1b[1;31mFailed to spawn '$path': $io_kind\x1b[0m\r\n"
+            let mb = std.bytes.Bytes.new()
+            mb.push_str(msg)
+            let err_act: Vec<ui.terminal.PaneAction> = []
+            pane.feed(mb.view_of(), now_ns, mut err_act)
+            .None
+        }
+    }
+
+    let title = match kind {
+        .Linux => "❯ Linux"
+        _ => "❯ crsh"
+    }
+    let tid = s.term_next_id
+    s.term_next_id += 1
+    let ok = sess_opt is .Some(_)
+
+    s.term_tabs.push(DesktopTab {
+        id: tid,
+        kind,
+        title,
+        pane: move pane,
+        tracker: ui.terminal.InputTracker.new(),
+        exited: !ok && kind != .Linux,
+        last_active_ns: now_ns,
+    })
+    term_sessions.push(move sess_opt)
+    s.term_active_idx = s.term_tabs.len() - 1
+    s.chrome_dirty = true
+    ok
+}
+
+pub fn gui_close_term_tab(
+    mut s: GuiState,
+    mut term_sessions: Vec<Option<ui.terminal.LocalSession>>,
+    idx: u64,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if idx >= s.term_tabs.len() { return }
+    s.term_tabs[idx].pane.release_gpu_media(mut sh)
+
+    let remaining_tabs: Vec<DesktopTab> = []
+    let old_tabs = std.mem.replace(mut s.term_tabs, [])
+    let ti: u64 = 0
+    for tab in move old_tabs {
+        if ti != idx { remaining_tabs.push(move tab) }
+        ti += 1
+    }
+    s.term_tabs = move remaining_tabs
+
+    let remaining_sess: Vec<Option<ui.terminal.LocalSession>> = []
+    let old_sess = std.mem.replace(mut term_sessions, [])
+    let si: u64 = 0
+    for s_opt in move old_sess {
+        if si == idx {
+            close_opt_session(move s_opt)
+        } else {
+            remaining_sess.push(move s_opt)
+        }
+        si += 1
+    }
+    let discarded = std.mem.replace(mut term_sessions, move remaining_sess)
+    for ghost in move discarded {
+        close_opt_session(move ghost)
+    }
+
+    if s.term_tabs.is_empty() {
+        s.show_terminal = false
+        s.focus_target = .Composer
+        s.term_active_idx = 0
+        s.chrome_dirty = true
+        return
+    }
+    if idx < s.term_active_idx { s.term_active_idx -= 1 }
+    if s.term_active_idx >= s.term_tabs.len() {
+        s.term_active_idx = s.term_tabs.len() - 1
+    }
+    s.chrome_dirty = true
+}
+
+pub fn gui_close_all_term_tabs(
+    mut s: GuiState,
+    move term_sessions: Vec<Option<ui.terminal.LocalSession>>,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    for i in 0..s.term_tabs.len() {
+        s.term_tabs[i].pane.release_gpu_media(mut sh)
+    }
+    s.term_tabs = []
+    for s_opt in move term_sessions {
+        close_opt_session(move s_opt)
+    }
+}
+
+pub fn gui_resize_all_term_tabs(
+    mut s: GuiState,
+    mut term_sessions: Vec<Option<ui.terminal.LocalSession>>,
+    now_ns: u64,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process } {
+    if !s.show_terminal || s.term_tabs.is_empty() { return }
+    let rect = gui_term_pane_rect(s)
+    if rect.w < 40.0 || rect.h < 40.0 { return }
+    let grid = s.term_metrics.grid_for(rect.w, rect.h)
+    for i in 0..s.term_tabs.len() {
+        s.term_tabs[i].pane.set_metrics(s.term_metrics, s.term_font_size)
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.term_tabs[i].pane.handle_input(
+            ui.terminal.PaneInput.Resize { width_pt: rect.w, height_pt: rect.h },
+            now_ns,
+            mut actions,
+        )
+        let dead = s.term_tabs[i].exited
+        session_resize(term_sessions, i, grid, .None, mut dead)
+        s.term_tabs[i].exited = dead
+        drain_pane_actions(mut s.term_tabs[i], mut term_sessions, i, move actions, now_ns, mut sh)
+    }
+}
+
+/// Renders the toggleable integrated GPU `crsh` / `Linux` terminal drawer (Bottom or Right dock).
+pub fn draw_gui_terminal_drawer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let rect = gui_term_pane_rect(s)
+    let term_focused = s.focus_target == .Terminal && !gui_has_modal(s)
+
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(c.bar),
+        pad: ui.Insets.xy(10.0, 0.0),
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(if term_focused { c.accent.with_alpha(0.65) } else { c.border_soft }),
+    })
+    let focus_dot_st = v.style(ui.Style {
+        bg: .Some(if term_focused { c.ok } else { c.muted.with_alpha(0.45) }),
+        corners: .Circle,
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        color: .Some(c.text_soft),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(7.0, 3.0),
+        radius: 5.0,
+        corners: .Squircle,
+    })
+    let x_btn_st = v.style(ui.Style {
+        hover_bg: .Some(c.danger_soft),
+        color: .Some(c.muted),
+        hover_color: .Some(c.danger),
+        font: ui.Font.sized(11.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(5.0, 2.0),
+        radius: 4.0,
+    })
+    let empty_bg_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0D0F14, 1.0)),
+        pad: ui.Insets.all(16.0),
+    })
+    let empty_txt_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(12.5, ui.FACE_MONO),
+    })
+
+    let box_w: ui.Sizing = match s.term_dock {
+        .Bottom => .Fill
+        .Right => .Fixed { pt: std.num.max(1.0f32, rect.w) }
+    }
+    let box_h: ui.Sizing = match s.term_dock {
+        .Bottom => .Fixed { pt: std.num.max(1.0f32, rect.h + GUI_TERM_HDR_H) }
+        .Right => .Fill
+    }
+    let drawer_wrap_st = v.style(ui.Style { clip_children: true })
+
+    v.col("term_drawer", ui.Box { w: box_w, h: box_h, gap: 0.0, style: drawer_wrap_st }) { mut v =>
+        // Drawer header bar
+        v.row("term_hdr", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: GUI_TERM_HDR_H },
+            justify: .SpaceBetween,
+            align: .Center,
+            gap: 8.0,
+            style: hdr_st,
+        }) { mut v =>
+            // Left: focus dot + terminal tabs + new tab buttons
+            v.row("th_left", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.rect("fdot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: focus_dot_st })
+                for i in 0..s.term_tabs.len() {
+                    let active = i == s.term_active_idx
+                    let tab_st = v.style(ui.Style {
+                        bg: .Some(if active { c.card_elev } else { c.bar }),
+                        hover_bg: .Some(c.hover),
+                        border: .Some(if active { c.accent.with_alpha(0.55) } else { c.border_soft }),
+                        border_w: if active { 1.0 } else { 0.0 },
+                        radius: 6.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(8.0, 3.0),
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        color: .Some(if active { c.text } else { c.muted }),
+                        font: ui.Font.sized(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                    })
+                    v.row_at("ttab", s.term_tabs[i].id, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: tab_st }) { mut v =>
+                        v.on_click(.SelectTermTab { idx: i })
+                        v.text("lbl", gui_clip_str(s.term_tabs[i].title, 20u64), lbl_st)
+                        v.button_styled("x", "×", x_btn_st, .CloseTermTab { idx: i })
+                    }
+                }
+                v.button_styled("add_crsh", "+ crsh", btn_st, .NewTermTab { kind: .Shell })
+                if !s.wsl_exe.is_empty() {
+                    v.button_styled("add_wsl", "+ Linux", btn_st, .NewTermTab { kind: .Linux })
+                }
+            }
+
+            // Right: find/copy/paste, zoom, dock switch, hide
+            v.row("th_right", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                if rect.w >= 540.0 {
+                    v.button_styled("t_find", "Find", btn_st, .TermTool { tool: .Find })
+                    v.button_styled("t_copy", "Copy", btn_st, .TermTool { tool: .Copy })
+                    v.button_styled("t_paste", "Paste", btn_st, .TermTool { tool: .Paste })
+                    v.button_styled("t_zout", "−", btn_st, .ZoomTermOut)
+                    v.button_styled("t_zin", "+", btn_st, .ZoomTermIn)
+                }
+                if s.term_dock == .Bottom {
+                    v.button_styled("t_tall", if s.term_tall { "⇕ Compact" } else { "⇕ Tall" }, btn_st, .ToggleTermTall)
+                }
+                v.button_styled("t_dock", if s.term_dock == .Bottom { "◫ Right" } else { "⬓ Bottom" }, btn_st, .ToggleTermDock)
+                v.button_styled("t_hide", "×", x_btn_st, .ToggleTerminal)
+            }
+        }
+        v.rect("term_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Embedded GPU terminal body
+        if s.term_active_idx < s.term_tabs.len() {
+            v.col("term_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                ui.terminal.view_pane(s.term_tabs[s.term_active_idx].pane, mut v)
+            }
+        } else {
+            v.col("term_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: empty_bg_st }) { mut v =>
+                v.text("loading", "Starting crsh terminal…", empty_txt_st)
+            }
+        }
+    }
+}

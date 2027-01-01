@@ -1,0 +1,264 @@
+namespace crimson
+
+test "gui colors derive light and dark surfaces from all built-in themes" {
+    let dark_c = gui_colors_from_palette(builtin_theme_palette("crimson"))
+    assert !dark_c.is_light
+    let light_c = gui_colors_from_palette(builtin_theme_palette("light"))
+    assert light_c.is_light
+    let mid_c = gui_colors_from_palette(builtin_theme_palette("midnight"))
+    assert !mid_c.is_light
+    let amb_c = gui_colors_from_palette(builtin_theme_palette("amber"))
+    assert !amb_c.is_light
+}
+
+test "gui welcome layout, sidebar toggle, starter prompt click, and terminal drawer geometry" {
+    let cfg = Config {}
+    let s = GuiState.new(cfg)
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.fx = .Still
+    s.now_unix_s = 1_700_000_000
+    s.app.active_session_id = 1
+    s.app.sessions = [
+        SessionSummary { id: 1, title: "Main Session", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 100, completion_tokens: 50, updated_at: 1_700_000_000 },
+        SessionSummary { id: 2, title: "Refactor Parser", provider: "opencode", model: "default", prompt_tokens: 20, completion_tokens: 10, updated_at: 1_699_999_000 },
+    ]
+
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let root = ui.key("gui_stack").child("gui_root")
+
+    // Titlebar, sidebar, welcome starters, and composer mount cleanly
+    assert scene.rect_of(root.child("title_bar").child("tb_left").child("btn_sidebar")) is .Some(_)
+    assert scene.rect_of(root.child("gui_body").child("gui_sidebar").child("sidebar_inner").child("new_session")) is .Some(_)
+    // Keep tests updated for `tr_stack` and `center_wrap` inside `gui_transcript`
+    let starter0 = root.child("gui_body").child("agent_col").child("transcript_pane").child("tr_stack").child("gui_transcript").child("center_wrap").child("welcome").child("starters").index(0)
+    assert scene.rect_of(starter0) is .Some(_)
+
+    // Clicking sidebar toggle hides sidebar
+    let side_btn = root.child("title_bar").child("tb_left").child("btn_sidebar")
+    scene.input_with(mut s, .Activate { id: side_btn }, draw_gui, on_gui_msg)
+    assert !s.app.show_sidebar
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    assert scene.rect_of(root.child("gui_body").child("gui_sidebar")) is .None
+
+    // Clicking Terminal toggle opens bottom drawer and spawns crsh tab action
+    let term_btn = root.child("title_bar").child("tb_right").child("btn_term")
+    scene.input_with(mut s, .Activate { id: term_btn }, draw_gui, on_gui_msg)
+    assert s.show_terminal
+    assert s.focus_target == .Terminal
+    assert !s.pending_term_actions.is_empty()
+    let rect_bot = gui_term_pane_rect(s)
+    assert rect_bot.w == s.win_w && rect_bot.h > 100.0
+
+    // Switching dock to Right updates terminal rect cleanly
+    s.term_dock = .Right
+    let rect_right = gui_term_pane_rect(s)
+    assert rect_right.w > 200.0 && rect_right.h > 500.0
+
+    // Clicking starter prompt fills editor and queues submission
+    s.show_terminal = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    scene.input_with(mut s, .Activate { id: starter0 }, draw_gui, on_gui_msg)
+    assert s.pending_submit
+    assert !s.app.editor.text.is_empty()
+}
+
+test "gui transcript renders markdown, syntax code blocks, diff cards, and per-card collapse toggles" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.app.messages = [
+        ChatMessage { id: 1, role: .User, content: "Inspect main.blood" },
+        ChatMessage {
+            id: 2,
+            role: .Tool,
+            tool_name: "edit_file",
+            content: "✓ Edited main.blood\n--- a/main.blood\n+++ b/main.blood\n@@ -1,2 +1,2 @@\n-old\n+new",
+        },
+        ChatMessage {
+            id: 3,
+            role: .Assistant,
+            thinking: "Checking layout structure carefully.",
+            content: "## Summary\n\n- Clean layout\n\n```blood\nlet x = 42\n```\n",
+        },
+    ]
+
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+
+    let stream = ui.key("gui_stack").child("gui_root").child("gui_body").child("agent_col").child("transcript_pane").child("tr_stack").child("gui_transcript").child("center_wrap").child("msg_stream")
+    assert scene.rect_of(stream.index(0).child("user_card")) is .Some(_)
+    assert scene.rect_of(stream.index(1).child("tool_card")) is .Some(_)
+    assert scene.rect_of(stream.index(2).child("think_card")) is .Some(_)
+    assert scene.rect_of(stream.index(2).child("asst_card")) is .Some(_)
+
+    // Tool card starts compact (expand_tools == false); clicking header expands just that card
+    assert !gui_tool_card_expanded(s, 1u64)
+    let tool_hdr = stream.index(1).child("tool_card").child("hdr")
+    scene.input_with(mut s, .Activate { id: tool_hdr }, draw_gui, on_gui_msg)
+    assert gui_tool_card_expanded(s, 1u64)
+
+    // Thinking card starts expanded (show_thinking == true); clicking header collapses just that card
+    assert gui_think_card_expanded(s, 2u64)
+    let think_hdr = stream.index(2).child("think_card").child("thdr")
+    scene.input_with(mut s, .Activate { id: think_hdr }, draw_gui, on_gui_msg)
+    assert !gui_think_card_expanded(s, 2u64)
+}
+
+test "gui modals render model picker, command palette, file picker, and approval actions" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.app.workspace_files = ["main.blood", "gui/view.blood", "README.md"]
+
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    // Model picker modal
+    s.app.show_model_picker = true
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let model_row0 = ui.key("gui_stack").child("modal_models").child("card").child("list").index(0)
+    assert scene.rect_of(model_row0) is .Some(_)
+    scene.input_with(mut s, .Activate { id: model_row0 }, draw_gui, on_gui_msg)
+    assert !s.app.show_model_picker
+    assert !s.pending_app_msgs.is_empty()
+
+    // File picker modal inserts @file into PromptEditor
+    s.pending_app_msgs = []
+    s.app.show_file_picker = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let file_row1 = ui.key("gui_stack").child("modal_files").child("card").child("list").index(1)
+    assert scene.rect_of(file_row1) is .Some(_)
+    scene.input_with(mut s, .Activate { id: file_row1 }, draw_gui, on_gui_msg)
+    assert !s.app.show_file_picker
+    assert s.app.editor.text == "@gui/view.blood "
+
+    // Tool approval modal routes Approve button
+    s.app.pending_approval = .Some(PendingApproval { request_id: 7, name: "run_command", preview: "blood test" })
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let allow_btn = ui.key("gui_stack").child("modal_approval").child("card").child("btns").child("allow")
+    assert scene.rect_of(allow_btn) is .Some(_)
+    scene.input_with(mut s, .Activate { id: allow_btn }, draw_gui, on_gui_msg)
+    assert s.pending_app_msgs.len() == 1u64
+}
+
+test "gui global shortcuts toggle palette, model picker, file picker, sidebar, and terminal" {
+    let s = GuiState.new(Config {})
+    let ctrl_k = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 107i32, b: 0i32, t_ns: 0u64 }
+    assert gui_try_global_shortcut(mut s, ctrl_k)
+    assert !s.pending_app_msgs.is_empty()
+
+    let ctrl_tick = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 96i32, b: 0i32, t_ns: 0u64 }
+    assert gui_try_global_shortcut(mut s, ctrl_tick)
+    assert s.show_terminal && s.focus_target == .Terminal
+    assert gui_try_global_shortcut(mut s, ctrl_tick)
+    assert !s.show_terminal && s.focus_target == .Composer
+}
+
+test "gui spring animations smoothly glide sidebar, terminal drawer, and dot shader clocks" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.shader_ready = true
+    s.fx = .Motion
+    s.app.show_sidebar = false
+    s.show_terminal = true
+    s.last_anim_ns = 1_000_000_000u64
+
+    // Step 4 frames (~66ms): sidebar smoothly collapses & terminal glides open (intermediate values)
+    let t = 1_000_000_000u64
+    for _ in 0..4 {
+        t += 16_666_667u64
+        assert gui_step_animations(mut s, t)
+    }
+    assert s.sidebar_anim > 0.05 && s.sidebar_anim < 0.98
+    assert s.term_anim > 0.05 && s.term_anim < 0.98
+    assert s.anim_time_s > 0.05
+
+    // Step ~40 more frames: springs settle cleanly to targets 0.0 and 1.0
+    for _ in 0..45 {
+        t += 16_666_667u64
+        let _ = gui_step_animations(mut s, t)
+    }
+    assert s.sidebar_anim == 0.0
+    assert s.term_anim == 1.0
+}
+
+test "gui startup boot loader renders, progresses across stages, and dissolves cleanly" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.fx = .Motion
+    let t = 1_000_000_000u64
+    s.last_anim_ns = t
+    gui_begin_boot(mut s, t)
+    assert s.boot_stage == 0u8
+    assert s.boot_fade == 1.0
+
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    assert scene.rect_of(ui.key("gui_stack").child("boot_splash")) is .Some(_)
+
+    // Advance through stages to ready & let progress + dissolve finish
+    s.boot_stage = 4u8
+    for _ in 0..80 {
+        t += 20_000_000u64
+        let _ = gui_step_animations(mut s, t)
+    }
+    assert s.boot_stage == 5u8
+    assert s.boot_fade == 0.0
+
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    assert scene.rect_of(ui.key("gui_stack").child("boot_splash")) is .None
+}
+
+test "gui groups tool calls, expands per-item diffs, deduplicates model labels, and renders collapsible setup" {
+    assert gui_format_model_label("opencode", "opencode/big-pickle") == "opencode/big-pickle"
+    assert gui_format_model_label("anthropic", "claude-sonnet-4-6") == "anthropic/claude-sonnet-4-6"
+    assert gui_format_model_label("opencode", "default") == "opencode"
+
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.app.messages = [
+        ChatMessage { id: 1, role: .System, content: "=== Crimson Setup & Onboarding (OpenCode-First) ===\nReady." },
+        ChatMessage { id: 2, role: .Tool, tool_name: "run_blood", content: "✓ Run blood" },
+        ChatMessage { id: 3, role: .Tool, tool_name: "edit_file", content: "✓ Edited a.blood\n--- a/a.blood\n+++ b/a.blood\n-old\n+new" },
+    ]
+
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+
+    let stream = ui.key("gui_stack").child("gui_root").child("gui_body").child("agent_col").child("transcript_pane").child("tr_stack").child("gui_transcript").child("center_wrap").child("msg_stream")
+    // Collapsible setup disclosure mounts + starter grid stays visible while 0 user turns exist
+    assert scene.rect_of(stream.index(0).child("sys_card").child("shdr")) is .Some(_)
+    assert scene.rect_of(stream.child("starters").index(0)) is .Some(_)
+    // Consecutive tool calls [1..3) collapse into a single group keyed at index 1
+    let grp_hdr = stream.index(1).child("tool_card").child("hdr")
+    assert scene.rect_of(grp_hdr) is .Some(_)
+    assert scene.rect_of(stream.index(2)) is .None
+
+    // Clicking group header expands the vertical-rail child tree
+    scene.input_with(mut s, .Activate { id: grp_hdr }, draw_gui, on_gui_msg)
+    assert gui_tool_card_expanded(s, 1u64)
+}

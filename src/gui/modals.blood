@@ -1,0 +1,686 @@
+namespace crimson
+
+priv fn gui_modal_backdrop_style(mut v: ui.View<GuiMsg>, c: GuiColors) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c.backdrop),
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets { left: 28.0, top: 58.0, right: 28.0, bottom: 28.0 },
+        fade_enter: true,
+        fade_exit: true,
+    })
+}
+
+priv fn gui_modal_card_style(mut v: ui.View<GuiMsg>, c: GuiColors, border_col: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c.card),
+        border: .Some(border_col),
+        border_w: 1.25,
+        radius: 14.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(18.0),
+        shadow_blur: 28.0,
+        shadow_dy: 12.0,
+        shadow_alpha: 0.45,
+        clip_children: true,
+        animate: true,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 12.0,
+    })
+}
+
+priv fn draw_gui_approval_modal(pa: PendingApproval, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let backdrop_st = gui_modal_backdrop_style(mut v, c)
+    let card_st = gui_modal_card_style(mut v, c, c.orange)
+    let title_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(16.0, ui.FACE_BOLD),
+    })
+    let tool_st = v.style(ui.Style {
+        bg: .Some(c.warn_soft),
+        color: .Some(c.orange),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let prev_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let code_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { scale: 12.2 / 13.0, face: ui.FACE_MONO, size_pt: 12.2, explicit_face: true, line_height: 18.0 },
+    })
+    let ok_btn_st = v.style(ui.Style {
+        bg: .Some(c.ok),
+        hover_bg: .Some(ui.Color.mix_srgb(c.ok, c.on_accent, 0.16)),
+        color: .Some(ui.Color.from_rgb(0x09110D, 1.0)),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(16.0, 8.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let deny_btn_st = v.style(ui.Style {
+        bg: .Some(c.danger),
+        hover_bg: .Some(ui.Color.mix_srgb(c.danger, c.on_accent, 0.16)),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(16.0, 8.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+
+    v.col("modal_approval", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 620.0 }, max_w: 660.0, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("t", "Approve Mutating Tool?", title_st)
+                v.text("tool", "⚙ ${pa.name}", tool_st)
+            }
+            v.scroll("prev_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 240.0, style: prev_st }) { mut v =>
+                v.text_box("prev", pa.preview, .Fill, .Hug, code_st)
+            }
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+                v.button_styled("deny", "Deny  [N / Esc]", deny_btn_st, .ApproveTool { approved: false })
+                v.button_styled("allow", "Approve  [Y / Enter]", ok_btn_st, .ApproveTool { approved: true })
+            }
+        }
+    }
+}
+
+priv fn draw_gui_oauth_modal(info: OAuthPromptInfo, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let backdrop_st = gui_modal_backdrop_style(mut v, c)
+    let card_st = gui_modal_card_style(mut v, c, c.accent)
+    let title_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(16.0, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(c.text_soft), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let code_box_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+    let code_st = v.style(ui.Style { color: .Some(c.warn), font: ui.Font.sized(16.0, ui.FACE_BOLD) })
+    let url_st = v.style(ui.Style { color: .Some(c.info), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(12.0, 6.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+
+    v.col("modal_oauth", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("t", "OAuth Sign-In · ${info.provider_name}", title_st)
+            v.text_box("msg", info.message, .Fill, .Hug, body_st)
+            if !info.user_code.is_empty() {
+                v.row("code_row", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: code_box_st }) { mut v =>
+                    v.text("uc", "Code: ${info.user_code}", code_st)
+                    v.button_styled("copy_uc", "Copy Code", btn_st, .CopyText { text: info.user_code.clone(), label: "Copied device code" })
+                }
+            }
+            if !info.auth_url.is_empty() {
+                v.col("url_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: code_box_st }) { mut v =>
+                    v.text_box("url", info.auth_url, .Fill, .Hug, url_st)
+                }
+            }
+            v.row("acts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("wait", "Waiting for browser authorization…", body_st)
+                v.button_styled("cancel", "Cancel  [Esc]", btn_st, .CancelRequest)
+            }
+        }
+    }
+}
+
+priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let backdrop_st = gui_modal_backdrop_style(mut v, c)
+    let card_st = gui_modal_card_style(mut v, c, c.accent)
+    let title_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(16.5, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style {
+        color: .Some(c.text_soft),
+        font: ui.Font { scale: 13.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 13.0, explicit_face: true, line_height: 19.0 },
+    })
+    let list_box_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        radius: 10.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let prim_btn_st = v.style(ui.Style {
+        bg: .Some(c.accent),
+        hover_bg: .Some(c.accent_hi),
+        pressed_bg: .Some(ui.Color.mix_srgb(c.accent, c.bg, 0.22)),
+        color: .Some(c.on_accent),
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
+        pad: ui.Insets.xy(14.0, 10.0),
+        radius: 9.0,
+        corners: .Squircle,
+        animate: true,
+    })
+    let sec_btn_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        pressed_bg: .Some(c.pressed),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text),
+        font: ui.Font.aligned(12.2, ui.FACE_MEDIUM, .Center),
+        pad: ui.Insets.xy(12.0, 8.0),
+        radius: 8.0,
+        corners: .Squircle,
+        animate: true,
+    })
+    let skip_btn_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(10.0, 5.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let step_pill_st = v.style(ui.Style {
+        bg: .Some(c.accent_soft),
+        border: .Some(c.accent.with_alpha(0.35)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(8.0, 2.5),
+        radius: 10.0,
+        corners: .Capsule,
+    })
+    let step_txt_st = v.style(ui.Style {
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let cli_name_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+    })
+    let cli_hint_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let ok_pill_st = v.style(ui.Style {
+        bg: .Some(c.ok_soft),
+        border: .Some(c.ok.with_alpha(0.4)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(8.0, 2.5),
+        radius: 10.0,
+        corners: .Capsule,
+    })
+    let ok_pill_txt = v.style(ui.Style { color: .Some(c.ok), font: ui.Font.sized(10.2, ui.FACE_BOLD) })
+    let off_pill_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        pad: ui.Insets.xy(8.0, 2.5),
+        radius: 10.0,
+        corners: .Capsule,
+    })
+    let off_pill_txt = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(10.2, ui.FACE_MEDIUM) })
+    let ok_st = v.style(ui.Style { color: .Some(c.ok), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+
+    let title = if s.app.onboarding_step == 2u8 {
+        "Setting Up Crimson…"
+    } else if s.app.onboarding_step == 1u8 {
+        "Choose Your AI CLI Backend"
+    } else {
+        "Welcome to Crimson"
+    }
+    let step_lbl = if s.app.onboarding_step == 2u8 {
+        "Initializing"
+    } else if s.app.onboarding_step == 1u8 {
+        "Step 2 of 2"
+    } else {
+        "First-Run Setup"
+    }
+
+    v.col("modal_onboarding", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 660.0 }, h: .Hug, gap: 13.0, style: card_st }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.row("hleft", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    if !s.logo_img.is_none() {
+                        v.image("ob_logo", ui.Size { w: 28.0, h: 28.0 }, s.logo_img)
+                    }
+                    v.text("t", title, title_st)
+                    v.row("sp", ui.Box { w: .Hug, h: .Hug, style: step_pill_st }) { mut v =>
+                        v.text("st", step_lbl, step_txt_st)
+                    }
+                }
+                if s.app.onboarding_step != 2u8 {
+                    v.button_styled("close", "Skip  Esc", skip_btn_st, .CloseSetupWizard)
+                }
+            }
+
+            if s.app.onboarding_step == 2u8 {
+                let st_txt = if s.app.onboarding_status.is_empty() {
+                    "Initializing OpenCode setup & Blood Code Mode SDK…"
+                } else {
+                    s.app.onboarding_status.clone()
+                }
+                v.row("prog_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: list_box_st }) { mut v =>
+                    if s.shader_ready && s.fx != .Off {
+                        draw_gui_dot_status(s, mut v, "ob_led", 24.0, 12.0, 0.92, c)
+                    }
+                    v.text_box("prog", st_txt, .Fill, .Hug, ok_st)
+                }
+                v.text_box("desc", "OpenCode is inspecting this workspace while Crimson prepares Blood Code Mode and multi-CLI routing.", .Fill, .Hug, body_st)
+                v.row("acts", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    v.button_styled("cancel", "Cancel  Esc", sec_btn_st, .CancelRequest)
+                }
+            } else if s.app.onboarding_step == 1u8 {
+                v.text_box("desc", "Select any installed CLI agent to drive Crimson using its existing sign-in.", .Fill, .Hug, body_st)
+                let items: Vec<(str, str, str)> = [
+                    ("opencode", "OpenCode", "Primary coding agent & workspace bootstrap"),
+                    ("antigravity", "Antigravity (agy)", "Google Antigravity agent CLI"),
+                    ("muse", "Muse", "Meta Muse coding agent CLI"),
+                    ("chatgpt", "ChatGPT (codex)", "OpenAI Codex / ChatGPT CLI"),
+                ]
+                v.col("cli_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    for idx in 0..items.len() {
+                        let (cid, cname, cdesc) = items[idx]
+                        let inst = cli_is_installed_in_list(s.app.detected_clis, cid)
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(c.card_elev),
+                            hover_bg: .Some(c.hover),
+                            border: .Some(if inst { c.ok.with_alpha(0.35) } else { c.border_soft }),
+                            hover_border: .Some(c.accent.with_alpha(0.6)),
+                            border_w: 1.0,
+                            radius: 9.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(12.0, 9.0),
+                            animate: true,
+                        })
+                        v.row_ix(idx, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.SelectCliBackend { preset: cid.clone() })
+                            v.col("ci", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("n", cname, cli_name_st)
+                                v.text("d", cdesc, cli_hint_st)
+                            }
+                            v.row("b", ui.Box { w: .Hug, h: .Hug, style: if inst { ok_pill_st } else { off_pill_st } }) { mut v =>
+                                v.text("bt", if inst { "READY" } else { "NOT FOUND" }, if inst { ok_pill_txt } else { off_pill_txt })
+                            }
+                        }
+                    }
+                }
+                v.row("foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    v.button_styled("back", "← Back", sec_btn_st, .SetupSelectStep { step: 0u8 })
+                    v.button_styled("done", "Skip Setup", skip_btn_st, .CloseSetupWizard)
+                }
+            } else {
+                v.text_box("desc", "Connect an installed AI CLI with zero extra keys, or pick a cloud / local model to start coding right away.", .Fill, .Hug, body_st)
+                v.col("detected", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: list_box_st }) { mut v =>
+                    v.text("dhdr", "DETECTED AI CLIS ON THIS PC", sec_lbl_st)
+                    for i in 0..s.app.detected_clis.len() {
+                        let cli = s.app.detected_clis[i]
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if cli.installed { c.card } else { c.code_bg }),
+                            hover_bg: .Some(c.hover),
+                            border: .Some(if cli.installed { c.border_soft } else { c.code_bg }),
+                            border_w: if cli.installed { 1.0 } else { 0.0 },
+                            radius: 7.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(10.0, 6.0),
+                        })
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.SelectCliBackend { preset: cli.id.clone() })
+                            v.row("cl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("nm", cli.label, cli_name_st)
+                                v.text("bin", "(${cli.binary}) · ${cli.role_hint}", cli_hint_st)
+                            }
+                            v.row("st", ui.Box { w: .Hug, h: .Hug, style: if cli.installed { ok_pill_st } else { off_pill_st } }) { mut v =>
+                                v.text("t", if cli.installed { "READY" } else { "NOT ON PATH" }, if cli.installed { ok_pill_txt } else { off_pill_txt })
+                            }
+                        }
+                    }
+                }
+                v.button_box("oc_full", "Setup with OpenCode  (Recommended · Workspace + Blood Code Mode)", .Fill, .Hug, prim_btn_st, .StartOpenCodeSetup { with_ai: true })
+                v.row("more_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.button_box("oc_quick", "Quick-Start OpenCode", .Fill, .Hug, sec_btn_st, .StartOpenCodeSetup { with_ai: false })
+                    v.button_box("other_cli", "Other CLIs…", .Hug, .Hug, sec_btn_st, .SetupSelectStep { step: 1u8 })
+                    v.button_box("pick_model", "Cloud / Local Models…", .Hug, .Hug, sec_btn_st, .OpenModelPicker)
+                    v.button_box("api_pal", "OAuth / Commands…", .Hug, .Hug, sec_btn_st, .OpenPalette)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_model_picker(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let rows = model_picker_filtered(s.app.opencode_models, s.app.model_catalog, s.app.model_query)
+    let total = rows.len()
+    let max_rows: u64 = 12
+    let sel = if s.app.model_selected < total { s.app.model_selected } else { 0u64 }
+    let win_start = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
+    let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
+
+    let backdrop_st = gui_modal_backdrop_style(mut v, c)
+    let card_st = gui_modal_card_style(mut v, c, c.accent)
+    let title_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(15.5, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let info_st = v.style(ui.Style { color: .Some(c.info), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border: .Some(c.border),
+        pressed_border: .Some(c.accent),
+        border_w: 1.25,
+        color: .Some(c.text),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(12.0, 7.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 6.0,
+    })
+
+    v.col("modal_models", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, style: backdrop_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 740.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("t", "Select Model & Provider", title_st)
+                v.button_styled("esc", "Esc", close_st, .CloseModelPicker)
+            }
+            v.field(
+                "model_filter",
+                "Filter models…  e.g. claude, gemini, gpt, opencode, ollama",
+                s.app.model_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                { move q => .SetModelQuery { query: q } },
+            )
+            v.on_key(.Up, ui.Mods {}, .ModelMove { delta: -1 })
+            v.on_key(.Down, ui.Mods {}, .ModelMove { delta: 1 })
+            v.on_key(.Enter, ui.Mods {}, .ModelConfirm)
+            v.on_key(.Escape, ui.Mods {}, .CloseModelPicker)
+
+            if s.app.models_loading {
+                v.text("loading", "Discovering live models from installed CLIs & HTTP endpoints…", info_st)
+            }
+            v.text("meta", "${total} model(s) · ↑/↓ navigate · Enter or click to activate", sub_st)
+
+            v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                if total == 0u64 {
+                    v.text("none", "No models match your filter.", sub_st)
+                } else {
+                    let current_key = "${provider_label(s.app.cfg.provider)}/${s.app.cfg.model}"
+                    for vi in win_start..win_end {
+                        let e = rows[vi]
+                        let is_sel = vi == sel
+                        let row_key = "${e.provider}/${e.id}"
+                        let same_prov = provider_label(s.app.cfg.provider) == e.provider || (!e.base_url.is_empty() && e.base_url == s.app.cfg.base_url)
+                        let is_cur = row_key == current_key || (s.app.cfg.model == e.id && same_prov)
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if is_sel { c.accent_soft } else if is_cur { c.card_elev } else { c.card }),
+                            hover_bg: .Some(if is_sel { c.accent_soft } else { c.hover }),
+                            border: .Some(if is_sel { c.accent } else if is_cur { c.border } else { c.card }),
+                            border_w: if is_sel || is_cur { 1.0 } else { 0.0 },
+                            radius: 8.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(11.0, 7.0),
+                        })
+                        let prov_pill_st = v.style(ui.Style {
+                            bg: .Some(c.code_bg),
+                            border: .Some(c.border_soft),
+                            border_w: 1.0,
+                            pad: ui.Insets.xy(7.0, 2.5),
+                            radius: 5.0,
+                            corners: .Squircle,
+                        })
+                        let prov_txt_st = v.style(ui.Style {
+                            color: .Some(if is_sel { c.accent_hi } else { c.info }),
+                            font: ui.Font.sized(11.0, ui.FACE_MONO),
+                        })
+                        let id_st = v.style(ui.Style {
+                            color: .Some(c.text),
+                            font: ui.Font.sized(12.5, if is_sel || is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                        })
+                        let disp_st = v.style(ui.Style {
+                            color: .Some(c.muted),
+                            font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+                        })
+                        v.row_ix(vi, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                            v.on_click(.SelectModelEntry {
+                                provider: e.provider.clone(),
+                                model: e.id.clone(),
+                                base_url: e.base_url.clone(),
+                            })
+                            v.row("left", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                let mark = if is_cur { "●" } else if is_sel { "▸" } else { " " }
+                                v.text_box("mk", mark, .Fixed { pt: 14.0 }, .Hug, id_st)
+                                v.row("pv", ui.Box { w: .Fixed { pt: 94.0 }, h: .Hug, style: prov_pill_st }) { mut v =>
+                                    v.text("t", e.provider, prov_txt_st)
+                                }
+                                v.text("id", gui_clip_str(e.id, 42u64), id_st)
+                            }
+                            v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                if !e.display.is_empty() {
+                                    v.text("dp", gui_clip_str(e.display, 24u64), disp_st)
+                                }
+                                if e.reasoning {
+                                    v.text("th", "✦", prov_txt_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_palette_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let entries = default_palette_entries()
+    let matches = filtered_palette_indices(s.app.palette_query)
+    let total = matches.len()
+    let max_rows: u64 = 12
+    let sel = if s.app.palette_selected < total { s.app.palette_selected } else { 0u64 }
+    let start = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
+    let end = if start + max_rows < total { start + max_rows } else { total }
+
+    let backdrop_st = gui_modal_backdrop_style(mut v, c)
+    let card_st = gui_modal_card_style(mut v, c, c.accent)
+    let title_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(15.5, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border: .Some(c.border),
+        pressed_border: .Some(c.accent),
+        border_w: 1.25,
+        color: .Some(c.text),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(12.0, 7.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 6.0,
+    })
+
+    v.col("modal_palette", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, style: backdrop_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 660.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("t", "Command Palette", title_st)
+                v.button_styled("esc", "Esc", close_st, .ClosePalette)
+            }
+            v.field(
+                "palette_filter",
+                "Type a command, slash action, or provider…",
+                s.app.palette_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                { move q => .SetPaletteQuery { query: q } },
+            )
+            v.on_key(.Up, ui.Mods {}, .PaletteMove { delta: -1 })
+            v.on_key(.Down, ui.Mods {}, .PaletteMove { delta: 1 })
+            v.on_key(.Enter, ui.Mods {}, .PaletteConfirm)
+            v.on_key(.Escape, ui.Mods {}, .ClosePalette)
+
+            v.text("meta", "${total} command(s) · ↑/↓ navigate · Enter or click to execute", sub_st)
+            v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                if total == 0u64 {
+                    v.text("none", "No matching commands.", sub_st)
+                } else {
+                    for i in start..end {
+                        let e_idx = matches[i]
+                        let e = entries[e_idx]
+                        let is_sel = i == sel
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if is_sel { c.accent_soft } else { c.card }),
+                            hover_bg: .Some(if is_sel { c.accent_soft } else { c.hover }),
+                            border: .Some(if is_sel { c.accent } else { c.card }),
+                            border_w: if is_sel { 1.0 } else { 0.0 },
+                            radius: 8.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(11.0, 7.0),
+                        })
+                        let lbl_st = v.style(ui.Style {
+                            color: .Some(c.text),
+                            font: ui.Font.sized(12.5, if is_sel { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                        })
+                        let hint_pill_st = v.style(ui.Style {
+                            bg: .Some(c.code_bg),
+                            border: .Some(c.border_soft),
+                            border_w: 1.0,
+                            pad: ui.Insets.xy(7.0, 2.5),
+                            radius: 5.0,
+                            corners: .Squircle,
+                        })
+                        let hint_txt_st = v.style(ui.Style {
+                            color: .Some(c.muted),
+                            font: ui.Font.sized(11.0, ui.FACE_MONO),
+                        })
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                            v.on_click(.RunPaletteIdx { idx: e_idx })
+                            v.text("lbl", if is_sel { "▸  ${e.label}" } else { "   ${e.label}" }, lbl_st)
+                            v.row("hint", ui.Box { w: .Hug, h: .Hug, style: hint_pill_st }) { mut v =>
+                                v.text("t", e.hint, hint_txt_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_file_picker(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let matches = filtered_file_indices(s.app.workspace_files, s.app.file_query)
+    let total = matches.len()
+    let sel = if s.app.file_selected < total { s.app.file_selected } else { 0u64 }
+
+    let backdrop_st = gui_modal_backdrop_style(mut v, c)
+    let card_st = gui_modal_card_style(mut v, c, c.info)
+    let title_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(15.5, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border: .Some(c.border),
+        pressed_border: .Some(c.info),
+        border_w: 1.25,
+        color: .Some(c.text),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(12.0, 7.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(9.0, 4.0),
+        radius: 6.0,
+    })
+
+    v.col("modal_files", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, style: backdrop_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 640.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("t", "Attach Workspace File (@file)", title_st)
+                v.button_styled("esc", "Esc", close_st, .CloseFilePicker)
+            }
+            v.field(
+                "file_filter",
+                "Fuzzy-search workspace files…",
+                s.app.file_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                { move q => .SetFileQuery { query: q } },
+            )
+            v.on_key(.Up, ui.Mods {}, .FileMove { delta: -1 })
+            v.on_key(.Down, ui.Mods {}, .FileMove { delta: 1 })
+            v.on_key(.Enter, ui.Mods {}, .FileConfirm)
+            v.on_key(.Escape, ui.Mods {}, .CloseFilePicker)
+
+            v.text("meta", "${total} match(es) from ${s.app.workspace_files.len()} workspace files", sub_st)
+            v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                if total == 0u64 {
+                    v.text("none", "No matching files in workspace.", sub_st)
+                } else {
+                    for i in 0..total {
+                        let path = s.app.workspace_files[matches[i]]
+                        let is_sel = i == sel
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if is_sel { c.info_soft } else { c.card }),
+                            hover_bg: .Some(if is_sel { c.info_soft } else { c.hover }),
+                            border: .Some(if is_sel { c.info } else { c.card }),
+                            border_w: if is_sel { 1.0 } else { 0.0 },
+                            radius: 8.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(11.0, 7.0),
+                        })
+                        let path_st = v.style(ui.Style {
+                            color: .Some(c.text),
+                            font: ui.Font.sized(12.2, ui.FACE_MONO),
+                        })
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.ChooseFileEntry { path: path.clone() })
+                            v.text("p", if is_sel { "▸ @${path}" } else { "  @${path}" }, path_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders whichever native GPU modal overlay is active (in priority order).
+pub fn draw_gui_modals(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    if s.app.pending_approval is .Some(pa) {
+        draw_gui_approval_modal(pa, mut v, c)
+    } else if s.app.oauth_prompt is .Some(info) {
+        draw_gui_oauth_modal(info, mut v, c)
+    } else if s.app.show_onboarding {
+        draw_gui_onboarding_modal(s, mut v, c)
+    } else if s.app.show_model_picker {
+        draw_gui_model_picker(s, mut v, c)
+    } else if s.app.show_file_picker {
+        draw_gui_file_picker(s, mut v, c)
+    } else if s.app.show_palette {
+        draw_gui_palette_modal(s, mut v, c)
+    }
+}

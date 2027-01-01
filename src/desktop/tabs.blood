@@ -10,46 +10,6 @@ priv fn spawn_desktop_tab(
     kind: DesktopTabKind,
     now_ns: u64,
 ) -> bool needs { pty.PtySys, std.os.Libc } {
-    // Native GPU Agent GUI tab runs in-process with zero ConPTY child process overhead.
-    if kind == .Agent && s.agent_gui_enabled {
-        for i in 0..s.tabs.len() {
-            if s.tabs[i].kind == .Agent {
-                s.active_idx = i
-                s.tab_flash = 1.0
-                s.pending_app_msgs.push(.NewSession)
-                s.pending_focus_target = FOCUS_PROMPT
-                s.chrome_dirty = true
-                sync_split_indices(mut s)
-                sync_pane_dim_alphas(mut s)
-                return true
-            }
-        }
-        let tid = s.next_tab_id
-        s.next_tab_id += 1
-        let title = if !s.agent.active_title.is_empty() && s.agent.active_title != "New Session" {
-            s.agent.active_title.clone()
-        } else {
-            "◆ Agent"
-        }
-        s.tabs.push(DesktopTab {
-            id: tid,
-            kind: .Agent,
-            title,
-            pane: ui.terminal.PaneState.new(24u64, 80u64, ui.terminal.ThemeKind.Dark),
-            tracker: ui.terminal.InputTracker.new(),
-            exited: false,
-            last_active_ns: now_ns,
-        })
-        sessions.push(.None)
-        s.active_idx = s.tabs.len() - 1
-        s.tab_flash = 1.0
-        s.pending_focus_target = FOCUS_PROMPT
-        s.chrome_dirty = true
-        sync_split_indices(mut s)
-        sync_pane_dim_alphas(mut s)
-        return true
-    }
-
     let split = split_is_active(s)
     let (pw, ph) = pane_viewport_dims(s, split)
     let grid = s.metrics.grid_for(pw, ph)
