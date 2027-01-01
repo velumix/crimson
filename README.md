@@ -8,7 +8,7 @@
 
 ## Highlights
 
-- **Standalone Native GPU Desktop Terminal (`src/desktop/`)** — Opens its own Win32/D3D11 native window (`pkg/ui` + `pkg/ui.terminal` + `pkg/pty`) with `◆ Crimson` agent tabs, `❯ crsh` shell tabs, side-by-side Split View (`Ctrl+Shift+\`), font zoom, and `--tui` inline fallback. Never hosted inside PowerShell or Windows Terminal.
+- **Standalone Native GPU Desktop GUI & Terminal (`src/desktop/`)** — Opens its own Win32/D3D12 native GPU window (`pkg/ui` + `pkg/ui.terminal` + `pkg/pty`) with an in-process **Native GPU Agent GUI** (collapsible sessions sidebar, native typography, copyable Markdown code blocks, colorized tool diffs, native prompt composer & overlay modals — zero PTY wrapper!) alongside `❯ crsh` & `❯ Linux` GPU terminal tabs, side-by-side Split View (`Ctrl+Shift+\`), font zoom, and `--tui` inline fallback. Never hosted inside PowerShell or Windows Terminal.
 - **Universal Blood Code Mode (`src/codemode/`)** — Eliminates raw MCP schema bloat by compiling agent-authored Blood scripts inside a capability-sandboxed package (`caps: [.Net, .Stdio, .Env]` — zero direct `.Fs`/`.Process`/`FFI`) wired to an authenticated loopback bridge (`127.0.0.1:0` + 256-bit CSPRNG token):
   - **Works across every backend:** native 2-tool calling (`run_blood`, `sdk_docs`) on HTTP APIs **and** multi-turn `<run_blood>` / `<sdk_docs>` execution across all 4 CLI backends (`opencode`, `antigravity`, `muse`, `chatgpt`).
   - **Typed MCP-to-Blood SDK + Okapi BM25 Discovery:** introspects stdio & HTTP MCP servers from `.crimson/mcp.json` into typed Blood structs/wrappers (`mcp_<server>_<tool>`) in `.crimson/codemode/sdk.blood`, ranked with Pi-CodeMode Okapi BM25 (`k1=1.2`, `b=0.75`).
@@ -71,7 +71,7 @@ crsh install-shell                        # Register crsh as Windows Terminal de
 | [OAuth 2.0 & Multi-CLI](docs/oauth.md) | OpenCode/Antigravity/Muse/ChatGPT CLIs, OpenRouter/Google PKCE, custom OIDC & Device Flow, API keys |
 | [Agent Tools & Safety](docs/tools.md) | Code Mode vs 10 classic tools, workspace sandboxing, `BUILD`/`PLAN`, `AUTO`/`ASK`, hooks, `@file` |
 | [TUI & CLI Reference](docs/tui-reference.md) | Desktop shortcuts, TUI keybindings, all slash commands (`/blood`, `/tree`, `/fork`, `/tasks`, `/theme`), config files |
-| [Architecture](docs/architecture.md) | Modular Blood layout (`src/` with 10 domain subfolders, 81 source files), capability grants, loopback sandbox bridge, structured concurrency, 56/56 headless tests |
+| [Architecture](docs/architecture.md) | Modular Blood layout (`src/` with 10 domain subfolders, 86 source files), native GPU Agent GUI + PTY terminal split, capability grants, loopback sandbox bridge, structured concurrency, 58/58 headless tests |
 
 > **Pre-alpha notice:** Blood is early pre-alpha (`0.x`) and its built-in TLS/crypto libraries are currently unaudited. Crimson is intended for personal/experimental local workflows rather than production-audited security environments.
 

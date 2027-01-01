@@ -225,7 +225,7 @@ pub fn main() -> u8 {
                 return 0u8
             }
             .RunDesktop => {
-                return run_crimson_desktop(cfg.workspace, raw_args, false)
+                return run_crimson_gui(cfg, raw_args)
             }
             .RunShellDesktop => {
                 return run_crimson_desktop(cfg.workspace, [], true)

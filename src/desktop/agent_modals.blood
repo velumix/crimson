@@ -1,0 +1,582 @@
+namespace crimson
+
+/// Shared modal overlay shell (full-viewport scrim + centered rounded panel + Escape close).
+priv fn draw_gui_modal_shell(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    title: str,
+    max_w: f32,
+    border_col: ui.Color,
+    c: GuiColors,
+    on_close: DesktopMsg,
+    body: |mut ui.View<DesktopMsg>| -> (),
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(c.scrim),
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(c.card),
+        border_w: 1.5,
+        border: .Some(border_col),
+        radius: 14.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(20.0),
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.45,
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(15.5, ui.FACE_BOLD),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c.surface),
+        hover_bg: .Some(c.accent_soft),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+        pad: ui.Insets.xy(8.0, 3.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(on_close.clone())
+        v.col("center", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(24.0, 36.0) }) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                v.col("panel", ui.Box { w: .Fill, max_w, h: .Hug, gap: 12.0, style: panel_st }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    v.row("modal_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("modal_title", title, title_st)
+                        v.button_styled("modal_x", "×", close_st, on_close.clone())
+                    }
+                    body(mut v)
+                }
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Renders whichever native GPU Agent modal is currently active (if any).
+priv fn draw_agent_modals(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if !s.agent_gui_enabled { return }
+    let a = s.agent
+    let c = gui_colors_from_palette(a.palette)
+
+    if a.pending_approval is .Some(pa) {
+        draw_gui_approval_modal(pa, mut v, c)
+    }
+    if a.oauth_prompt is .Some(info) {
+        draw_gui_oauth_modal(info, mut v, c)
+    }
+    if a.show_onboarding {
+        draw_gui_onboarding_modal(a, mut v, c)
+    }
+    if a.show_model_picker {
+        draw_gui_model_picker_modal(a, mut v, c)
+    }
+    if a.show_palette {
+        draw_gui_palette_modal(a, mut v, c)
+    }
+    if a.show_file_picker {
+        draw_gui_file_picker_modal(a, mut v, c)
+    }
+}
+
+priv fn draw_gui_approval_modal(pa: PendingApproval, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let tool_st = v.style(ui.Style { color: .Some(c.accent_hi), font: ui.Font.sized(13.5, ui.FACE_BOLD) })
+    let prev_box_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border_w: 1.0,
+        border: .Some(c.border),
+        radius: 8.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(12.0),
+    })
+    let prev_txt_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO, line_height: 18.0, explicit_face: true },
+    })
+    let ok_st = v.style(ui.Style {
+        bg: .Some(c.ok),
+        hover_bg: .Some(gui_tint(c.ok, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.16)),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(16.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let deny_st = v.style(ui.Style {
+        bg: .Some(c.danger),
+        hover_bg: .Some(gui_tint(c.danger, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.16)),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(16.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+
+    draw_gui_modal_shell(
+        mut v,
+        "gui_modal_approval",
+        "Approve Mutating Tool?",
+        560.0,
+        c.orange,
+        c,
+        DesktopMsg.App { msg: .ApproveTool { approved: false } },
+    ) { mut v =>
+        v.key(.Enter, ui.Mods {}, DesktopMsg.App { msg: .ApproveTool { approved: true } })
+        v.key(.Char { ch: 121u32 }, ui.Mods {}, DesktopMsg.App { msg: .ApproveTool { approved: true } })
+        v.key(.Char { ch: 110u32 }, ui.Mods {}, DesktopMsg.App { msg: .ApproveTool { approved: false } })
+        v.text("pa_tool", "Tool: ${pa.name}", tool_st)
+        v.scroll("pa_scroll", ui.Box { w: .Fill, max_h: 220.0, h: .Hug, style: prev_box_st }) { mut v =>
+            v.text_box("pa_prev", pa.preview, .Fill, .Hug, prev_txt_st)
+        }
+        v.row("pa_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+            v.button_styled("btn_deny", "Deny (N / Esc)", deny_st, DesktopMsg.App { msg: .ApproveTool { approved: false } })
+            v.button_styled("btn_approve", "Approve (Y / Enter)", ok_st, DesktopMsg.App { msg: .ApproveTool { approved: true } })
+        }
+    }
+}
+
+priv fn draw_gui_oauth_modal(info: OAuthPromptInfo, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let msg_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD) })
+    let muted_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let code_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border_w: 1.0,
+        border: .Some(c.border),
+        color: .Some(c.warn),
+        font: ui.Font.sized(15.0, ui.FACE_MONO),
+        pad: ui.Insets.xy(12.0, 8.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let url_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        color: .Some(c.info),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let sec_btn_st = v.style(ui.Style {
+        bg: .Some(c.surface),
+        hover_bg: .Some(c.surface_hover),
+        color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(12.0, 6.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+
+    draw_gui_modal_shell(
+        mut v,
+        "gui_modal_oauth",
+        "OAuth Sign-In: ${info.provider_name}",
+        560.0,
+        c.accent,
+        c,
+        DesktopMsg.App { msg: .CancelRequest },
+    ) { mut v =>
+        v.text_box("oa_msg", info.message, .Fill, .Hug, msg_st)
+        if !info.user_code.is_empty() {
+            v.row("oa_code_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("oa_code", info.user_code, code_st)
+                v.button_styled("oa_copy_code", "Copy Code", sec_btn_st, DesktopMsg.CopyText { text: info.user_code.clone() })
+            }
+        }
+        if !info.auth_url.is_empty() {
+            v.text("oa_url_lbl", "Browser opened automatically (or copy URL below):", muted_st)
+            v.text_box("oa_url", info.auth_url, .Fill, .Hug, url_st)
+        }
+        v.row("oa_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("oa_wait", "Waiting for browser callback...", muted_st)
+            v.row("oa_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                if !info.auth_url.is_empty() {
+                    v.button_styled("oa_copy_url", "Copy URL", sec_btn_st, DesktopMsg.CopyText { text: info.auth_url.clone() })
+                }
+                v.button_styled("oa_cancel", "Cancel (Esc)", sec_btn_st, DesktopMsg.App { msg: .CancelRequest })
+            }
+        }
+    }
+}
+
+priv fn draw_gui_onboarding_modal(a: AppState, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let title = if a.onboarding_step == 2u8 {
+        "◆ Crimson Setup — Running OpenCode Bootstrap"
+    } else if a.onboarding_step == 1u8 {
+        "◆ Crimson Setup — Choose Active AI CLI Backend"
+    } else {
+        "◆ Crimson Setup & Onboarding — Step 1: OpenCode First"
+    }
+    let body_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, line_height: 19.0, explicit_face: true },
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let ok_st = v.style(ui.Style {
+        color: .Some(c.ok),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+    })
+    let cli_box_st = v.style(ui.Style {
+        bg: .Some(c.code_bg),
+        border_w: 1.0,
+        border: .Some(c.border),
+        radius: 9.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let pri_btn_st = v.style(ui.Style {
+        bg: .Some(c.accent),
+        hover_bg: .Some(c.accent_hi),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(14.0, 9.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let sec_btn_st = v.style(ui.Style {
+        bg: .Some(c.surface),
+        hover_bg: .Some(c.surface_hover),
+        border_w: 1.0,
+        border: .Some(c.border),
+        color: .Some(c.text),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(14.0, 8.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let ghost_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(c.surface_hover),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(10.0, 6.0),
+        radius: 7.0,
+        corners: .Squircle,
+    })
+    let danger_btn_st = v.style(ui.Style {
+        bg: .Some(c.danger),
+        hover_bg: .Some(c.accent_hi),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(14.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+
+    let close_msg = if a.onboarding_step == 2u8 {
+        DesktopMsg.App { msg: .CancelRequest }
+    } else {
+        DesktopMsg.App { msg: .CloseSetupWizard }
+    }
+    draw_gui_modal_shell(mut v, "gui_modal_onboarding", title, 640.0, c.accent, c, close_msg) { mut v =>
+        if a.onboarding_step == 2u8 {
+            let st_text = if a.onboarding_status.is_empty() {
+                "Initializing OpenCode setup & Blood Code Mode SDK..."
+            } else {
+                a.onboarding_status.clone()
+            }
+            v.text_box("onb_prog", "● ${st_text}", .Fill, .Hug, ok_st)
+            v.text_box("onb_sub", "OpenCode is inspecting this workspace while Crimson configures Blood Code Mode and multi-CLI routing.", .Fill, .Hug, muted_st)
+            v.row("onb_c_row", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                v.button_styled("onb_cancel", "Cancel Setup (Esc)", danger_btn_st, DesktopMsg.App { msg: .CancelRequest })
+            }
+        } else if a.onboarding_step == 1u8 {
+            v.text_box("s1_desc", "Choose which installed AI CLI drives Crimson right now (uses each CLI's existing sign-in):", .Fill, .Hug, body_st)
+            let items: Vec<(str, str)> = [
+                ("opencode", "OpenCode (opencode) — Primary setup & coding agent"),
+                ("antigravity", "Antigravity (agy) — Google Antigravity agent CLI"),
+                ("muse", "Muse (muse) — Meta Muse coding agent CLI"),
+                ("chatgpt", "ChatGPT (codex) — OpenAI ChatGPT CLI"),
+            ]
+            for idx in 0..items.len() {
+                let (cid, desc) = items[idx]
+                let inst = cli_is_installed_in_list(a.detected_clis, cid)
+                let badge = if inst { "✓ READY" } else { "NOT ON PATH" }
+                v.row_ix(idx, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    v.button_box("pick_cli", "[$badge]  $desc", .Fill, .Hug, sec_btn_st, DesktopMsg.App { msg: .SelectCliBackend { preset: cid.clone() } })
+                }
+            }
+            v.row("s1_foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                v.button_styled("s1_back", "← Back to Step 1", ghost_btn_st, DesktopMsg.App { msg: .SetupSelectStep { step: 0u8 } })
+                v.button_styled("s1_close", "Close (Esc)", ghost_btn_st, DesktopMsg.App { msg: .CloseSetupWizard })
+            }
+        } else {
+            v.text_box("s0_desc", "Use OpenCode to bootstrap Crimson & Blood Code Mode, then switch between Antigravity, Muse, ChatGPT, or direct HTTP APIs anytime.", .Fill, .Hug, body_st)
+            v.col("s0_clis", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: cli_box_st }) { mut v =>
+                v.text("s0_chdr", "Detected AI CLIs on this PC:", v.style(ui.Style { color: .Some(c.info), font: ui.Font.sized(12.0, ui.FACE_BOLD) }))
+                if a.detected_clis.is_empty() {
+                    v.text("s0_none", "Scanning PATH...", muted_st)
+                } else {
+                    for i in 0..a.detected_clis.len() {
+                        let cl = a.detected_clis[i]
+                        let mark = if cl.installed { "✓" } else { "○" }
+                        let st = if cl.installed { "installed" } else { "not on PATH" }
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.text("cl", "  $mark ${cl.label} (${cl.binary}) — ${cl.role_hint} [$st]", if cl.installed { ok_st } else { muted_st })
+                        }
+                    }
+                }
+            }
+            v.button_box("onb_full", "Setup with OpenCode (Recommended — inspect workspace + Blood Code Mode)", .Fill, .Hug, pri_btn_st, DesktopMsg.App { msg: .StartOpenCodeSetup { with_ai: true } })
+            v.button_box("onb_quick", "Quick-Start with OpenCode (Instant — init Blood Code Mode & enable all CLIs)", .Fill, .Hug, sec_btn_st, DesktopMsg.App { msg: .StartOpenCodeSetup { with_ai: false } })
+            v.button_box("onb_pick", "Pick Another CLI First (Antigravity / Muse / ChatGPT)", .Fill, .Hug, sec_btn_st, DesktopMsg.App { msg: .SetupSelectStep { step: 1u8 } })
+            v.row("s0_foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                v.button_styled("onb_pal", "Cloud API / OAuth / Local (Ctrl+K)", ghost_btn_st, DesktopMsg.App { msg: .OpenPalette })
+                v.button_styled("onb_skip", "Skip Setup (Esc)", ghost_btn_st, DesktopMsg.App { msg: .CloseSetupWizard })
+            }
+        }
+    }
+}
+
+priv fn draw_gui_model_picker_modal(a: AppState, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let rows = model_picker_filtered(a.opencode_models, a.model_catalog, a.model_query)
+    let total = rows.len()
+    let sel = if a.model_selected < total { a.model_selected } else { 0u64 }
+    let max_rows: u64 = 48u64
+    let shown_end = if total < max_rows { total } else { max_rows }
+
+    let filter_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border_w: 1.0,
+        border: .Some(c.border),
+        color: .Some(c.text),
+        caret_ink: .Some(c.accent_hi),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let muted_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let info_st = v.style(ui.Style { color: .Some(c.info), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+
+    draw_gui_modal_shell(
+        mut v,
+        "gui_modal_model",
+        "Models — All Providers (${total})",
+        720.0,
+        c.accent,
+        c,
+        DesktopMsg.App { msg: .CloseModelPicker },
+    ) { mut v =>
+        v.field(
+            "gui_model_filter",
+            "Filter models... e.g. claude, gpt, opencode/, agy, gemini",
+            a.model_query,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: filter_st },
+            { move text => DesktopMsg.FilterChanged { modal: MODAL_FILTER_MODEL, text } },
+        )
+        v.on_key(.Up, ui.Mods {}, DesktopMsg.ModalMove { delta: -1i64 })
+        v.on_key(.Down, ui.Mods {}, DesktopMsg.ModalMove { delta: 1i64 })
+        v.on_key(.Enter, ui.Mods {}, DesktopMsg.ModalConfirm)
+        v.on_key(.Escape, ui.Mods {}, DesktopMsg.App { msg: .CloseModelPicker })
+
+        if a.models_loading {
+            v.text("ml_load", "Discovering live models from installed CLIs & APIs...", info_st)
+        }
+        v.scroll("model_list", ui.Box { w: .Fill, max_h: 360.0, h: .Hug, gap: 4.0 }) { mut v =>
+            if total == 0u64 {
+                v.text("ml_empty", "No models match this filter. Clear the filter or run /cli list.", muted_st)
+            } else {
+                let current_key = "${provider_label(a.cfg.provider)}/${a.cfg.model}"
+                for vi in 0..shown_end {
+                    let e = rows[vi]
+                    let is_sel = vi == sel
+                    let row_key = "${e.provider}/${e.id}"
+                    let same_prov = provider_label(a.cfg.provider) == e.provider || (!e.base_url.is_empty() && e.base_url == a.cfg.base_url)
+                    let is_cur = row_key == current_key || (a.cfg.model == e.id && same_prov)
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if is_sel { c.accent } else if is_cur { c.accent_soft } else { c.surface }),
+                        hover_bg: .Some(if is_sel { c.accent_hi } else { c.surface_hover }),
+                        radius: 8.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(12.0, 8.0),
+                    })
+                    let name_st = v.style(ui.Style {
+                        color: .Some(if is_sel { c.on_accent } else { c.text }),
+                        font: ui.Font.sized(12.5, if is_sel || is_cur { ui.FACE_BOLD } else { ui.FACE_REGULAR }),
+                    })
+                    let meta_st = v.style(ui.Style {
+                        color: .Some(if is_sel { c.on_accent } else { c.muted }),
+                        font: ui.Font.sized(11.5, ui.FACE_MONO),
+                    })
+                    let mark = if is_cur { "●" } else if is_sel { "▸" } else { " " }
+                    let think = if e.reasoning { " ✦" } else { "" }
+                    v.row_ix(vi, ui.Box {
+                        w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st,
+                    }) { mut v =>
+                        v.on_click(DesktopMsg.App {
+                            msg: .SelectModelEntry {
+                                provider: e.provider.clone(),
+                                model: e.id.clone(),
+                                base_url: e.base_url.clone(),
+                            },
+                        })
+                        v.text("mn", "${mark}  ${e.provider}/${e.id}${think}", name_st)
+                        if !e.display.is_empty() {
+                            v.text("md", e.display, meta_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_palette_modal(a: AppState, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let entries = default_palette_entries()
+    let matches = filtered_palette_indices(a.palette_query)
+    let total = matches.len()
+    let sel = if a.palette_selected < total { a.palette_selected } else { 0u64 }
+
+    let filter_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border_w: 1.0,
+        border: .Some(c.border),
+        color: .Some(c.text),
+        caret_ink: .Some(c.accent_hi),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let muted_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+
+    draw_gui_modal_shell(
+        mut v,
+        "gui_modal_palette",
+        "Command Palette",
+        620.0,
+        c.accent,
+        c,
+        DesktopMsg.App { msg: .ClosePalette },
+    ) { mut v =>
+        v.field(
+            "gui_palette_filter",
+            "Type to filter commands...",
+            a.palette_query,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: filter_st },
+            { move text => DesktopMsg.FilterChanged { modal: MODAL_FILTER_PALETTE, text } },
+        )
+        v.on_key(.Up, ui.Mods {}, DesktopMsg.ModalMove { delta: -1i64 })
+        v.on_key(.Down, ui.Mods {}, DesktopMsg.ModalMove { delta: 1i64 })
+        v.on_key(.Enter, ui.Mods {}, DesktopMsg.ModalConfirm)
+        v.on_key(.Escape, ui.Mods {}, DesktopMsg.App { msg: .ClosePalette })
+
+        v.scroll("pal_list", ui.Box { w: .Fill, max_h: 360.0, h: .Hug, gap: 4.0 }) { mut v =>
+            if total == 0u64 {
+                v.text("pal_empty", "No matching commands.", muted_st)
+            } else {
+                for i in 0..total {
+                    let e = entries[matches[i]]
+                    let is_sel = i == sel
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if is_sel { c.accent_soft } else { c.surface }),
+                        hover_bg: .Some(if is_sel { c.accent_soft } else { c.surface_hover }),
+                        border_w: if is_sel { 1.0 } else { 0.0 },
+                        border: .Some(if is_sel { c.accent } else { ui.Color.clear() }),
+                        radius: 8.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(12.0, 8.0),
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        color: .Some(c.text),
+                        font: ui.Font.sized(12.5, if is_sel { ui.FACE_BOLD } else { ui.FACE_REGULAR }),
+                    })
+                    let hint_st = v.style(ui.Style {
+                        color: .Some(c.muted),
+                        font: ui.Font.sized(11.0, ui.FACE_MONO),
+                    })
+                    v.row_ix(i, ui.Box {
+                        w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st,
+                    }) { mut v =>
+                        v.on_click(DesktopMsg.App { msg: e.msg.clone() })
+                        v.text("pl", e.label, lbl_st)
+                        v.text("ph", e.hint, hint_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_file_picker_modal(a: AppState, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let matches = filtered_file_indices(a.workspace_files, a.file_query)
+    let total = matches.len()
+    let sel = if a.file_selected < total { a.file_selected } else { 0u64 }
+
+    let filter_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border_w: 1.0,
+        border: .Some(c.border),
+        color: .Some(c.text),
+        caret_ink: .Some(c.info),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let muted_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+
+    draw_gui_modal_shell(
+        mut v,
+        "gui_modal_file",
+        "Attach Workspace File (@file)",
+        620.0,
+        c.info,
+        c,
+        DesktopMsg.App { msg: .CloseFilePicker },
+    ) { mut v =>
+        v.field(
+            "gui_file_filter",
+            "Type filename to fuzzy-search...",
+            a.file_query,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: filter_st },
+            { move text => DesktopMsg.FilterChanged { modal: MODAL_FILTER_FILE, text } },
+        )
+        v.on_key(.Up, ui.Mods {}, DesktopMsg.ModalMove { delta: -1i64 })
+        v.on_key(.Down, ui.Mods {}, DesktopMsg.ModalMove { delta: 1i64 })
+        v.on_key(.Enter, ui.Mods {}, DesktopMsg.ModalConfirm)
+        v.on_key(.Escape, ui.Mods {}, DesktopMsg.App { msg: .CloseFilePicker })
+
+        v.scroll("file_list", ui.Box { w: .Fill, max_h: 360.0, h: .Hug, gap: 4.0 }) { mut v =>
+            if total == 0u64 {
+                v.text("fl_empty", "No matching files in workspace.", muted_st)
+            } else {
+                for i in 0..total {
+                    let path = a.workspace_files[matches[i]]
+                    let is_sel = i == sel
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if is_sel { gui_tint(c.surface, c.info, 0.25) } else { c.surface }),
+                        hover_bg: .Some(c.surface_hover),
+                        radius: 7.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(11.0, 7.0),
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        color: .Some(c.text),
+                        font: ui.Font.sized(12.5, if is_sel { ui.FACE_BOLD } else { ui.FACE_MONO }),
+                    })
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: row_st }) { mut v =>
+                        v.on_click(DesktopMsg.App { msg: .ChooseFileEntry { path: path.clone() } })
+                        v.text("fp", "@${path}", lbl_st)
+                    }
+                }
+            }
+        }
+    }
+}

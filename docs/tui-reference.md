@@ -1,6 +1,6 @@
 # TUI, Desktop & CLI Reference
 
-Crimson ships with a **standalone GPU desktop terminal** (`src/desktop/`), a declarative **TUI** (`src/ui/`), and **headless CLI / JSON / RPC modes** (`src/harness/rpc_runner.blood`, `src/main.blood`).
+Crimson ships with a **standalone native GPU GUI & terminal** (`src/desktop/`, running the Agent directly on `pkg/ui` alongside `crsh`/`Linux` PTY panes), an inline **TUI** fallback (`--tui`, `src/ui/`), and **headless CLI / JSON / RPC modes** (`src/harness/rpc_runner.blood`, `src/main.blood`).
 
 ## Native Desktop Window Shortcuts (`crimson` / `crsh`)
 

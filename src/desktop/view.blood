@@ -126,31 +126,73 @@ priv fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         // Reactive GPU Plasma Horizon Bar (or 1px hairline when FX is Off)
         draw_horizon_bar(s, mut v, div_st)
 
-        // 2. Native GPU Terminal Viewport mixed with translucent Pixel Shader Overlay (Band 1)
+        // 2. Native GPU Viewport (Agent GUI + Terminal Panes + Modal Overlays)
         v.stack("viewport_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let has_term_visible = if split_is_active(s) {
+                !tab_is_agent_gui(s, s.split_left_idx) || !tab_is_agent_gui(s, s.split_right_idx)
+            } else {
+                s.active_idx < s.tabs.len() && !tab_is_agent_gui(s, s.active_idx)
+            }
             if split_is_active(s) {
                 v.row("split_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
                     v.col("pane_left", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        ui.terminal.view_pane(s.tabs[s.split_left_idx].pane, mut v)
+                        if tab_is_agent_gui(s, s.split_left_idx) {
+                            draw_agent_gui(s, mut v)
+                        } else {
+                            ui.terminal.view_pane(s.tabs[s.split_left_idx].pane, mut v)
+                        }
                     }
                     draw_split_beam(s, mut v, div_st)
                     v.col("pane_right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        ui.terminal.view_pane(s.tabs[s.split_right_idx].pane, mut v)
+                        if tab_is_agent_gui(s, s.split_right_idx) {
+                            draw_agent_gui(s, mut v)
+                        } else {
+                            ui.terminal.view_pane(s.tabs[s.split_right_idx].pane, mut v)
+                        }
                     }
                 }
             } else if s.active_idx < s.tabs.len() {
                 v.col("single_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    ui.terminal.view_pane(s.tabs[s.active_idx].pane, mut v)
+                    if tab_is_agent_gui(s, s.active_idx) {
+                        draw_agent_gui(s, mut v)
+                    } else {
+                        ui.terminal.view_pane(s.tabs[s.active_idx].pane, mut v)
+                    }
                 }
             }
-            draw_tui_shader_overlay(s, mut v)
+            if has_term_visible && !active_tab_is_agent_gui(s) {
+                draw_tui_shader_overlay(s, mut v)
+            }
+            draw_agent_modals(s, mut v)
         }
         draw_pane_tools(s, mut v)
     }
 }
 
-priv fn on_desktop_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+priv fn move_modal_selection(cur: u64, total: u64, delta: i64) -> u64 {
+    if total == 0u64 { return 0u64 }
+    if delta < 0i64 {
+        if cur > 0u64 { cur - 1u64 } else { total - 1u64 }
+    } else if delta > 0i64 {
+        if cur + 1u64 < total { cur + 1u64 } else { 0u64 }
+    } else {
+        if cur < total { cur } else { total - 1u64 }
+    }
+}
+
+priv fn focus_target_for_app_msg(msg: AppMsg) -> u8 {
     match msg {
+        .OpenModelPicker => FOCUS_MODEL_FILTER
+        .OpenPalette => FOCUS_PALETTE_FILTER
+        .OpenFilePicker => FOCUS_FILE_FILTER
+        .CloseModelPicker | .ClosePalette | .CloseFilePicker | .CloseSetupWizard
+        | .SelectModelEntry { .. } | .ChooseFileEntry { .. } | .NewSession | .SelectSession { .. } => FOCUS_PROMPT
+        _ => FOCUS_NONE
+    }
+}
+
+priv fn on_desktop_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    match move msg {
         .CycleFx => cycle_retro_mode(mut s)
         .PaneTool { tool } => { s.pending_tool = .Some(tool) }
         .NextTab => cycle_desktop_tab(mut s, false)
@@ -162,6 +204,9 @@ priv fn on_desktop_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.
                 s.active_idx = idx
                 sync_split_indices(mut s)
                 sync_pane_dim_alphas(mut s)
+                if tab_is_agent_gui(s, idx) {
+                    cmds.focus(gui_prompt_field_id(s))
+                }
                 s.chrome_dirty = true
             }
         }
@@ -195,6 +240,150 @@ priv fn on_desktop_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.
         }
         .WinClose => {
             s.pending_win_action = 3u8
+        }
+        .App { msg: app_msg } => {
+            let ftarget = focus_target_for_app_msg(app_msg)
+            if ftarget != FOCUS_NONE {
+                s.pending_focus_target = ftarget
+            }
+            s.pending_app_msgs.push(move app_msg)
+            s.chrome_dirty = true
+        }
+        .PromptChanged { text } => {
+            s.agent.editor.text = text
+            s.agent.editor.cursor = s.agent.editor.text.len()
+            s.agent.editor.history_idx = .None
+            s.chrome_dirty = true
+        }
+        .PromptSubmit => {
+            s.pending_submit_prompt = true
+            s.pending_scroll_bottom = true
+            s.agent.follow_tail = true
+            s.chrome_dirty = true
+        }
+        .PromptHistoryUp => {
+            s.agent.editor.history_prev()
+            s.chrome_dirty = true
+        }
+        .PromptHistoryDown => {
+            s.agent.editor.history_next()
+            s.chrome_dirty = true
+        }
+        .QuickPrompt { text } => {
+            s.agent.editor.text = text
+            s.agent.editor.cursor = s.agent.editor.text.len()
+            s.pending_submit_prompt = true
+            s.pending_scroll_bottom = true
+            s.agent.follow_tail = true
+            s.chrome_dirty = true
+        }
+        .InsertPrefix { prefix } => {
+            if !s.agent.editor.text.starts_with(prefix) {
+                s.agent.editor.text = "${prefix}${s.agent.editor.text}"
+            }
+            s.agent.editor.cursor = s.agent.editor.text.len()
+            cmds.focus(gui_prompt_field_id(s))
+            s.chrome_dirty = true
+        }
+        .FilterChanged { modal, text } => {
+            if modal == MODAL_FILTER_MODEL {
+                s.agent.model_query = text
+                s.agent.model_selected = 0u64
+            } else if modal == MODAL_FILTER_PALETTE {
+                s.agent.palette_query = text
+                s.agent.palette_selected = 0u64
+            } else if modal == MODAL_FILTER_FILE {
+                s.agent.file_query = text
+                s.agent.file_selected = 0u64
+            }
+            s.chrome_dirty = true
+        }
+        .ModalMove { delta } => {
+            if s.agent.show_model_picker {
+                let total = model_picker_filtered(s.agent.opencode_models, s.agent.model_catalog, s.agent.model_query).len()
+                s.agent.model_selected = move_modal_selection(s.agent.model_selected, total, delta)
+            } else if s.agent.show_palette {
+                let total = filtered_palette_indices(s.agent.palette_query).len()
+                s.agent.palette_selected = move_modal_selection(s.agent.palette_selected, total, delta)
+            } else if s.agent.show_file_picker {
+                let total = filtered_file_indices(s.agent.workspace_files, s.agent.file_query).len()
+                s.agent.file_selected = move_modal_selection(s.agent.file_selected, total, delta)
+            }
+            s.chrome_dirty = true
+        }
+        .ModalConfirm => {
+            if s.agent.show_model_picker {
+                let rows = model_picker_filtered(s.agent.opencode_models, s.agent.model_catalog, s.agent.model_query)
+                if !rows.is_empty() {
+                    let idx = if s.agent.model_selected < rows.len() { s.agent.model_selected } else { 0u64 }
+                    let chosen = rows[idx]
+                    s.pending_app_msgs.push(.SelectModelEntry {
+                        provider: chosen.provider.clone(),
+                        model: chosen.id.clone(),
+                        base_url: chosen.base_url.clone(),
+                    })
+                    s.pending_focus_target = FOCUS_PROMPT
+                }
+            } else if s.agent.show_palette {
+                let entries = default_palette_entries()
+                let matches = filtered_palette_indices(s.agent.palette_query)
+                if !matches.is_empty() {
+                    let idx = if s.agent.palette_selected < matches.len() { s.agent.palette_selected } else { 0u64 }
+                    let chosen = entries[matches[idx]].msg.clone()
+                    let ft = focus_target_for_app_msg(chosen)
+                    s.pending_focus_target = if ft != FOCUS_NONE { ft } else { FOCUS_PROMPT }
+                    s.pending_app_msgs.push(move chosen)
+                }
+            } else if s.agent.show_file_picker {
+                let matches = filtered_file_indices(s.agent.workspace_files, s.agent.file_query)
+                if !matches.is_empty() {
+                    let idx = if s.agent.file_selected < matches.len() { s.agent.file_selected } else { 0u64 }
+                    let path = s.agent.workspace_files[matches[idx]].clone()
+                    s.pending_app_msgs.push(.ChooseFileEntry { path })
+                    s.pending_focus_target = FOCUS_PROMPT
+                }
+            }
+            s.chrome_dirty = true
+        }
+        .GuiEscape => {
+            if s.agent.show_model_picker {
+                s.pending_app_msgs.push(.CloseModelPicker)
+                s.pending_focus_target = FOCUS_PROMPT
+            } else if s.agent.show_palette {
+                s.pending_app_msgs.push(.ClosePalette)
+                s.pending_focus_target = FOCUS_PROMPT
+            } else if s.agent.show_file_picker {
+                s.pending_app_msgs.push(.CloseFilePicker)
+                s.pending_focus_target = FOCUS_PROMPT
+            } else if s.agent.pending_approval is .Some(_) {
+                s.pending_app_msgs.push(.ApproveTool { approved: false })
+                s.pending_focus_target = FOCUS_PROMPT
+            } else if s.agent.oauth_prompt is .Some(_) {
+                s.pending_app_msgs.push(.CancelRequest)
+                s.pending_focus_target = FOCUS_PROMPT
+            } else if s.agent.show_onboarding {
+                if s.agent.onboarding_step == 2u8 {
+                    s.pending_app_msgs.push(.CancelRequest)
+                } else {
+                    s.pending_app_msgs.push(.CloseSetupWizard)
+                }
+                s.pending_focus_target = FOCUS_PROMPT
+            } else if s.agent.streaming {
+                s.pending_app_msgs.push(.CancelRequest)
+            }
+            s.chrome_dirty = true
+        }
+        .DismissNotice => {
+            s.agent.notice = ""
+            s.chrome_dirty = true
+        }
+        .CopyText { text } => {
+            s.pending_clipboard = .Some(text)
+            s.agent.notice = "Copied to clipboard."
+            s.chrome_dirty = true
+        }
+        .FocusPrompt => {
+            cmds.focus(gui_prompt_field_id(s))
         }
     }
     move cmds
@@ -473,10 +662,16 @@ priv fn draw_pane_tools(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     }) { mut v =>
         draw_landscape(s, mut v)
         v.rect("space", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
-        if s.win_w >= 900.0 { v.text("chord", "Ctrl+Shift", muted) }
-        v.button_styled("find", "F Find", tool, DesktopMsg.PaneTool { tool: .Find })
-        v.button_styled("copy", "C Copy", tool, DesktopMsg.PaneTool { tool: .Copy })
-        v.button_styled("paste", "V Paste", tool, DesktopMsg.PaneTool { tool: .Paste })
+        if active_tab_is_agent_gui(s) {
+            if s.win_w >= 860.0 {
+                v.text("agent_keys", "Ctrl+K Palette · Ctrl+P @File · Ctrl+B Sidebar · Ctrl+Shift+\\ Split", muted)
+            }
+        } else {
+            if s.win_w >= 900.0 { v.text("chord", "Ctrl+Shift", muted) }
+            v.button_styled("find", "F Find", tool, DesktopMsg.PaneTool { tool: .Find })
+            v.button_styled("copy", "C Copy", tool, DesktopMsg.PaneTool { tool: .Copy })
+            v.button_styled("paste", "V Paste", tool, DesktopMsg.PaneTool { tool: .Paste })
+        }
         if s.shader_ready {
             let mode = match s.fx {
                 .Motion => "B FX: Motion"

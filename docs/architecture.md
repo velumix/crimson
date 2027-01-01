@@ -1,6 +1,6 @@
 # Architecture
 
-Crimson `v0.3.1` is written **in Blood** across **81 modular source files** under `src/` (`package.blood` at root, two binary entry points `src/main.blood` & `src/sh_main.blood`, and 10 domain subfolders with dedicated `*_tests.blood` suites — every module kept under ~650 lines), with a small **Win32 C/FFI chrome layer** (`native/win_chrome.c`, stubbed on macOS/Linux), zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Host side effects—ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—are tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`); the frameless window, tray and console-attachment chrome is the one native C/FFI surface.
+Crimson `v0.3.1` is written **in Blood** across **86 modular source files** under `src/` (`package.blood` at root, two binary entry points `src/main.blood` & `src/sh_main.blood`, and 10 domain subfolders with dedicated `*_tests.blood` suites — every module kept under ~650 lines), with a small **Win32 C/FFI chrome layer** (`native/win_chrome.c`, stubbed on macOS/Linux), zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Host side effects—GPU windowing, ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—are tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`); the frameless window, tray and console-attachment chrome is the one native C/FFI surface.
 
 ## Module Map (Blood source layout)
 
@@ -11,8 +11,9 @@ Crimson `v0.3.1` is written **in Blood** across **81 modular source files** unde
 | App Core (`src/app/`) | `src/app/cli_args.blood`, `cli_commands.blood`, `update.blood` | Unified CLI argument parser & dispatcher (`--desktop`, `--tui`, `-p`, `--mode json/rpc`, `setup`, `cli`, `update`, `task`, `codemode`, `mcp`, `mcp-serve`, `sh`, `auth`) and GitHub Releases self-updater (`CRIMSON_VERSION`) |
 | | `src/app/config.blood`, `session.blood`, `config_tests.blood` | Provider presets, env + `.crimson/config.json` persistence, credential resolution, workspace/Git discovery, and pure-Blood SQLite (`sql.sqlite` / `bsqlite`) session store + Markdown export |
 | Agent & LLM (`src/agent/`) | `src/agent/worker.blood`, `jobs.blood`, `llm.blood`, `llm_request.blood`, `llm_tests.blood` | Background `WorkerJob` loop unifying CLI & HTTP multi-turn Code Mode, ASK approvals, hooks, `/steer` draining, plus OpenAI-compatible & Gemini SSE request builders and parsers |
-| Desktop (`src/desktop/`) | `src/desktop/state.blood`, `tabs.blood`, `view.blood`, `window.blood` | Standalone GPU desktop terminal (`pkg/ui` + `pkg/ui.terminal` + `pkg/pty`), multi-tab (`◆ Crimson` + `❯ crsh`), Split View, zoom, linear PTY ownership, tab pills & chrome widgets |
-| | `src/desktop/retro_shader.blood`, `win_chrome.blood`, `desktop_tests.blood` | Built-in retro/CRT background shader uniforms and Blood `extern service WinChrome` bindings to `native/win_chrome.c` |
+| Desktop GUI & Terminal (`src/desktop/`) | `src/desktop/state.blood`, `tabs.blood`, `view.blood`, `window.blood`, `gui_window.blood` | Standalone native GPU desktop window (`pkg/ui` + `pkg/ui.terminal` + `pkg/pty`), in-process GPU Agent GUI + `❯ crsh`/`❯ Linux` PTY tabs, side-by-side Split View, zoom, linear PTY ownership, tab pills & chrome widgets |
+| | `src/desktop/agent_view.blood`, `agent_markdown.blood`, `agent_modals.blood`, `gui_theme.blood` | Native GPU Agent workspace: collapsible sessions sidebar, interactive mode/model header pills, welcome starter cards, copyable Markdown code blocks, colorized diffs, native prompt field, 6 GPU overlay modals, and live theme palette bridge |
+| | `src/desktop/retro_shader.blood`, `win_chrome.blood`, `desktop_tests.blood` | Built-in retro/CRT background shader uniforms, Blood `extern service WinChrome` bindings to `native/win_chrome.c`, and headless `ui.Scene` GUI/desktop tests |
 | Shell (`src/shell/`) | `src/shell/state.blood`, `parser.blood`, `expand.blood`, `eval.blood`, `blocks.blood`, `repl.blood` | POSIX-style lexer/parser/expander (`|`, `|>`, `$VAR`, `$(...)`, `$((...))`, globs), pipeline & external runner, structured `if`/`elif`/`for`/`while`/`fn` block evaluator, `~/.crshrc`, and interactive `crsh` REPL |
 | | `src/shell/rows.blood`, `ps_rows.blood`, `rows_tests.blood` | Typed row pipeline engine (`|>` with `filter`, `sort-by`, `take`, `select`, `to-jsonl`, numeric/null-last stable sorting, private `RowIdentity`) and `ps --all`/`--windows`/`--linux` collectors |
 | | `src/shell/builtins_fs.blood`, `builtins_text.blood`, `builtins_net.blood`, `builtins_sys.blood` | Pure-Blood built-ins: filesystem (`ls`, `cat`, `head`/`tail`, `find`, `cp`, `test`, `tree`, `du`), text (`wc`, `grep`, `sort`, `uniq`, `cut`, `tr`, `replace`, `cols`, `seq`), TLS/data (`fetch`/`irm`/`iwr`, `json`, `sha256`/`sha1`), and system (`date`, `sleep`, `sysinfo`, `path`, `open`, `ps`, `kill`, Windows Terminal installer) |
@@ -31,9 +32,9 @@ Crimson `v0.3.1` is written **in Blood** across **81 modular source files** unde
 
 ```text
   ┌─────────────────── Native GPU Window (src/desktop/) ──────────────────────┐
-  │  Tab 1: ◆ Crimson (--tui)           │  Tab 2: ❯ crsh (sh / --repl)        │
+  │  Tab 1: ◆ Agent (Native pkg/ui GPU GUI)  │  Tab 2: ❯ crsh (PTY Terminal)  │
   │  ┌──────────────── scope ────────────────┐                                │
-  │  │ Main Thread: tui.run(draw_app)        │  Pure-Blood PTY (ConPTY/UNIX)  │
+  │  │ Main Thread: ui.Window + ui.Scene     │  Pure-Blood PTY (ConPTY/UNIX)  │
   │  │  ├─ job_ch / approval_ch / steer_ch   │  Raw-mode readline + crsh v1.0 │
   │  │  └─ lock-free cancel Atomic<u64>      │                                │
   │  │           ▲  tx_ch + terminal.Waker   │                                │
@@ -54,7 +55,7 @@ Crimson `v0.3.1` is written **in Blood** across **81 modular source files** unde
 Every subsystem is verified deterministically with zero live network or terminal required using swappable Blood service layers (`std.sys.MemFs`, `std.sys.Clock.Fixed`, `sql.sqlite.Memory`, `tui.TestApp`):
 - `blood check` -> `ok: check`
 - `blood lint --dead --entry crimson.main --entry crimson.sh.main` -> `ok: 0 lint findings`, `0 dead`
-- `blood test` -> **56 / 56 passed, 0 failed** (some results served from Blood's incremental cache)
+- `blood test` -> **58 / 58 passed, 0 failed** (some results served from Blood's incremental cache)
 
 ### Security notes (current threat model)
 
