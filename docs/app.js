@@ -3,7 +3,7 @@ const INSTALL_COMMANDS = {
   win: "git clone https://github.com/velumix/crimson && cd crimson && blood build --release -o crimson.exe && .\\crimson.exe",
   unix: "git clone https://github.com/velumix/crimson && cd crimson && blood build --release -o crimson && ./crimson",
   codemode: "crimson codemode init && crimson mcp-serve   # 2-tool Blood Code Mode MCP server",
-  crsh: "blood build sh_main.blood --release -o crsh.exe && .\\crsh.exe install-shell",
+  crsh: "blood build crimson.sh.main --release -o crsh.exe && .\\crsh.exe install-shell",
 };
 
 const installText = document.getElementById("bs-install-text");

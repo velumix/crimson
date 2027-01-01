@@ -3,7 +3,7 @@
 Crimson supports two tool execution modes — switchable anytime via `/codemode on|off`, `--code-mode` / `--classic-tools`, or `Ctrl+K`:
 
 1. **Blood Code Mode (default, `CODE` badge):** Exposes only **2 tools** (`run_blood` and `sdk_docs`) across all HTTP APIs **and** all 4 CLI backends (`opencode`, `antigravity`, `muse`, `chatgpt`), executing capability-sandboxed Blood scripts against all built-in tools, multi-CLI delegation, durable tasks, and synced MCP servers. See [Blood Code Mode & MCP Bridge](./codemode.md).
-2. **Classic 10-Tool Mode (`TOOLS` badge):** Exposes Crimson's **10 pure-Blood workspace tools** (`tools/`) directly via native multi-turn function calling (OpenAI `tool_calls`, Anthropic `tool_use`, Gemini `functionCall`).
+2. **Classic 10-Tool Mode (`TOOLS` badge):** Exposes Crimson's **10 pure-Blood workspace tools** (`src/tools/`) directly via native multi-turn function calling (OpenAI `tool_calls`, Anthropic `tool_use`, Gemini `functionCall`).
 
 ## Tool Reference
 
@@ -42,5 +42,5 @@ Crimson supports two tool execution modes — switchable anytime via `/codemode 
 Configure declarative Pi-style guardrails in `.crimson/hooks.json` (`before_tool` blocks with custom reasons, `before_prompt` text injection) and custom Pure-Blood slash extensions in `.crimson/extensions/*.blood`. Reload live with `/reload`.
 
 ### 5. `@file` Prompt Mentions & Colorized Inline Diffs
-- Mention any file inline (`Refactor @main.blood`) or press **`Ctrl+P`** to fuzzy-attach workspace files.
+- Mention any file inline (`Refactor @src/main.blood`) or press **`Ctrl+P`** to fuzzy-attach workspace files.
 - `edit_file` / `fs_edit` counts occurrences before modifying a file and refuses ambiguous multi-matches unless `replace_all: true` is passed; both write and edit produce unified `+`/`-`/`@@` diffs rendered in color in the TUI.

@@ -264,18 +264,3 @@ pub fn mcp_call_tool_pooled(
         body: trunc_output(body, 20_000),
     }
 }
-
-/// Executes one standalone MCP tool call over stdio or HTTP JSON-RPC 2.0 on behalf of Crimson Code Mode.
-pub fn mcp_call_tool(
-    servers: Vec<McpServerConfig>,
-    server_name: str,
-    tool_name: str,
-    args_json: str,
-    base_env: Vec<ShellEnvVar>,
-    workspace: str,
-    flags: McpCallFlags,
-) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
-    let tmp_pool = McpStdioPool.new()
-    defer McpStdioPool.close_all(move tmp_pool)
-    mcp_call_tool_pooled(mut tmp_pool, servers, server_name, tool_name, args_json, base_env, workspace, flags)
-}

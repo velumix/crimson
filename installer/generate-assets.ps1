@@ -7,7 +7,8 @@
 [CmdletBinding()]
 param(
     [string]$OutDir = "",
-    [string]$NativeDir = ""
+    [string]$NativeDir = "",
+    [switch]$SavePreview
 )
 
 Set-StrictMode -Version Latest
@@ -383,22 +384,25 @@ $hdr = New-Object System.Text.StringBuilder
 [void]$hdr.AppendLine("#endif")
 [System.IO.File]::WriteAllText((Join-Path $NativeDir "crimson_logo_data.h"), $hdr.ToString(), [System.Text.Encoding]::ASCII)
 
-# Save contact sheet preview so we can visually inspect at 256px, 64px, and 24px
-$prev = New-Object System.Drawing.Bitmap(640, 320, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-$pg = [System.Drawing.Graphics]::FromImage($prev)
-$pg.Clear([System.Drawing.Color]::FromArgb(255, 19, 21, 28))
-$b256 = Render-SupersampledBitmap -TargetSize 256 -DrawAt { param($ig, $isz) Draw-CrimsonAppIcon -g $ig -sz $isz }
-$c128 = Render-SupersampledBitmap -TargetSize 128 -DrawAt { param($ig, $isz) Draw-CrshAppIcon -g $ig -sz $isz }
-$f128 = Render-SupersampledBitmap -TargetSize 128 -DrawAt { param($ig, $isz) Draw-FacetedBloodDrop -g $ig -X 0 -Y 0 -BoxSize $isz -WithChevron $false }
-$b24 = Render-SupersampledBitmap -TargetSize 24 -DrawAt { param($ig, $isz) Draw-CrimsonAppIcon -g $ig -sz $isz }
-$pg.DrawImage($b256, 24, 32, 256, 256)
-$pg.DrawImage($c128, 312, 32, 128, 128)
-$pg.DrawImage($f128, 472, 32, 128, 128)
-$pg.DrawImage($logo48, 312, 192, 48, 48)
-$pg.DrawImage($b24, 384, 204, 24, 24)
-$pg.Dispose()
-$prev.Save((Join-Path $OutDir "logo-preview.png"), [System.Drawing.Imaging.ImageFormat]::Png)
-$prev.Dispose(); $b256.Dispose(); $c128.Dispose(); $f128.Dispose(); $b24.Dispose(); $logo48.Dispose(); $crsh48.Dispose()
+if ($SavePreview) {
+    # Save contact sheet preview when explicitly requested via -SavePreview
+    $prev = New-Object System.Drawing.Bitmap(640, 320, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $pg = [System.Drawing.Graphics]::FromImage($prev)
+    $pg.Clear([System.Drawing.Color]::FromArgb(255, 19, 21, 28))
+    $b256 = Render-SupersampledBitmap -TargetSize 256 -DrawAt { param($ig, $isz) Draw-CrimsonAppIcon -g $ig -sz $isz }
+    $c128 = Render-SupersampledBitmap -TargetSize 128 -DrawAt { param($ig, $isz) Draw-CrshAppIcon -g $ig -sz $isz }
+    $f128 = Render-SupersampledBitmap -TargetSize 128 -DrawAt { param($ig, $isz) Draw-FacetedBloodDrop -g $ig -X 0 -Y 0 -BoxSize $isz -WithChevron $false }
+    $b24 = Render-SupersampledBitmap -TargetSize 24 -DrawAt { param($ig, $isz) Draw-CrimsonAppIcon -g $ig -sz $isz }
+    $pg.DrawImage($b256, 24, 32, 256, 256)
+    $pg.DrawImage($c128, 312, 32, 128, 128)
+    $pg.DrawImage($f128, 472, 32, 128, 128)
+    $pg.DrawImage($logo48, 312, 192, 48, 48)
+    $pg.DrawImage($b24, 384, 204, 24, 24)
+    $pg.Dispose()
+    $prev.Save((Join-Path $OutDir "logo-preview.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    $prev.Dispose(); $b256.Dispose(); $c128.Dispose(); $f128.Dispose(); $b24.Dispose()
+}
+$logo48.Dispose(); $crsh48.Dispose()
 
 Get-ChildItem $OutDir | Select-Object Name, Length
 Get-Item (Join-Path $NativeDir "crimson_logo_data.h") | Select-Object Name, Length

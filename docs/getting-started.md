@@ -1,4 +1,4 @@
-# Getting Started with Crimson `v0.3.0`
+# Getting Started with Crimson `v0.3.1`
 
 Crimson is a **Blood-native** standalone GPU desktop terminal, AI coding agent, the Crimson agent harness, universal Blood Code Mode runtime, and PowerShell-replacing shell (`crsh`) — application logic is written in Blood (a small Win32 C/FFI layer provides window/tray chrome), compiled to native executables with zero garbage collector and zero Node/Python/PowerShell runtime dependencies.
 
@@ -36,7 +36,7 @@ blood test
 
 # Build Crimson desktop app + standalone crsh shell
 blood build --release -o crimson.exe
-blood build sh_main.blood --release -o crsh.exe
+blood build crimson.sh.main --release -o crsh.exe
 ```
 
 Optional user-local install on Windows (`%USERPROFILE%\.local\bin` on `PATH`):
@@ -45,7 +45,7 @@ New-Item -ItemType Directory -Force "$env:USERPROFILE\.local\bin" | Out-Null
 Copy-Item .\crimson.exe, .\crsh.exe "$env:USERPROFILE\.local\bin\" -Force
 ```
 
-*(On macOS/Linux, build with `blood build --release -o crimson && blood build sh_main.blood --release -o crsh`.)*
+*(On macOS/Linux, build with `blood build --release -o crimson && blood build crimson.sh.main --release -o crsh`.)*
 
 ## First Launch & OpenCode-First Onboarding
 

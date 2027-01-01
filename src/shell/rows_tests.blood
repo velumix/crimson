@@ -32,6 +32,25 @@ priv fn make_empty_process_table() -> RowTable {
     RowTable { columns, col_types, rows: [] }
 }
 
+/// Evaluates a typed row pipeline seeded with `seed` (without invoking host process collectors).
+priv fn eval_row_pipeline_seeded(
+    mut s: ShellState,
+    seed: RowTable,
+    cmdline: str,
+    timeout_ns: u64,
+) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let trimmed = cmdline.trim()
+    let script = if trimmed.is_empty() {
+        "__seed_rows"
+    } else if trimmed.starts_with("__seed_rows") {
+        trimmed
+    } else {
+        "__seed_rows |> ${trimmed}"
+    }
+    let seeded: Option<RowTable> = .Some(seed.clone())
+    shell_eval_pipeline_chunk_seeded(mut s, script, mut seeded, timeout_ns, 0u64)
+}
+
 test "crsh row pipe lexer parser quoted connectors and syntax errors" {
     // Parse connector sequence accurately across mixed `|>` and `|` pipelines
     let toks = lex_shell("ps --all |> filter rss_mb gt 200 |> to-jsonl | wc -l").ok() ?? []

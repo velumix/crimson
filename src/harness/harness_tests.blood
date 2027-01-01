@@ -22,7 +22,7 @@ test "harness watch fingerprint changes only for watched files" {
     }
 }
 
-test "pi harness skills prompt templates themes and blood hooks work" {
+test "harness skills prompt templates themes and blood hooks work" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".crimson/skills/blood-audit")?
         std.sys.write_text(".crimson/skills/blood-audit/SKILL.md", """
@@ -78,7 +78,7 @@ Review changes focusing on ${1:-correctness} with extra: ${@:2}.
     }
 }
 
-test "pi rpc command parser response correlation and prompt preprocessing" {
+test "harness rpc command parser response correlation and prompt preprocessing" {
     provide { std.sys.MemFs } {
         let c1 = parse_rpc_command_line("{\"id\":\"req-1\",\"type\":\"get_state\"}")
         assert c1 == .GetState { id: "req-1" }
@@ -112,12 +112,12 @@ test "pi rpc command parser response correlation and prompt preprocessing" {
         std.sys.Fs.make_dir_all(".crimson/prompts")?
         std.sys.write_text(".crimson/prompts/fix.md", r#"Fix issue in ${1:-main.blood}"#)?
         let tpls = discover_prompt_templates(".", "")
-        let pre = preprocess_user_prompt(".", "/fix cli_providers.blood", [], tpls, ExtensionRegistry {})
-        assert pre == .Ok("Fix issue in cli_providers.blood")
+        let pre = preprocess_user_prompt(".", "/fix src/cli/detect.blood", [], tpls, ExtensionRegistry {})
+        assert pre == .Ok("Fix issue in src/cli/detect.blood")
     }
 }
 
-test "pi-ai catalog virtual aliases costs and anthropic native sse protocol" {
+test "harness ai catalog virtual aliases costs and anthropic native sse protocol" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".crimson")?
         std.sys.write_text(".crimson/models.json", """
@@ -192,10 +192,10 @@ test "pi-ai catalog virtual aliases costs and anthropic native sse protocol" {
     }
 }
 
-test "pi durable branching tree sessions compaction fork jsonl and crash-safe task graph" {
+test "harness durable branching tree sessions compaction fork jsonl and crash-safe task graph" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_session_db()?
-        init_pi_durable_db()?
+        init_durable_db()?
 
         let sid = create_session("Branching Demo", "anthropic", "claude-sonnet-4-6", 100)?
         let e1 = append_tree_message(sid, 0, ChatMessage { session_id: sid, role: .User, content: "Step 1", created_at: 101 }, "")?
@@ -228,7 +228,7 @@ test "pi durable branching tree sessions compaction fork jsonl and crash-safe ta
         assert ascii.contains("ACTIVE")
         assert ascii.contains("[compaction]")
 
-        let jsonl = export_session_pi_jsonl(sid, "Branching Demo", ".", all2)
+        let jsonl = export_session_jsonl(sid, "Branching Demo", ".", all2)
         assert jsonl.contains("\"version\":3")
         assert jsonl.contains("\"parentId\"")
 

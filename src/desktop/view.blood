@@ -201,7 +201,6 @@ priv fn on_desktop_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.
 }
 
 priv const DT_TOOLS_H: f32 = 26.0
-priv const RETRO_FRAME_NS: u64 = 16_666_667
 priv const DT_MINUTE_NS: u64 = 60_000_000_000
 
 priv const SHADER_TAG_SKYLINE: u32 = 0x4C000000u32

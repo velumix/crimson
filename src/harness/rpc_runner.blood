@@ -251,8 +251,8 @@ priv fn run_rpc_loop_with_db(mut cfg: Config) -> u8 needs {
     if (try init_session_db()) is .Err(e) {
         std.sys.Stdio.eprintln("crimson rpc init_session_db warning: $e")
     }
-    if (try init_pi_durable_db()) is .Err(e) {
-        std.sys.Stdio.eprintln("crimson rpc init_pi_durable_db warning: $e")
+    if (try init_durable_db()) is .Err(e) {
+        std.sys.Stdio.eprintln("crimson rpc init_durable_db warning: $e")
     }
     let recovered = durable_recover_interrupted(now_s) ?? 0u64
 

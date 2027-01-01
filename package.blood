@@ -2,6 +2,7 @@ Package {
     name: "crimson"
     version: "0.3.1"
     entry: "crimson.main"
+    src: "src"
     ffi: Ffi {
         symbols: ["crimson_win_*"]
         windows: Link {

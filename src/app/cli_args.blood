@@ -25,49 +25,29 @@ pub enum CliAction {
     AuthRefresh { provider: str }
 }
 
+priv fn tail_args(args: Vec<str>) -> Vec<str> {
+    [args[k].clone() for k in 1..args.len()]
+}
+
 /// Applies command-line flags onto `cfg`.
 pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
     if !args.is_empty() && (args[0] == "sh" || args[0] == "shell") {
-        let rest: Vec<str> = []
-        for k in 1..args.len() {
-            rest.push(args[k].clone())
-        }
-        return .RunShell { args: rest }
+        return .RunShell { args: tail_args(args) }
     }
     if !args.is_empty() && (args[0] == "setup" || args[0] == "onboard") {
-        let rest: Vec<str> = []
-        for k in 1..args.len() {
-            rest.push(args[k].clone())
-        }
-        return .SetupCli { args: rest }
+        return .SetupCli { args: tail_args(args) }
     }
     if !args.is_empty() && args[0] == "cli" {
-        let rest: Vec<str> = []
-        for k in 1..args.len() {
-            rest.push(args[k].clone())
-        }
-        return .CliTools { args: rest }
+        return .CliTools { args: tail_args(args) }
     }
     if !args.is_empty() && (args[0] == "update" || args[0] == "upgrade") {
-        let rest: Vec<str> = []
-        for k in 1..args.len() {
-            rest.push(args[k].clone())
-        }
-        return .UpdateCli { args: rest }
+        return .UpdateCli { args: tail_args(args) }
     }
     if !args.is_empty() && (args[0] == "task" || args[0] == "tasks") {
-        let rest: Vec<str> = []
-        for k in 1..args.len() {
-            rest.push(args[k].clone())
-        }
-        return .TaskCli { args: rest }
+        return .TaskCli { args: tail_args(args) }
     }
     if !args.is_empty() && (args[0] == "codemode" || args[0] == "cm") {
-        let rest: Vec<str> = []
-        for k in 1..args.len() {
-            rest.push(args[k].clone())
-        }
-        return .CodeModeCli { args: rest }
+        return .CodeModeCli { args: tail_args(args) }
     }
     if !args.is_empty() && (args[0] == "mcp-serve" || args[0] == "mcp-server") {
         let j: u64 = 1
@@ -91,11 +71,7 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
         return .McpServe
     }
     if !args.is_empty() && args[0] == "mcp" {
-        let rest: Vec<str> = []
-        for k in 1..args.len() {
-            rest.push(args[k].clone())
-        }
-        return .McpCli { args: rest }
+        return .McpCli { args: tail_args(args) }
     }
     if !args.is_empty() && args[0] == "-c" {
         return .RunShell { args: args.clone() }
@@ -214,7 +190,7 @@ pub fn apply_cli_args(mut cfg: Config, args: Vec<str>) -> CliAction {
 
 pub fn help_text() -> str {
     """
-crimson 0.3.1 - Pure-Blood AI coding agent, desktop terminal, crsh shell & universal Blood Code Mode
+crimson ${CRIMSON_VERSION} - Pure-Blood AI coding agent, desktop terminal, crsh shell & universal Blood Code Mode
 
 Usage:
   crimson [options]
@@ -223,6 +199,7 @@ Usage:
   crimson --mode rpc                            Bidirectional stdin/stdout JSONL RPC daemon
   crimson setup [--opencode | --quick | --status | --cli <name>]
   crimson cli [list | use <opencode|antigravity|muse|chatgpt> | run <cli> "<prompt>" [--model M]]
+  crimson update [--check | --yes | --quiet]
   crimson task [list | ready | add "<title>" [--after IDs] [--cli NAME] | done <id> [note] | fail <id> [note]]
   crimson sh [options] [-c "<command>" | script.sh]
   crimson -c "<command>"

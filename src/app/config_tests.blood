@@ -67,6 +67,9 @@ test "provider presets cli flags onboarding and config persistence work" {
         assert !loaded.auto_approve
         assert loaded.onboarded
         assert loaded.enabled_clis.len() == 4
+        assert help_text().contains("crimson ${CRIMSON_VERSION}")
+        assert help_text().contains("crimson update")
+        assert mcp_server_initialize_json().contains("\"version\":\"${CRIMSON_VERSION}\"")
     }
 }
 

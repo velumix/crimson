@@ -3,7 +3,7 @@
 Crimson supports **three authentication models** so you can start coding immediately with zero friction:
 
 1. **Installed Local AI CLIs (Recommended — Zero Extra API Keys):** Reuse your existing sign-in for **OpenCode (`opencode`)**, **Antigravity (`agy`)**, **Muse (`muse`)**, or **ChatGPT / Codex (`codex`)** — with full Crimson Blood Code Mode enabled across all four.
-2. **Pure-Blood Browser OAuth 2.0 PKCE & Device Flow (`auth/`):** Automatic loopback callback on `127.0.0.1:0` with RFC 7636 `S256` (`std.crypto.sha256` + Base64url), RFC 8628 Device Flow, `.crimson/auth.json` storage, and transparent `grant_type=refresh_token` refresh.
+2. **Pure-Blood Browser OAuth 2.0 PKCE & Device Flow (`src/auth/`):** Automatic loopback callback on `127.0.0.1:0` with RFC 7636 `S256` (`std.crypto.sha256` + Base64url), RFC 8628 Device Flow, `.crimson/auth.json` storage, and transparent `grant_type=refresh_token` refresh.
 3. **API Keys & Local Inference Servers:** Standard env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`, `GROQ_API_KEY`, `CRIMSON_API_KEY`) or zero-key local endpoints (`ollama`, `lmstudio`, `llamacpp`).
 
 ## 1. OpenCode-First Multi-CLI Onboarding

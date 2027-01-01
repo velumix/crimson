@@ -606,11 +606,3 @@ pub fn shell_readline_interactive_with_cache(
         }
     }
 }
-
-/// Interactive raw-mode Pure-Blood line editor (`crsh` REPL) with a one-shot catalog cache.
-pub fn shell_readline_interactive(s: ShellState, prompt_str: str) -> ReadlineResult needs {
-    std.sys.Fs, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
-} {
-    let cache = CommandCatalogCache.new()
-    shell_readline_interactive_with_cache(s, prompt_str, mut cache)
-}

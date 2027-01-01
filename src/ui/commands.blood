@@ -79,7 +79,7 @@ pub fn submit_prompt(
             .Fork { target_id } => handle_app_msg(mut s, .ForkSession { entry_id: target_id }, dispatch, on_approve, on_cancel)
             .ExportJsonl { path } => {
                 let entries = load_session_entries(s.active_session_id) ?? []
-                let jsonl = export_session_pi_jsonl(s.active_session_id, s.active_title, s.cfg.workspace, entries)
+                let jsonl = export_session_jsonl(s.active_session_id, s.active_title, s.cfg.workspace, entries)
                 match resolve_workspace_path(s.cfg.workspace, path) {
                     .Ok(target) => {
                         try {

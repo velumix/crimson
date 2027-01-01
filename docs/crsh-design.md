@@ -1,27 +1,24 @@
 # Crimson shell design
 
-[Open the interactive prototype](crsh-prototype.html) · [Current crsh reference](crsh.md)
+[Current crsh reference](crsh.md)
 
 **Recommendation — A, Side panel.** Keep the command, its result and the next prompt in one column. Use the right side to answer two questions without interrupting the draft. What is running? What is consuming resources? Give the whole window back to the terminal with a single toggle.
 
-This is a design proposal and build tracker. The HTML file works offline with sample data. It runs no programs and changes no processes. The existing `win`, `linux`, `linuxpath`, `winpath` commands, Phase 1 `|>` typed row pipelines (`ps --all|--windows|--linux`, `filter`, `sort-by`, `take`, `select`, `to-jsonl`), and the `F1` interactive command finder are implemented in `shell/`. Background job commands and the desktop Activity UI below remain proposed additions.
+This is a design proposal and build tracker. The existing `win`, `linux`, `linuxpath`, `winpath` commands, Phase 1 `|>` typed row pipelines (`ps --all|--windows|--linux`, `filter`, `sort-by`, `take`, `select`, `to-jsonl`), and the `F1` interactive command finder are implemented in `src/shell/`. Background job commands and the desktop Activity UI below remain proposed additions.
 
-## Try a debugging session
+## Target debugging flow
 
 1. In **A**, select **blood.exe** in the result. Compare its host, PID and command line with the build in **Job %3**.
 2. Select **Stop**, then cancel. Try it again and confirm. The live list loses the process. The original result remains readable. Select its row again to see that it exited.
 3. Select **Rerun**. Edit the inserted command or press Enter for a new job ID. The original logs remain available.
-4. Press **F1**, type `git`, and compare the Windows and Arch results. Enter inserts the selected command. A second Enter runs the sample. Escape cancels the search.
+4. Press **F1**, type `git`, and compare the Windows and Arch results. Enter inserts the selected command. A second Enter runs it. Escape cancels the search.
 5. Enter `ps --all |> filter rss_mb gt 200 |> sort-by rss_mb --desc`. Sort by CPU and select **View JSON**. Numeric fields stay numeric.
-6. Use the bottom arrows to compare layouts with the same data. **Reset** returns to the original session.
 
 | Layout | Best fit | Cost |
 | --- | --- | --- |
 | **A · Side panel** | Debug a command while watching jobs and machine load | Reduces line width. Collapse Activity before a narrow split. |
 | **B · Inline** | Read lengthy build logs or large tables in separate command blocks | Opening Activity covers the right edge of the document. |
 | **C · Monitor** | Keep several sessions and job output in sight | The lower dock takes roughly one third of the available height. |
-
-The layout switcher, reset control, sample user `dev`, frozen charts and command fixtures belong to the prototype. The desktop app should use its own tab strip, window controls, Agent tab and split behavior. The prototype only models the shell workflow.
 
 ## Interaction contract
 
@@ -68,11 +65,11 @@ Use the physical Windows host for the overview chart. Adding WSL totals would do
 
 | Area | Where to start | Change |
 | --- | --- | --- |
-| Parser and evaluator | `shell/parser.blood`, `shell/eval.blood` · `lex_shell`, `parse_shell`, `Pipeline`, `eval_pipeline` | Represent text and row connectors separately. Keep command exit status and stderr separate from the payload. Format rows at a display or serialization boundary. |
-| Command finder | `shell/readline.blood` · `complete_shell_token`, `shell_readline_interactive` and `ui/state.blood` · `tui.fuzzy_score` | Cache command names with origin, display label and insertion text. Merge built-ins, aliases, functions, PATH and local history. Invalidate on relevant changes. Never probe WSL on each keystroke. |
-| Collectors | `shell/builtins_sys.blood` · `builtin_ps` and `shell/platform.blood` · `wsl_options` | Today's tasklist and ps output lack reliable CPU and creation times. Add a Windows collector and an optional Linux collector compiled from Blood. Reuse the selected distro and account. Return partial rows with explicit unknowns. |
-| Jobs | `shell/repl.blood`, `shell/eval.blood` · `run_shell_cli`, `run_external_stage` | One supervisor per interactive shell owns each linear `std.sys.IoChild`. Keep handles outside cloneable `ShellState`. Snapshot cwd, argv and environment at launch. Initially support a single external program with closed stdin. Reject interactive commands and compound job expressions with a useful message. |
-| Desktop | `desktop/state.blood`, `desktop/view.blood` · `DesktopState`, `draw_desktop`, `pane_viewport_dims`, `resize_all_tabs` | Share the same content rectangle for rendering, hit testing, split offsets and PTY sizes. Store UI data separately from linear handles. Use the existing Blood UI renderer. Keep the prototype HTML out of the runtime. |
+| Parser and evaluator | `src/shell/parser.blood`, `src/shell/eval.blood` · `lex_shell`, `parse_shell`, `Pipeline`, `eval_pipeline_inner` | Represent text and row connectors separately. Keep command exit status and stderr separate from the payload. Format rows at a display or serialization boundary. |
+| Command finder | `src/shell/readline.blood` · `complete_shell_token`, `shell_readline_interactive_with_cache` and `src/ui/state.blood` · `tui.fuzzy_score` | Cache command names with origin, display label and insertion text. Merge built-ins, aliases, functions, PATH and local history. Invalidate on relevant changes. Never probe WSL on each keystroke. |
+| Collectors | `src/shell/builtins_sys.blood` · `builtin_ps` and `src/shell/platform.blood` · `wsl_options` | Today's tasklist and ps output lack reliable CPU and creation times. Add a Windows collector and an optional Linux collector compiled from Blood. Reuse the selected distro and account. Return partial rows with explicit unknowns. |
+| Jobs | `src/shell/repl.blood`, `src/shell/eval.blood` · `run_shell_cli`, `run_external_stage` | One supervisor per interactive shell owns each linear `std.sys.IoChild`. Keep handles outside cloneable `ShellState`. Snapshot cwd, argv and environment at launch. Initially support a single external program with closed stdin. Reject interactive commands and compound job expressions with a useful message. |
+| Desktop | `src/desktop/state.blood`, `src/desktop/view.blood` · `DesktopState`, `draw_desktop`, `pane_viewport_dims`, `resize_all_tabs` | Share the same content rectangle for rendering, hit testing, split offsets and PTY sizes. Store UI data separately from linear handles. Use the existing Blood UI renderer. |
 
 ### Ownership and failure handling
 
@@ -84,7 +81,7 @@ Use the physical Windows host for the overview chart. Adding WSL totals would do
 
 ## Build order and acceptance checks
 
-1. **Prompt and records (implemented).** Test cancel with a partially edited Unicode line, duplicate Git candidates, quoted connectors, numeric ordering, missing fields, and unchanged text pipelines (`shell/rows_tests.blood`, `shell/finder_tests.blood`).
+1. **Prompt and records (implemented).** Test cancel with a partially edited Unicode line, duplicate Git candidates, quoted connectors, numeric ordering, missing fields, and unchanged text pipelines (`src/shell/rows_tests.blood`, `src/shell/finder_tests.blood`).
 2. **Local jobs.** Test large simultaneous stdout and stderr, failed launch, immediate exit, cancellation during exit and closing a busy tab. No unbounded buffers or leaked child handles.
 3. **Read-only Activity.** Exercise narrow splits, keyboard focus, stale rows, unavailable WSL and two hosts sharing the same PID. The shell must stay responsive with Activity closed.
 4. **Cross-tab and guest control.** Test owner disconnects, distro changes, PID reuse and guest descendants. Enable Linux stop only when the guest owner can confirm the outcome.

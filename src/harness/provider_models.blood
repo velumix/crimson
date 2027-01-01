@@ -1,7 +1,7 @@
 namespace crimson
 
 // Live model discovery over each provider's standard `/models` HTTP API.
-// CLI providers (Antigravity/OpenCode/…) are enumerated in cli/detect.blood.
+// CLI providers (Antigravity/OpenCode/…) are enumerated in src/cli/detect.blood.
 // Every fetch fails soft to an empty list so the picker never breaks offline.
 
 fn pm_env(base_env: Vec<ShellEnvVar>, key: str) -> str {

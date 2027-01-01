@@ -1,6 +1,6 @@
 # TUI, Desktop & CLI Reference
 
-Crimson ships with a **standalone GPU desktop terminal** (`desktop/`), a declarative **TUI** (`ui/`, `editor.blood`), and Pi-compatible **headless CLI / JSON / RPC modes** (`pi/rpc_runner.blood`, `main.blood`).
+Crimson ships with a **standalone GPU desktop terminal** (`src/desktop/`), a declarative **TUI** (`src/ui/`), and **headless CLI / JSON / RPC modes** (`src/harness/rpc_runner.blood`, `src/main.blood`).
 
 ## Native Desktop Window Shortcuts (`crimson` / `crsh`)
 
@@ -69,7 +69,7 @@ The 26-point bottom bar hosts quick pane tools (`Find`, `Copy`, `Paste`, `FX`) a
 | `!<cmd>` or `/sh <cmd>` | Run a command directly in Crimson's bundled `crsh` shell (persistent `cwd`) |
 | `/shell crimson\|host` | Switch `run_command` / `!cmd` between pure-Blood `crsh` and host OS shell |
 
-### Pi-Core Harness: Branching Sessions, Skills, Templates, Tasks & Themes
+### Crimson Harness: Branching Sessions, Skills, Templates, Tasks & Themes
 | Command | Description |
 |---|---|
 | `/tree [entry_id]` | View ASCII branching session tree or jump active leaf to `#entry_id` |
@@ -101,6 +101,7 @@ crimson codemode init | sync | sdk [filter] | run [-e "..." | file.blood | -]
 crimson task list | ready | add "<title>" [--after IDs] [--cli NAME] | done|fail|block <id> [note]
 crimson setup [--opencode | --quick | --status | --cli NAME]
 crimson cli list | use <name> | run <name> "<prompt>"
+crimson update [--check | --yes | --quiet]
 ```
 
 ## Persistent Files (`.crimson/`)

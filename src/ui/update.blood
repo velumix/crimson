@@ -347,7 +347,7 @@ pub fn handle_app_msg(
         }
         .ReloadHarness => {
             s.show_palette = false
-            reload_pi_harness(mut s)
+            reload_harness(mut s)
             s.notice = "Reloaded: ${s.skills.len()} skills, ${s.templates.len()} templates, ${s.ext_reg.hooks.len()} hooks, ${s.ext_reg.commands.len()} Blood extensions, theme '${s.cfg.theme_name}'."
             .Redraw
         }

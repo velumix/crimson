@@ -3,7 +3,7 @@
 ; into %LOCALAPPDATA%\Programs\Crimson (per-user, zero UAC) or C:\Program Files\Crimson (all users).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.3.1"
 #endif
 
 #define MyAppName "Crimson"

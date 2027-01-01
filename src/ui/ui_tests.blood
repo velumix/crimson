@@ -205,7 +205,7 @@ test "crimson onboarding wizard guides opencode setup first then cli switching" 
         let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
         assert s.cfg.provider == .CliChatGpt
 
-        // Verify Pi harness slash commands (/theme, /thinking, /model @smart, /tasks add)
+        // Verify Crimson harness slash commands (/theme, /thinking, /model @smart, /tasks add)
         s.editor.insert_text("/theme amber")
         let _ = submit_prompt(mut s, { move _ => () }, { _ => () }, { _ => () }, { _ => () })
         assert s.cfg.theme_name == "amber"

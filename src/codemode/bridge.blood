@@ -362,7 +362,7 @@ priv fn serve_codemode_bridge(
                     let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
                     try {
                         provide { sql.sqlite.Open(db_p, sql.sqlite.OpenOptions {}) } {
-                            init_pi_durable_db()?
+                            init_durable_db()?
                             if tool == "task_list" {
                                 let tasks = durable_list_tasks() ?? []
                                 ToolOutput { ok: true, summary: "task_list -> ${tasks.len()} tasks", body: format_durable_tasks(tasks) }

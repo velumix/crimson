@@ -52,18 +52,7 @@ pub fn anthropic_thinking_budget(t: ThinkingLevel) -> u64 {
     }
 }
 
-pub fn openai_reasoning_effort(t: ThinkingLevel) -> str {
-    match t {
-        .Off => ""
-        .Minimal => "low"
-        .Low => "low"
-        .Medium => "medium"
-        .High => "high"
-        .XHigh => "high"
-    }
-}
-
-/// Entry in Crimson's Pi-style unified model catalog (bundled + `.crimson/models.json` overlay).
+/// Entry in Crimson's unified model catalog (bundled + `.crimson/models.json` overlay).
 @derive(Eq)
 pub struct ModelEntry {
     pub id: str

@@ -24,7 +24,7 @@ if (-not $Version) {
     if ($pkgText -match 'version:\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "0.3.0"
+        $Version = "0.3.1"
     }
 }
 
@@ -49,7 +49,7 @@ if (-not $SkipBloodBuild) {
         blood build --release -o crimson-cli.exe
         if ($LASTEXITCODE -ne 0) { throw "blood build crimson-cli.exe failed ($LASTEXITCODE)" }
         Copy-Item -Path (Join-Path $repoRoot "crimson-cli.exe") -Destination (Join-Path $repoRoot "crimson.exe") -Force
-        blood build sh_main.blood --release -o crsh.exe
+        blood build crimson.sh.main --release -o crsh.exe
         if ($LASTEXITCODE -ne 0) { throw "blood build crsh.exe failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location

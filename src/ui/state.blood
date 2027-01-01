@@ -131,8 +131,8 @@ pub fn AppState.new(cfg: Config) -> AppState {
     }
 }
 
-/// Hot-reloads Pi-style Skills, Prompt Templates, Hooks/Blood Extensions, Theme palette, and Model Catalog.
-pub fn reload_pi_harness(mut s: AppState) needs { std.sys.Fs } {
+/// Hot-reloads Skills, Prompt Templates, Hooks/Blood Extensions, Theme palette, and Model Catalog.
+pub fn reload_harness(mut s: AppState) needs { std.sys.Fs } {
     s.skills = discover_skills(s.cfg.workspace, s.shell.home_dir)
     s.templates = discover_prompt_templates(s.cfg.workspace, s.shell.home_dir)
     s.ext_reg = load_extension_registry(s.cfg.workspace)
@@ -162,12 +162,12 @@ priv fn format_tokens(n: u64) -> str {
     }
 }
 
-/// Loads sessions from SQLite or initializes the first session (with Pi tree & durable tables).
+/// Loads sessions from SQLite or initializes the first session (with branching tree & durable tables).
 pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Clock } {
     if !s.db_enabled { return }
     try {
         init_session_db()?
-        init_pi_durable_db()?
+        init_durable_db()?
     } catch {
         err => {
             s.notice = "DB init warning: $err"

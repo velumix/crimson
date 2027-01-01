@@ -505,7 +505,7 @@ priv fn run_cli_task(cfg: Config, raw_args: Vec<str>) -> u8 needs { std.sys.Host
     try {
         provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
             init_session_db()?
-            init_pi_durable_db()?
+            init_durable_db()?
             let sub = if args.is_empty() { "list" } else { std.text.ascii_lower_str(args[0]) }
             if sub == "list" {
                 let tasks = durable_list_tasks()?

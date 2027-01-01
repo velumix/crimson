@@ -56,8 +56,8 @@ priv struct DurableIdRow {
     id: i64
 }
 
-/// Creates Pi tree-session and durable-task tables in SQLite alongside legacy `sessions`/`messages`.
-pub fn init_pi_durable_db() needs { sql.Db } fails { sql.Error } {
+/// Creates tree-session and durable-task tables in SQLite alongside legacy `sessions`/`messages`.
+pub fn init_durable_db() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
 CREATE TABLE IF NOT EXISTS session_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -324,8 +324,8 @@ pub fn render_session_tree_ascii(entries: Vec<SessionEntry>, active_leaf_id: i64
     out.to_str() ?? ""
 }
 
-/// Exports a session tree in Pi v3 JSONL format (`type: "session"` header + `id`/`parentId` tree entries).
-pub fn export_session_pi_jsonl(session_id: i64, title: str, cwd: str, entries: Vec<SessionEntry>) -> str {
+/// Exports a session tree in Pi v3-compatible JSONL format (`type: "session"` header + `id`/`parentId` tree entries).
+pub fn export_session_jsonl(session_id: i64, title: str, cwd: str, entries: Vec<SessionEntry>) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":\"session\",\"version\":3,\"id\":\"crimson-")
     out.push_str("$session_id")

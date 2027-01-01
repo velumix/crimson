@@ -43,7 +43,7 @@ WSL uses its default distribution and user. Check the account with `linux id -un
 
 These four commands are disabled in sandboxed and read-only sessions. On a native Linux build, `linux <program>` runs the external program directly. Path conversion requires WSL's `wslpath`.
 
-## Interactive Line Editor (`shell/readline.blood` & `shell/finder.blood`)
+## Interactive Line Editor (`src/shell/readline.blood` & `src/shell/finder.blood`)
 
 Pure-Blood raw-mode replacement for PSReadLine (`terminal.Host`):
 - **Interactive command finder (`F1`):** fuzzy-ranked discovery across built-ins, aliases, functions, `PATH` executables (preserving duplicate entries with distinct origins and disambiguated insertion text), and local history — inserts without launching, restores partially edited Unicode lines on `Esc`/`Ctrl+C`, and never probes WSL on keystrokes
@@ -53,7 +53,7 @@ Pure-Blood raw-mode replacement for PSReadLine (`terminal.Host`):
 - **Ghost autosuggestions:** dim inline history completion (`Right` / `End` accepts)
 - **Full editing:** `Left`/`Right`, `Home`/`End`, `Ctrl+A`/`Ctrl+E`, `Ctrl+W`/`Ctrl+U`/`Ctrl+K`, `Ctrl+L` clear screen
 
-## Scripting Language (`shell/parser.blood`, `shell/expand.blood`, `shell/rows.blood` & `shell/blocks.blood`)
+## Scripting Language (`src/shell/parser.blood`, `src/shell/expand.blood`, `src/shell/rows.blood` & `src/shell/blocks.blood`)
 
 - **Text & typed row pipelines, chains & redirection:** `|` (text), `|>` (typed rows: `ps --all|--windows|--linux`, `filter`, `sort-by`, `take`, `select`, `to-jsonl`), `&&`, `||`, `;`, `>`, `>>`, `2>`, `2>&1`, quotes (`'...'`, `"..."`), `$VAR`, `${VAR}`, command substitution `$(...)`, and arithmetic `$(( 1 + 2 * 3 ))`.
 - **Control flow:**

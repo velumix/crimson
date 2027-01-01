@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Crimson v0.3.0: GPU Terminal, AI Coding Agent, Blood Code Mode &amp; crsh Shell — 100% in Blood</title>
+  <title>Crimson v0.3.1: GPU Terminal, AI Coding Agent, Blood Code Mode &amp; crsh Shell — 100% in Blood</title>
   <meta name="description" content="A 100% pure-Blood standalone GPU terminal, Crimson AI coding agent, universal Blood Code Mode framework with 2-tool stdio MCP server, and PowerShell-replacing crsh shell.">
   <meta name="theme-color" content="#0a0a0a">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -52,7 +52,7 @@
               github<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
             </a>
             <span class="bs-corner-rule" aria-hidden="true"></span>
-            <span class="bs-corner-ver">v0.3.0</span>
+            <span class="bs-corner-ver">v0.3.1</span>
           </nav>
 
           <!-- Centered Blood-style masthead lockup -->
@@ -65,7 +65,7 @@
               </button>
               <span class="bs-lockup-word">CRIMSON</span>
             </div>
-            <h1 class="bs-sr-only">Crimson v0.3.0: GPU terminal, AI coding agent, Blood Code Mode, and crsh shell written 100% in Blood</h1>
+            <h1 class="bs-sr-only">Crimson v0.3.1: GPU terminal, AI coding agent, Blood Code Mode, and crsh shell written 100% in Blood</h1>
 
             <div class="bs-hero-sub">
               <p class="bs-hero-lead">
@@ -96,9 +96,9 @@
         <!-- Band 1: Standalone GPU Desktop & TUI -->
         <section id="tui" class="bs-band bs-band-first">
           <div class="bs-rail">
-            <h2>native gpu terminal &amp; pi harness</h2>
+            <h2>native gpu terminal &amp; crimson harness</h2>
             <p>
-              Crimson opens its own Win32/D3D11 native window (<code>desktop.blood</code> via <code>pkg/ui</code> +
+              Crimson opens its own Win32/D3D11 native window (<code>src/desktop/</code> via <code>pkg/ui</code> +
               <code>pkg/ui.terminal</code> + <code>pkg/pty</code>) with <code>◆ Crimson</code> agent tabs,
               <code>❯ crsh</code> shell tabs, and side-by-side Split View — zero PowerShell or Windows Terminal host.
             </p>
@@ -107,8 +107,8 @@
               <code>/fork</code> sessions, <code>SKILL.md</code> skills, prompt templates, durable task DAGs, 5 themes,
               and OpenCode-first multi-CLI onboarding.
             </p>
-            <a class="bs-rail-link" href="https://github.com/velumix/crimson/blob/main/desktop.blood" target="_blank" rel="noopener">
-              read desktop.blood<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
+            <a class="bs-rail-link" href="https://github.com/velumix/crimson/tree/main/src/desktop" target="_blank" rel="noopener">
+              read src/desktop/<svg class="bs-out" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8L8 2M3.2 2H8V6.8"/></svg>
             </a>
           </div>
 
@@ -148,7 +148,7 @@
                   <div class="term-sess">  crsh v1.0 Readline</div>
                   <div class="term-side-foot">
                     <div>dir: .</div>
-                    <div>files: 23 · shell: CRSH</div>
+                    <div>files: 81 · shell: CRSH</div>
                     <div class="t-warm">cli: opencode (ready)</div>
                   </div>
                 </div>
@@ -164,7 +164,7 @@
                       <div class="t-role t-slate">⚙ run_blood</div>
                       <div class="t-dim">✓ run_blood ok (2 calls: cli_list, glob_files, 1279ms)</div>
                       <div class="t-diff-add">+ cli_list: cli_list -&gt; 4/4 installed (opencode, agy, muse, codex)</div>
-                      <div class="t-diff-add">+ fs_glob: glob_files('*.blood') -&gt; 23 files</div>
+                      <div class="t-diff-add">+ fs_glob: glob_files('*.blood') -&gt; 81 files</div>
                     </div>
                     <div class="t-msg t-msg-asst">
                       <div class="t-role t-dim">CRIMSON</div>
@@ -234,7 +234,7 @@
             <p>
               Stop flooding prompts with raw MCP JSON schemas. Crimson compiles agent-authored Blood scripts inside a
               statically verified sandbox (<code>caps: [.Net, .Stdio, .Env]</code> — zero direct filesystem, process, or
-              FFI access) wired to an ephemeral loopback bridge (<code>127.0.0.1:0</code> + 128-bit CSPRNG token).
+              FFI access) wired to an ephemeral loopback bridge (<code>127.0.0.1:0</code> + 256-bit CSPRNG token).
             </p>
             <p>
               Works natively across all HTTP APIs, all 4 local CLI backends (<code>&lt;run_blood&gt;</code> multi-turn
@@ -279,7 +279,7 @@
 
             <div class="bs-foot">
               <span class="bs-foot-left">Spillover: oversized script output saves to .crimson/codemode/last_output.txt</span>
-              <a class="bs-foot-link" href="https://github.com/velumix/crimson/blob/main/codemode.blood" target="_blank" rel="noopener">codemode.blood ↗</a>
+              <a class="bs-foot-link" href="https://github.com/velumix/crimson/tree/main/src/codemode" target="_blank" rel="noopener">src/codemode/ ↗</a>
             </div>
           </div>
         </section>
@@ -315,12 +315,12 @@
 
             <div class="bs-cap-list">
               <div class="bs-cap-row">
-                <span class="bs-cap-name">Interactive Readline (<code>shell_readline.blood</code>)</span>
-                <span class="bs-cap-ok">Ctrl+R history search · Tab completion · dim ghost autosuggestions</span>
+                <span class="bs-cap-name">Interactive Readline (<code>src/shell/readline.blood</code>)</span>
+                <span class="bs-cap-ok">F1 command finder · Ctrl+R history · Tab completion · ghost autosuggestions</span>
               </div>
               <div class="bs-cap-row">
-                <span class="bs-cap-name">Control Flow &amp; Functions (<code>shell_power.blood</code>)</span>
-                <span class="bs-cap-ok">if/for/while · fn name() · $((...)) · alias · source ~/.crshrc</span>
+                <span class="bs-cap-name">Control Flow &amp; Rows (<code>src/shell/blocks.blood</code>, <code>rows.blood</code>)</span>
+                <span class="bs-cap-ok">if/for/while · fn name() · $((...)) · typed |&gt; row pipelines · ~/.crshrc</span>
               </div>
               <div class="bs-cap-row">
                 <span class="bs-cap-name">Native Utilities</span>
@@ -333,8 +333,8 @@
             </div>
 
             <div class="bs-foot">
-              <span class="bs-foot-left">Standalone build: blood build sh_main.blood --release -o crsh.exe</span>
-              <a class="bs-foot-link" href="https://github.com/velumix/crimson/blob/main/shell_power.blood" target="_blank" rel="noopener">shell_power.blood ↗</a>
+              <span class="bs-foot-left">Standalone build: blood build crimson.sh.main --release -o crsh.exe</span>
+              <a class="bs-foot-link" href="https://github.com/velumix/crimson/tree/main/src/shell" target="_blank" rel="noopener">src/shell/ ↗</a>
             </div>
           </div>
         </section>
@@ -418,7 +418,7 @@
 
             <div class="bs-foot">
               <span class="bs-foot-left">Mention any file with @path/to/file or press Ctrl+P to fuzzy-attach workspace files.</span>
-              <a class="bs-foot-link" href="https://github.com/velumix/crimson/blob/main/tools.blood" target="_blank" rel="noopener">tools.blood ↗</a>
+              <a class="bs-foot-link" href="https://github.com/velumix/crimson/tree/main/src/tools" target="_blank" rel="noopener">src/tools/ ↗</a>
             </div>
           </div>
         </section>
@@ -428,7 +428,7 @@
           <div class="bs-rail">
             <h2>keys &amp; slash commands</h2>
             <p>
-              Drive desktop tabs, Split View, Blood Code Mode, Pi branching trees, skills, durable tasks, and themes
+              Drive desktop tabs, Split View, Blood Code Mode, Crimson branching trees, skills, durable tasks, and themes
               purely from the keyboard. Use <code>Shift+Enter</code> for multiline prompts &amp; <code>/blood</code>
               scripts.
             </p>
@@ -479,7 +479,7 @@
         <!-- Band 6: Architecture & Verification Receipt -->
         <section id="architecture" class="bs-band">
           <div class="bs-rail">
-            <h2>23 modules, zero gc</h2>
+            <h2>81 modules, zero gc</h2>
             <p>
               Every host side effect—GPU windowing, PTYs, network sockets, TLS, filesystem, child processes, CSPRNG,
               clocks, and SQLite—is declared explicitly in <code>package.blood</code> and wired via Blood's service
@@ -500,17 +500,17 @@
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">01</span>
                 <span class="bs-stage-name">blood check</span>
-                <span class="bs-stage-val">ok · 23 files</span>
+                <span class="bs-stage-val">ok · 81 files</span>
               </div>
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">02</span>
                 <span class="bs-stage-name">blood lint</span>
-                <span class="bs-stage-val">0 findings</span>
+                <span class="bs-stage-val">0 findings · 0 dead</span>
               </div>
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">03</span>
                 <span class="bs-stage-name">blood test</span>
-                <span class="bs-stage-val">22 / 22 passed</span>
+                <span class="bs-stage-val">56 / 56 passed</span>
               </div>
               <div class="bs-stage-pill">
                 <span class="bs-stage-num">04</span>
@@ -522,7 +522,7 @@
             <div class="home-source arch-code">
               <div class="source-row"><span class="tk-k">scope</span> {</div>
               <div class="source-row">    <span class="tk-k">let</span> worker = <span class="tk-k">fork</span> { <span class="tk-f">agent_worker_loop</span>(job_ch, tx_ch, approval_ch, steer_ch, cancel, waker) } <span class="source-note">← CLI + HTTP + Code Mode</span></div>
-              <div class="source-row">    status = tui.<span class="tk-f">run</span>(<span class="tk-k">mut</span> rt, <span class="tk-k">mut</span> state, config, wake, tx_ch, draw_app, handle_msg, handle_ev) <span class="source-note">← hosted in desktop.blood GPU window</span></div>
+              <div class="source-row">    status = tui.<span class="tk-f">run</span>(<span class="tk-k">mut</span> rt, <span class="tk-k">mut</span> state, config, wake, tx_ch, draw_app, handle_msg, handle_ev) <span class="source-note">← hosted in src/desktop/ GPU window</span></div>
               <div class="source-row">    std.sync.Channel.<span class="tk-f">close</span>(job_ch)</div>
               <div class="source-row">    std.tasks.Task.<span class="tk-f">join_ok</span>(<span class="tk-k">move</span> worker) <span class="source-note">← structured shutdown</span></div>
               <div class="source-row">}</div>
@@ -539,7 +539,7 @@
         <footer class="bs-footer">
           <div class="bs-copyright">
             <p>
-              CRIMSON v0.3.0 · CRSH v1.0.0 · MIT Licensed · written 100% in <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a> ·
+              CRIMSON v0.3.1 · CRSH v1.0.0 · MIT Licensed · written 100% in <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a> ·
               <a href="https://github.com/velumix/crimson" target="_blank" rel="noopener">velumix/crimson</a>
             </p>
           </div>

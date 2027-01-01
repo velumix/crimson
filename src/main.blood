@@ -20,7 +20,7 @@ priv fn run_tui_with_db(mut state: AppState) -> u8 needs {
     sql.Db,
 } {
     state.git_branch = detect_git_branch(state.cfg.workspace)
-    reload_pi_harness(mut state)
+    reload_harness(mut state)
     state.workspace_files = collect_workspace_files(state.cfg.workspace, 500)
     state.detected_clis = detect_installed_clis(state.shell.base_env)
     init_app_sessions(mut state)
@@ -221,7 +221,7 @@ pub fn main() -> u8 {
                 return 0u8
             }
             .ShowVersion => {
-                print_out("crimson 0.3.1 (Blood-native Crimson agent harness + native GPU terminal + crsh + ranked Blood Code Mode)\n")
+                print_out("crimson ${CRIMSON_VERSION} (Blood-native Crimson agent harness + native GPU terminal + crsh + ranked Blood Code Mode)\n")
                 return 0u8
             }
             .RunDesktop => {

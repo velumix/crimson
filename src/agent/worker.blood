@@ -526,7 +526,7 @@ pub fn run_agent_request(
             })
         }
 
-        // Drain any mid-run Pi steering messages queued while tools executed
+        // Drain any mid-run steering messages queued while tools executed
         while steer_ch.try_recv() is .Ok(steer_msg) {
             if !steer_msg.trim().is_empty() {
                 working_history.push(ChatMessage {

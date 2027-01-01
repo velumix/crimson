@@ -211,7 +211,7 @@ priv fn draw_welcome(mut v: tui.View<AppMsg>, s: AppState, pal: ThemePalette, ti
         v.divider(.{ foreground: pal.border })
         fx_shimmer_ascii(mut v, "Power features:", tick, pal.bg, true)
         v.text("  • Multi-CLI & Unified AI: /setup (OpenCode first)  •  /cli opencode|antigravity|muse|chatgpt  •  /models", .{ foreground: pal.text })
-        v.text("  • Pi Harness in Blood: /tree & /fork (branching sessions), /skills & /skill:<name>, /templates, /tasks, /theme, /thinking, /reload", .{ foreground: pal.text })
+        v.text("  • Crimson Harness in Blood: /tree & /fork (branching sessions), /skills & /skill:<name>, /templates, /tasks, /theme, /thinking, /reload", .{ foreground: pal.text })
         v.text("  • Ranked Blood Code Mode (${code_mode_label(s.cfg.code_mode)}): ALL CLIs + APIs + /blood <code> + /sdk + /codemode sync + `crimson mcp-serve`", .{ foreground: pal.text })
         v.text("  • Type !cmd or /sh <cmd> for crsh shell  •  @file (Ctrl+P)  •  /steer <msg> mid-run  •  Esc stop", .{ foreground: pal.text })
         v.text("  • Tab = BUILD/PLAN   Ctrl+A = AUTO/ASK   Ctrl+K = Palette   Ctrl+O = Thinking   Ctrl+T = Tool diffs", .{ foreground: pal.muted })

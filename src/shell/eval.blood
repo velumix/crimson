@@ -270,16 +270,6 @@ priv fn emit_stage_text(
     if is_last { final_out = st_out } else { prev_payload = .Text { text: st_out } }
 }
 
-priv fn eval_pipeline(
-    mut s: ShellState,
-    pipe: Pipeline,
-    timeout_ns: u64,
-    depth: u64,
-) -> StageResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
-    let no_seed: Option<RowTable> = .None
-    eval_pipeline_inner(mut s, pipe, mut no_seed, timeout_ns, depth)
-}
-
 priv fn eval_pipeline_inner(
     mut s: ShellState,
     pipe: Pipeline,
@@ -562,25 +552,6 @@ priv fn shell_eval_pipeline_chunk_seeded(
         elapsed_ms: dt_ns / 1_000_000u64,
         exit_requested: s.exit_requested,
     }
-}
-
-/// Evaluates a typed row pipeline seeded with `seed` (without invoking host process collectors).
-priv fn eval_row_pipeline_seeded(
-    mut s: ShellState,
-    seed: RowTable,
-    cmdline: str,
-    timeout_ns: u64,
-) -> ShellResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
-    let trimmed = cmdline.trim()
-    let script = if trimmed.is_empty() {
-        "__seed_rows"
-    } else if trimmed.starts_with("__seed_rows") {
-        trimmed
-    } else {
-        "__seed_rows |> ${trimmed}"
-    }
-    let seeded: Option<RowTable> = .Some(seed.clone())
-    shell_eval_pipeline_chunk_seeded(mut s, script, mut seeded, timeout_ns, 0u64)
 }
 
 priv fn shell_eval_depth(
