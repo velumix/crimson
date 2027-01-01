@@ -405,6 +405,11 @@ pub fn handle_app_msg(
             s.show_file_picker = false
             .Redraw
         }
+        .ChooseFileEntry { path } => {
+            s.editor.insert_text("@${path} ")
+            s.show_file_picker = false
+            .Redraw
+        }
         .CompactSession => {
             s.show_palette = false
             let before = s.messages.len()

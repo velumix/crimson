@@ -373,18 +373,22 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock 
                 if matches.is_empty() {
                     v.text("No matching files in workspace.", .{ foreground: pal.muted, dim: true })
                 } else {
+                    let hover_bg = palette_hover_fill(pal)
                     for i in 0..matches.len() {
                         let path = s.workspace_files[matches[i]]
                         let sel = i == s.file_selected
-                        let mark = if sel { "▸ @" } else { "  @" }
                         v.indexed(i) { mut v =>
-                            v.row(tui.Box {
-                                background: if sel { pal.crimson_dim } else { pal.card },
+                            let row_hover = v.is_hovered(v.child_id("file_row"))
+                            let active = sel || row_hover
+                            let mark = if active { "▸ @" } else { "  @" }
+                            v.row_keyed("file_row", tui.Box {
+                                background: if sel { pal.crimson_dim } else if row_hover { hover_bg } else { pal.card },
                                 padding: .x(1),
                                 width: .Fill,
                             }) { mut v =>
-                                v.text("${mark}${path}", .{ foreground: pal.text, bold: sel })
+                                v.text("${mark}${path}", .{ foreground: pal.text, bold: active })
                             }
+                            v.on_click(.ChooseFileEntry { path: path.clone() })
                         }
                     }
                 }
@@ -427,6 +431,7 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock 
                 if total == 0 {
                     v.text("No models match. Run /cli list to check providers, or clear the filter — try a provider (agy, opencode, chatgpt, muse) or a model name.", .{ foreground: pal.muted, dim: true, wrap: true })
                 } else {
+                    let hover_bg = palette_hover_fill(pal)
                     v.text("${total} model(s)  •  installed-CLI catalogs first, then built-in  •  type a provider or model to filter", .{ foreground: pal.muted, dim: true })
                     for vi in win_start..win_end {
                         let e = rows[vi]
@@ -435,19 +440,21 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock 
                         let current_key = "${provider_label(s.cfg.provider)}/${s.cfg.model}"
                         let same_prov = provider_label(s.cfg.provider) == e.provider || (!e.base_url.is_empty() && e.base_url == s.cfg.base_url)
                         let is_cur = row_key == current_key || (s.cfg.model == e.id && same_prov)
-                        let mark = if is_cur { "●" } else if is_sel { "▸" } else { " " }
-                        let disp = if !e.display.is_empty() { "  ${e.display}" } else { "" }
-                        let think = if e.reasoning { "  ✦" } else { "" }
-                        let label = "${mark}  ${e.provider}/${e.id}${disp}${think}"
                         v.indexed(vi) { mut v =>
+                            let row_hover = v.is_hovered(v.child_id("model_row"))
+                            let mark = if is_cur { "●" } else if is_sel || row_hover { "▸" } else { " " }
+                            let disp = if !e.display.is_empty() { "  ${e.display}" } else { "" }
+                            let think = if e.reasoning { "  ✦" } else { "" }
+                            let label = "${mark}  ${e.provider}/${e.id}${disp}${think}"
                             v.button("model_row", label, .SelectModelEntry {
                                 provider: e.provider.clone(),
                                 model: e.id.clone(),
                                 base_url: e.base_url.clone(),
                             }, .{
                                 foreground: if is_sel { pal.bg } else { pal.text },
-                                background: if is_sel { pal.crimson } else if is_cur { pal.crimson_dim } else { pal.card },
-                                bold: is_sel || is_cur,
+                                background: if is_sel { pal.crimson } else if row_hover { hover_bg } else if is_cur { pal.crimson_dim } else { pal.card },
+                                bold: is_sel || is_cur || row_hover,
+                                underline: row_hover && !is_sel,
                                 width: .Fill,
                             })
                         }
@@ -490,22 +497,25 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) needs { std.sys.Clock 
                     let p_sel = if s.palette_selected < p_total { s.palette_selected } else { 0u64 }
                     let p_start = if p_sel >= p_max_rows { p_sel - p_max_rows + 1u64 } else { 0u64 }
                     let p_end = if p_start + p_max_rows < p_total { p_start + p_max_rows } else { p_total }
+                    let hover_bg = palette_hover_fill(pal)
                     if p_total > p_max_rows {
                         v.text("${p_sel + 1}/${p_total} commands  •  ↑/↓ or scroll, click or Enter", .{ foreground: pal.muted, dim: true })
                     }
                     for i in p_start..p_end {
                         let e = entries[matches[i]]
                         let sel = i == p_sel
-                        let mark = if sel { "▸ " } else { "  " }
                         v.indexed(i) { mut v =>
+                            let row_hover = v.is_hovered(v.child_id("pal_row"))
+                            let active = sel || row_hover
+                            let mark = if active { "▸ " } else { "  " }
                             v.row_keyed("pal_row", tui.Box {
-                                background: if sel { pal.crimson_dim } else { pal.card },
+                                background: if sel { pal.crimson_dim } else if row_hover { hover_bg } else { pal.card },
                                 padding: .x(1),
                                 width: .Fill,
                                 justify: .SpaceBetween,
                             }) { mut v =>
-                                v.text("${mark}${e.label}", .{ foreground: pal.text, bold: sel })
-                                v.text(e.hint, .{ foreground: pal.muted })
+                                v.text("${mark}${e.label}", .{ foreground: pal.text, bold: active, underline: row_hover && !sel })
+                                v.text(e.hint, .{ foreground: if row_hover { pal.text } else { pal.muted } })
                             }
                             v.on_click(e.msg.clone())
                         }

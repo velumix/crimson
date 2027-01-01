@@ -104,8 +104,25 @@ test "crimson tui renders syntax code diffs thinking approval modal oauth and fi
         assert !s.streaming
 
         let _ = handle_app_msg(mut s, .OpenFilePicker, { move _ => () }, { _ => () }, { _ => () })
+        s.file_query = "main.blood"
+        s.file_selected = 0
         let _ = app.draw { mut v => draw_app(mut s, mut v) }
         assert app.contains("@main.blood")
+
+        // Mouse users can click a file row instead of using Enter.
+        let file_row: u64 = 0
+        for r in 0u64..34u64 {
+            let line = app.row(r)
+            if line.contains("@main.blood") && line.contains("▸") {
+                file_row = r
+            }
+        }
+        assert file_row > 0
+        let file_click_idx = app.click(34u16, file_row.to_u16()) ?? std.u32.MAX
+        assert app.rt.msg_at(file_click_idx) is .Some(.ChooseFileEntry { path: "main.blood" })
+        let _ = handle_app_msg(mut s, .ChooseFileEntry { path: "main.blood" }, { move _ => () }, { _ => () }, { _ => () })
+        assert !s.show_file_picker
+        assert s.editor.text.contains("@main.blood")
 
         // Direct !cmd shell shortcut dispatches ShellExec and renders result card
         let _ = handle_app_msg(mut s, .CloseFilePicker, { move _ => () }, { _ => () }, { _ => () })
@@ -312,6 +329,31 @@ test "clickable model picker merges loads and selects opencode models" {
         assert ms_up == .Redraw
         assert s.model_selected == 0
 
+        // Mouse move marks the row hovered, and clicking the rendered row emits its entry.
+        let picker_app = tui.TestApp.new<AppMsg>(120, 42)
+        let _ = picker_app.draw { mut v => draw_app(mut s, mut v) }
+        assert picker_app.contains("opencode/big-pickle")
+        let model_row: u64 = 0
+        for r in 0u64..42u64 {
+            if picker_app.row(r).contains("opencode/big-pickle") {
+                model_row = r
+            }
+        }
+        assert model_row > 0
+        let move_ev = terminal.Event.Mouse {
+            kind: terminal.MOUSE_MOVE, button: 0u8, col: 24u32, row: model_row.to_u32(),
+            mods: 0u8, sub_x: 0u8, sub_y: 0u8,
+        }
+        let _ = picker_app.rt.route_event(move_ev)
+        let _ = picker_app.draw { mut v => draw_app(mut s, mut v) }
+        assert !picker_app.rt.focus.hovered.is_none()
+        let model_click_idx = picker_app.click(24u16, model_row.to_u16()) ?? std.u32.MAX
+        assert picker_app.rt.msg_at(model_click_idx) is .Some(.SelectModelEntry {
+            provider: "opencode",
+            model: "opencode/big-pickle",
+            base_url: "cli://opencode",
+        })
+
         // Clicking a row selects + persists the full provider/model id.
         let _ = handle_app_msg(mut s, .SelectModelEntry {
             provider: "opencode",
@@ -474,6 +516,10 @@ test "fx color math and animated ramps stay valid" {
     assert fx_mix(black, white, 1000u64).r == 255u8
     let mid = fx_mix(black, white, 500u64)
     assert mid.r > 120u8 && mid.r < 136u8
+    let hover = palette_hover_fill(builtin_theme_palette("crimson"))
+    assert !hover.is_default()
+    let hover_rgb = fx_unpack(hover)
+    assert hover_rgb.r > 30u8 && hover_rgb.r < 90u8
     for t in 0..40u64 {
         let _ = fx_pack(fx_brand_ramp(t * 137u64))
         for i in 0..24u64 {
