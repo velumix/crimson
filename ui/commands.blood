@@ -170,7 +170,16 @@ pub fn submit_prompt(
                     .Redraw
                 }
             }
-            .Login { provider } => handle_app_msg(mut s, .StartOAuthLogin { provider }, dispatch, on_approve, on_cancel)
+            .Login { provider } => {
+                let login_name = std.text.ascii_lower_str(provider.trim())
+                if login_name == "muse" {
+                    dispatch(.OpenCliLogin { cli_id: "muse" })
+                    s.notice = "Opening Muse's own Meta sign-in console..."
+                    .Redraw
+                } else {
+                    handle_app_msg(mut s, .StartOAuthLogin { provider }, dispatch, on_approve, on_cancel)
+                }
+            }
             .Logout { provider } => handle_app_msg(mut s, .LogoutOAuth { provider }, dispatch, on_approve, on_cancel)
             .AuthStatus => handle_app_msg(mut s, .ShowAuthStatus, dispatch, on_approve, on_cancel)
             .Rename { title } => {

@@ -283,6 +283,24 @@ pub fn agent_worker_loop(
                 }
                 emit_msg(tx_ch, waker, .ModelsLoaded { request_id, entries })
             }
+            .OpenCliLogin { cli_id } => {
+                // Muse's login is an interactive Meta device-code flow, so it needs
+                // its own visible console rather than Crimson's captured worker pipe.
+                let ok = if cli_id == "muse" {
+                    let launcher = std.sys.command("cmd.exe")
+                    launcher.args = ["/c", "start", "Crimson Muse sign-in", "cmd", "/k", "muse", "login"]
+                    launcher.timeout_ns = 5_000_000_000u64
+                    try {
+                        let _ = std.sys.Process.run(launcher)?
+                        true
+                    } catch {
+                        std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
+                    }
+                } else {
+                    false
+                }
+                emit_msg(tx_ch, waker, .CliLoginOpened { cli_id, ok })
+            }
         }
     }
 }

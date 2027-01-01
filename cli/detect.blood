@@ -328,6 +328,23 @@ pub fn build_cli_argv(spec: CliRunSpec) -> Result<Vec<str>, str> {
 
     if cid == "muse" {
         let args: Vec<str> = ["muse", "exec"]
+        // Muse gates non-interactive runs behind workspace trust and approval
+        // prompts. Crimson's worker has no TTY, so pass the documented headless
+        // switches (verified against `muse exec --help` on 1.5.x).
+        match spec.mode {
+            .Plan => {
+                // Read-only/analysis turn: trust the workspace but keep the
+                // sandbox on and never prompt for approval.
+                args.push("--trust-workspace")
+                args.push("--disable-approval")
+            }
+            .Build => {
+                // Autonomous coding turn: Muse's own headless "just run" switch
+                // (trust + disable approval + disable sandbox).
+                args.push("--yolo")
+            }
+        }
+        args.push("--user-input-auto-resolve")
         if !model.is_empty() {
             args.push("--model")
             args.push(model)
@@ -353,6 +370,25 @@ pub fn build_cli_argv(spec: CliRunSpec) -> Result<Vec<str>, str> {
     }
     args.push(prompt_text)
     .Ok(args)
+}
+
+/// Adds the provider-native API key for CLIs whose own auth also accepts an environment
+/// variable. Existing environment entries win so a user's shell configuration is not replaced.
+pub fn cli_env_with_provider_key(cli_id: str, api_key: str, base_env: Vec<ShellEnvVar>) -> Vec<ShellEnvVar> {
+    let env = base_env.clone()
+    if api_key.is_empty() { return env }
+    let key_name = if cli_id == "muse" { "META_API_KEY" } else { "" }
+    if key_name.is_empty() { return env }
+    let exists = false
+    for e in env {
+        if e.key == key_name {
+            exists = true
+        }
+    }
+    if !exists {
+        env.push(ShellEnvVar { key: key_name.clone(), value: api_key.clone() })
+    }
+    env
 }
 
 priv fn build_resolved_cli_command(

@@ -60,6 +60,9 @@ pub enum WorkerJob {
         workspace: str
         base_env: Vec<ShellEnvVar>
     }
+    OpenCliLogin {
+        cli_id: str
+    }
 }
 
 /// Unified message type for `tui.Runtime<AppMsg>` (UI clicks + background agent + OAuth + onboarding events).
@@ -125,6 +128,7 @@ pub enum AppMsg {
     OAuthPrompt { request_id: u64, info: OAuthPromptInfo }
     OAuthSuccess { request_id: u64, profile: AuthProfile }
     OAuthError { request_id: u64, error: str }
+    CliLoginOpened { cli_id: str, ok: bool }
     ShellFinished {
         request_id: u64
         session_id: i64
@@ -311,6 +315,11 @@ pub fn run_agent_request(
                     }
                 }
             } else {
+                let cli_env = cli_env_with_provider_key(
+                    cli_id,
+                    working_cfg.api_key,
+                    working_shell.base_env,
+                )
                 let prompt = build_cli_chat_prompt(working_cfg, working_history, req.workspace_ctx, req.git_branch)
                 if prompt.trim().is_empty() {
                     emit_msg(tx, waker, .TurnDone {
@@ -333,7 +342,7 @@ pub fn run_agent_request(
                 }
                 match stream_cli_turn(
                     spec,
-                    working_shell.base_env,
+                    cli_env,
                     300u64,
                     { delta => emit_msg(tx, waker, .StreamDelta { request_id: rid, text: delta.clone() }) },
                     { => is_cancelled(cancel_flag, rid) },
