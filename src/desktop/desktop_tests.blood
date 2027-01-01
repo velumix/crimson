@@ -260,3 +260,107 @@ test "native GPU modals, markdown parser, and theme palette bridge work cleanly"
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     assert any_agent_modal_open(s)
 }
+
+test "kinetic dot-matrix hybrid modes, 6 scenes, GPU params, and CPU canvas fallback work cleanly" {
+    // 1. All 6 procedural CPU SDF scenes produce bounded [0..1] intensities with clear silhouettes
+    for sid in 0u32..6u32 {
+        let peak: f32 = 0.0
+        for r in 0u64..9u64 {
+            let qy = ((r.to_f32() + 0.5) / 9.0) * 2.0 - 1.0
+            for c in 0u64..15u64 {
+                let qx = (((c.to_f32() + 0.5) / 15.0) * 2.0 - 1.0) * 2.4
+                let v = dm_eval_scene_cpu(sid, qx, qy, 1.25, 0.5)
+                assert v >= 0.0 && v <= 1.0
+                if v > peak { peak = v }
+            }
+        }
+        assert peak > 0.35
+        let (ax, ay) = dm_swarm_anchor_cpu(sid, 12u64, 1.25, 3.0)
+        let (bx, by) = dm_swarm_anchor_cpu(sid, 64u64, 1.25, 3.0)
+        assert std.f32.is_finite(ax) && std.f32.is_finite(ay)
+        assert std.f32.is_finite(bx) && std.f32.is_finite(by)
+    }
+
+    // 2. GPU parameter packing preserves alpha == 1.0 and scene/mode/strip channels
+    let ag = AppState.new(Config { workspace: ".", model: "claude-sonnet-4-6" })
+    let s = DesktopState {
+        win_w: 1360.0,
+        win_h: 880.0,
+        shader_ready: false,
+        agent_gui_enabled: true,
+        agent: move ag,
+        anim_time_s: 12.5,
+        dot_mode: .FlipDot,
+        dot_scene: .Auto,
+    }
+    s.tabs.push(DesktopTab {
+        id: 1u64, kind: .Agent, title: "◆ Agent",
+        pane: ui.terminal.PaneState.new(24u64, 80u64, ui.terminal.ThemeKind.Dark),
+        tracker: ui.terminal.InputTracker.new(), exited: false,
+    })
+    let (ca, cb, cc) = pack_dot_matrix_params(s, .Some(.Mind), true)
+    assert ca.a == 1.0 && cb.a == 1.0 && cc.a == 1.0
+    assert cb.r == 1.0 && cb.g == 4.0 && cc.g == 1.0
+    // Pinned scene overrides streaming auto-scene
+    s.dot_scene = .Orbit
+    let (_, cb2, _) = pack_dot_matrix_params(s, .Some(.Mind), true)
+    assert cb2.g == 6.0
+    // Animation clock advances on Agent GUI even without D3D12 shader (for CPU canvas fallback)
+    let prev_t = s.anim_time_s
+    let _ = step_desktop_animations(mut s, 50_000_000u64)
+    assert s.anim_time_s > prev_t
+
+    // 3. Render Welcome Hero + CPU canvas fallback across all 3 modes & click mode/scene/footer buttons
+    s.dot_mode = .LedGrid
+    s.dot_scene = .Auto
+    let scene = ui.Scene.open<DesktopMsg>(8192u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    let dm_hero = gui_transcript_scroll_id(s)
+        .child("feed_col")
+        .child("welcome_wrap")
+        .child("welcome_hero")
+        .child("dot_matrix_hero")
+    assert scene.rect_of(dm_hero.child("dm_bezel").child("dm_hero_canvas")) is .Some(_)
+
+    // Click Flip-Dot pill -> switches to .FlipDot and renders CPU Flip-Dot canvas cleanly
+    let .Some(flip_r) = scene.rect_of(dm_hero.child("dm_controls").child("dm_modes").child("dm_mode_flip")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: flip_r.x + 8.0, y: flip_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: flip_r.x + 8.0, y: flip_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    assert s.dot_mode == .FlipDot
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Click Swarm pill + Code scene pill -> switches to .Swarm + .Code and renders CPU Swarm canvas
+    let .Some(swarm_r) = scene.rect_of(dm_hero.child("dm_controls").child("dm_modes").child("dm_mode_swarm")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: swarm_r.x + 8.0, y: swarm_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: swarm_r.x + 8.0, y: swarm_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    assert s.dot_mode == .Swarm
+    let .Some(code_r) = scene.rect_of(dm_hero.child("dm_controls").child("dm_scenes").child("dm_scene_code")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: code_r.x + 8.0, y: code_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: code_r.x + 8.0, y: code_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    assert s.dot_scene == .Code
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Click footer dot_mode_btn -> cycles .Swarm -> .LedGrid
+    let .Some(foot_r) = scene.rect_of(ui.key("desktop_root").child("tools").child("dot_mode_btn")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: foot_r.x + 8.0, y: foot_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: foot_r.x + 8.0, y: foot_r.y + 6.0 }, draw_desktop, on_desktop_msg)
+    assert s.dot_mode == .LedGrid
+
+    // 4. GPU HLSL path + live streaming strip click-to-cycle
+    s.shader_ready = true
+    s.agent.streaming = true
+    s.agent.streaming_text = "Morphing dots..."
+    s.agent.status_activity = "streaming..."
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let strip_id = gui_transcript_scroll_id(s).child("feed_col").child("stream_card").child("dm_stream_strip")
+    let .Some(strip_r) = scene.rect_of(strip_id) else { assert false; return }
+    assert strip_r.h >= 52.0
+    scene.input_with(mut s, .Down { x: strip_r.x + 12.0, y: strip_r.y + 12.0 }, draw_desktop, on_desktop_msg)
+    scene.input_with(mut s, .Up { x: strip_r.x + 12.0, y: strip_r.y + 12.0 }, draw_desktop, on_desktop_msg)
+    assert s.dot_mode == .FlipDot
+}

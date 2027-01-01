@@ -436,6 +436,7 @@ priv fn draw_agent_welcome(s: DesktopState, mut v: ui.View<DesktopMsg>, c: GuiCo
                 .Hug,
                 sub_st,
             )
+            draw_dot_matrix_hero(s, mut v, c)
             v.row("hero_meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.button_styled("hero_model", "Model: ${provider_label(a.cfg.provider)} / ${a.cfg.model} ▾", chip_st, DesktopMsg.App { msg: .OpenModelPicker })
                 v.button_styled("hero_theme", "Theme: ${a.cfg.theme_name}", chip_st, DesktopMsg.App { msg: .CycleTheme })
@@ -662,6 +663,7 @@ priv fn draw_gui_streaming_card(s: DesktopState, mut v: ui.View<DesktopMsg>, c: 
     })
     v.col("stream_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
         v.text("sc_hdr", "◆ CRIMSON  ${spin}  ${a.status_activity}  ${elapsed}", hdr_st)
+        draw_dot_matrix_streaming_strip(s, mut v, c)
         if a.streaming_text.is_empty() {
             v.text("sc_wait", "${wave}  ${a.status_activity}", wait_st)
         } else {

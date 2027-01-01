@@ -1,0 +1,576 @@
+namespace crimson
+
+/// Tagged GPU pixel shader (`0x50` in `RETRO_HLSL`) for Crimson's Hybrid Kinetic Dot-Matrix Display.
+priv const SHADER_TAG_DOT_MATRIX: u32 = 0x50000000u32
+
+priv fn dot_mode_label(m: DotMatrixMode) -> str {
+    match m {
+        .LedGrid => "LED Grid"
+        .FlipDot => "Flip-Dot"
+        .Swarm => "Swarm"
+    }
+}
+
+priv fn dot_mode_float(m: DotMatrixMode) -> f32 {
+    match m {
+        .LedGrid => 0.0
+        .FlipDot => 1.0
+        .Swarm => 2.0
+    }
+}
+
+priv fn cycle_dot_mode(m: DotMatrixMode) -> DotMatrixMode {
+    match m {
+        .LedGrid => .FlipDot
+        .FlipDot => .Swarm
+        .Swarm => .LedGrid
+    }
+}
+
+priv fn dot_scene_float(sc: DotMatrixScene) -> f32 {
+    match sc {
+        .Auto => 0.0
+        .Droplet => 1.0
+        .Code => 2.0
+        .Shell => 3.0
+        .Mind => 4.0
+        .Wave => 5.0
+        .Orbit => 6.0
+    }
+}
+
+priv fn dot_scene_label(sc: DotMatrixScene) -> str {
+    match sc {
+        .Auto => "Auto"
+        .Droplet => "Drop"
+        .Code => "Code"
+        .Shell => "Shell"
+        .Mind => "Mind"
+        .Wave => "Wave"
+        .Orbit => "Orbit"
+    }
+}
+
+priv fn resolve_dot_scene(s: DesktopState, forced_scene: Option<DotMatrixScene>) -> DotMatrixScene {
+    if s.dot_scene != .Auto { return s.dot_scene }
+    match forced_scene {
+        .Some(sc) => sc
+        .None => .Auto
+    }
+}
+
+priv fn dm_sat(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn dm_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn dm_smooth(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0
+    if std.f32.abs(denom) < 0.00001 { return if x < edge0 { 0.0 } else { 1.0 } }
+    let t = dm_sat((x - edge0) / denom)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn dm_seg_dist_cpu(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let d2 = bax * bax + bay * bay
+    let h = if d2 > 0.00001 { dm_sat((pax * bax + pay * bay) / d2) } else { 0.0 }
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// Packs dot-matrix animation clock, activity, mode, scene, pointer, strip flag, and motion
+/// into 3 RGBA16F vertex colors (`a == 1.0` so premultiplied alpha preserves all RGB channels).
+priv fn pack_dot_matrix_params(
+    s: DesktopState,
+    forced_scene: Option<DotMatrixScene>,
+    is_strip: bool,
+) -> (ui.Color, ui.Color, ui.Color) {
+    let total_s = s.anim_time_s
+    let chunks_u = (total_s / 8.0).to_u64()
+    let hi_chunks = chunks_u % 64u64
+    let lo_frac = dm_sat((total_s - chunks_u.to_f32() * 8.0) / 8.0)
+    let act_base = if s.agent.streaming {
+        std.f32.max(s.pty_activity, 0.78)
+    } else {
+        dm_sat(s.pty_activity + s.tab_flash * 0.45)
+    }
+    let ptr_nx = if s.win_w > 1.0 { dm_sat(s.pointer_x / s.win_w) } else { 0.5 }
+    let ptr_ny = if s.win_h > 1.0 { dm_sat(s.pointer_y / s.win_h) } else { 0.5 }
+    let mode_f = dot_mode_float(s.dot_mode)
+    let eff_scene = resolve_dot_scene(s, forced_scene)
+    let scene_f = dot_scene_float(eff_scene)
+    let strip_f: f32 = if is_strip { 1.0 } else { 0.0 }
+    let motion_f: f32 = if s.fx == .Motion { 1.0 } else { 0.0 }
+
+    let ca = ui.Color { r: lo_frac, g: hi_chunks.to_f32(), b: act_base, a: 1.0 }
+    let cb = ui.Color { r: mode_f, g: scene_f, b: ptr_nx, a: 1.0 }
+    let cc = ui.Color { r: ptr_ny, g: strip_f, b: motion_f, a: 1.0 }
+    (ca, cb, cc)
+}
+
+/// Evaluates one of the 6 procedural dot-matrix artworks on CPU (used for the cross-platform
+/// `ui.canvas` renderer when D3D12 custom HLSL is unavailable, and verified in headless tests).
+priv fn dm_eval_scene_cpu(scene_id: u32, qx: f32, qy: f32, t: f32, activity: f32) -> f32 {
+    if scene_id == 0u32 {
+        // Crimson Droplet + concentric pulse ripples
+        let py = -qy
+        let bulb = std.f32.sqrt(qx * qx + (py + 0.22) * (py + 0.22)) - 0.46
+        let top_y = dm_sat((py + 0.10) / 0.88)
+        let cone_w = (1.0 - top_y) * 0.46
+        let tip = std.f32.max(std.f32.abs(qx) - cone_w, std.f32.max(py - 0.78, -0.18 - py))
+        let drop_d = std.f32.min(bulb, tip)
+        let body = dm_smooth(0.12, -0.05, drop_d)
+        let rx = qx * 0.76
+        let ry = py + 0.06
+        let r = std.f32.sqrt(rx * rx + ry * ry)
+        let rp = std.f32.fract(r * 1.05 - t * (0.45 + 0.32 * activity))
+        let ring = dm_smooth(0.20, 0.0, std.f32.abs(rp - 0.5)) * dm_smooth(3.6, 0.42, r) * 0.62
+        return dm_sat(body + ring * (1.0 - body * 0.55))
+    }
+    if scene_id == 1u32 {
+        // Animated </> code brackets + scan beam
+        let d1 = dm_seg_dist_cpu(qx, qy, -0.92, 0.0, -0.42, -0.54)
+        let d2 = dm_seg_dist_cpu(qx, qy, -0.92, 0.0, -0.42, 0.54)
+        let d3 = dm_seg_dist_cpu(qx, qy, -0.16, 0.62, 0.16, -0.62)
+        let d4 = dm_seg_dist_cpu(qx, qy, 0.92, 0.0, 0.42, -0.54)
+        let d5 = dm_seg_dist_cpu(qx, qy, 0.92, 0.0, 0.42, 0.54)
+        let d = std.f32.min(std.f32.min(std.f32.min(d1, d2), d3), std.f32.min(d4, d5))
+        let glyph = dm_smooth(0.16, 0.02, d)
+        let scan_x = std.f32.sin(t * (1.35 + activity)) * 2.1
+        let scan = std.f32.exp(-std.f32.abs(qx - scan_x) * 2.8) * 0.48
+        return dm_sat(glyph * (0.80 + scan) + scan * 0.24 * dm_smooth(0.95, 0.18, std.f32.abs(qy)))
+    }
+    if scene_id == 2u32 {
+        // >_ crsh Shell prompt + telemetry bars
+        let d1 = dm_seg_dist_cpu(qx, qy, -1.62, -0.46, -1.14, 0.0)
+        let d2 = dm_seg_dist_cpu(qx, qy, -1.62, 0.46, -1.14, 0.0)
+        let blink = if std.f32.sin(t * 4.5) >= 0.0 { 1.0 } else { 0.35 }
+        let d3 = dm_seg_dist_cpu(qx, qy, -0.98, 0.46, -0.56, 0.46)
+        let prompt = dm_smooth(0.16, 0.02, std.f32.min(d1, d2)) + dm_smooth(0.15, 0.02, d3) * blink
+        let bars: f32 = 0.0
+        if qx > -0.32 && qx < 1.95 {
+            let scaled = (qy + 0.85) * 3.5
+            let row = std.f32.floor(scaled)
+            let row_y = std.f32.abs(std.f32.fract(scaled) - 0.5)
+            let len = 0.55 + 1.55 * (0.5 + 0.5 * std.f32.sin(row * 2.1 + t * (1.9 + activity * 2.2)))
+            if qx + 0.32 < len && row_y < 0.26 && row >= 0.0 && row < 6.0 {
+                bars = 0.72 + 0.28 * std.f32.sin(qx * 3.6 - t * 3.2)
+            }
+        }
+        return dm_sat(std.f32.max(prompt, bars))
+    }
+    if scene_id == 3u32 {
+        // Neural Mind constellation
+        let core_r = 0.24 + 0.05 * std.f32.sin(t * (3.2 + activity * 3.0))
+        let val = dm_smooth(core_r + 0.12, core_r - 0.04, std.f32.sqrt(qx * qx + qy * qy))
+        for k in 0u64..6u64 {
+            let fk = k.to_f32()
+            let ang = fk * 1.0471975 + t * (0.45 + 0.35 * activity)
+            let rad = 0.72 + 0.10 * std.f32.sin(t * 1.7 + fk * 1.3)
+            let nx = std.f32.cos(ang) * rad * 1.95
+            let ny = std.f32.sin(ang) * rad * 0.86
+            let nd = std.f32.sqrt((qx - nx) * (qx - nx) + (qy - ny) * (qy - ny))
+            let pulse = 0.65 + 0.35 * std.f32.sin(t * 3.6 - fk * 1.1)
+            val = std.f32.max(val, dm_smooth(0.22, 0.05, nd) * pulse)
+            let sd = dm_seg_dist_cpu(qx, qy, 0.0, 0.0, nx, ny)
+            val = std.f32.max(val, dm_smooth(0.08, 0.015, sd) * 0.68)
+        }
+        return dm_sat(val)
+    }
+    if scene_id == 4u32 {
+        // Kinetic Harmonic Waveform
+        let w1 = std.f32.sin(qx * 2.4 - t * (2.6 + activity * 2.2)) * (0.44 + 0.22 * activity)
+        let w2 = std.f32.sin(qx * 4.8 + t * 3.4 + 1.1) * 0.22
+        let curve = w1 + w2
+        let line = dm_smooth(0.19, 0.02, std.f32.abs(qy - curve))
+        let mirror = dm_smooth(0.18, 0.02, std.f32.abs(qy + curve * 0.65)) * 0.58
+        return dm_sat(std.f32.max(line, mirror))
+    }
+    // scene_id == 5: Orbiting Ringed Planet
+    let cs = std.f32.cos(0.32)
+    let sn = std.f32.sin(0.32)
+    let rqx = qx * cs - qy * sn
+    let rqy = qx * sn + qy * cs
+    let planet = dm_smooth(0.48, 0.34, std.f32.sqrt(qx * qx + qy * qy))
+    let r_len = std.f32.sqrt((rqx * 0.52) * (rqx * 0.52) + (rqy * 2.25) * (rqy * 2.25))
+    let ring = dm_smooth(0.12, 0.015, std.f32.abs(r_len - 0.72)) * (if rqy > -0.06 { 1.0 } else { 1.0 - planet })
+    let m_ang = t * (1.2 + 0.6 * activity)
+    let mx = std.f32.cos(m_ang) * 1.65
+    let my = std.f32.sin(m_ang) * 0.48
+    let moon = dm_smooth(0.18, 0.03, std.f32.sqrt((qx - mx) * (qx - mx) + (qy - my) * (qy - my)))
+    dm_sat(std.f32.max(std.f32.max(planet, ring * 0.92), moon))
+}
+
+priv fn dm_swarm_anchor_cpu(scene_id: u32, k: u64, t: f32, aspect: f32) -> (f32, f32) {
+    let fk = k.to_f32()
+    let tau = std.f32.TAU
+    let span_x = std.f32.min(aspect * 0.82, 2.45)
+    if scene_id == 0u32 {
+        if k < 52u64 {
+            let a = (fk / 52.0) * tau
+            let sx = std.f32.sin(a)
+            let cy = std.f32.cos(a)
+            let cy_pos = std.f32.max(cy, 0.0001)
+            let r = if cy > 0.0 { std.f32.lerp(0.48, 0.04, std.f32.pow(cy_pos, 0.72)) } else { 0.48 }
+            let y = if cy > 0.0 { -0.74 * std.f32.pow(cy_pos, 0.85) + 0.14 } else { 0.14 - cy * 0.48 }
+            return (sx * r, y)
+        }
+        let a2 = ((k - 52u64).to_f32() / 36.0) * tau + t * 0.48
+        let r2 = 0.86 + 0.22 * std.f32.sin(t * 1.6 + fk)
+        return (std.f32.cos(a2) * r2 * std.f32.min(aspect * 0.56, 1.85), std.f32.sin(a2) * r2 * 0.82)
+    }
+    if scene_id == 1u32 {
+        if k < 30u64 {
+            let u = fk / 29.0
+            if u < 0.5 {
+                let s = u * 2.0
+                return (std.f32.lerp(-0.46, -1.12, s), std.f32.lerp(-0.56, 0.0, s))
+            }
+            let s = (u - 0.5) * 2.0
+            return (std.f32.lerp(-1.12, -0.46, s), std.f32.lerp(0.0, 0.56, s))
+        }
+        if k < 58u64 {
+            let u = (k - 30u64).to_f32() / 27.0
+            return (std.f32.lerp(-0.18, 0.18, u), std.f32.lerp(0.62, -0.62, u))
+        }
+        let u = (k - 58u64).to_f32() / 29.0
+        if u < 0.5 {
+            let s = u * 2.0
+            return (std.f32.lerp(0.46, 1.12, s), std.f32.lerp(-0.56, 0.0, s))
+        }
+        let s = (u - 0.5) * 2.0
+        return (std.f32.lerp(1.12, 0.46, s), std.f32.lerp(0.0, 0.56, s))
+    }
+    if scene_id == 2u32 {
+        if k < 28u64 {
+            let u = fk / 27.0
+            if u < 0.5 {
+                let s = u * 2.0
+                return (std.f32.lerp(-1.58, -1.08, s), std.f32.lerp(-0.46, 0.0, s))
+            }
+            let s = (u - 0.5) * 2.0
+            return (std.f32.lerp(-1.08, -1.58, s), std.f32.lerp(0.0, 0.46, s))
+        }
+        if k < 44u64 {
+            let u = (k - 28u64).to_f32() / 15.0
+            return (std.f32.lerp(-0.94, -0.48, u), 0.46)
+        }
+        let bi = k - 44u64
+        let row = (bi / 11u64).to_f32()
+        let col = (bi % 11u64).to_f32() / 10.0
+        let bar_len = 0.65 + 1.25 * (0.5 + 0.5 * std.f32.sin(row * 1.9 + t * 2.1))
+        return (-0.24 + col * bar_len, -0.52 + row * 0.34)
+    }
+    if scene_id == 3u32 {
+        if k < 24u64 {
+            let a = (fk / 24.0) * tau - t * 0.8
+            return (std.f32.cos(a) * 0.26, std.f32.sin(a) * 0.26)
+        }
+        let arm = ((k - 24u64) % 6u64).to_f32()
+        let step_f = ((k - 24u64) / 6u64).to_f32() / 10.0
+        let ang = arm * 1.0471975 + t * 0.42
+        let scale = 0.24 + 0.76 * step_f
+        return (std.f32.cos(ang) * std.f32.min(aspect * 0.62, 1.85) * scale, std.f32.sin(ang) * 0.72 * scale)
+    }
+    if scene_id == 4u32 {
+        let half_k = if k < 44u64 { fk / 43.0 } else { (k - 44u64).to_f32() / 43.0 }
+        let x = (half_k * 2.0 - 1.0) * span_x
+        let sgn: f32 = if k < 44u64 { 1.0 } else { -0.62 }
+        let y = sgn * (std.f32.sin(x * 2.5 - t * 2.7) * 0.46 + std.f32.sin(x * 5.0 + t * 3.4) * 0.16)
+        return (x, y)
+    }
+    if k < 40u64 {
+        let a = (fk / 40.0) * tau + t * 0.3
+        let r: f32 = if (k % 2u64) == 0u64 { 0.44 } else { 0.22 }
+        return (std.f32.cos(a) * r, std.f32.sin(a) * r)
+    }
+    let a = ((k - 40u64).to_f32() / 48.0) * tau + t * 0.75
+    let rpx = std.f32.cos(a) * std.f32.min(aspect * 0.54, 1.55)
+    let rpy = std.f32.sin(a) * 0.30
+    let cs = std.f32.cos(-0.32)
+    let sn = std.f32.sin(-0.32)
+    (rpx * cs - rpy * sn, rpx * sn + rpy * cs)
+}
+
+/// Pure-Blood `ui.canvas` dot-matrix renderer (strictly <= `CTX_STROKES = 256` strokes) so macOS,
+/// Linux, and headless tests render the same 3 hybrid modes & 6 morphing scenes without HLSL.
+priv fn draw_dot_matrix_canvas_fallback(
+    mut canvas: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    s: DesktopState,
+    forced_scene: Option<DotMatrixScene>,
+    is_strip: bool,
+) {
+    let raw_aspect = if h > 1.0 { w / h } else { 3.0 }
+    let aspect = if is_strip { std.f32.min(raw_aspect, 4.4) } else { std.f32.min(raw_aspect, 3.8) }
+    let t = if s.fx == .Motion { s.anim_time_s } else { 0.0 }
+    let activity = if s.agent.streaming { std.f32.max(s.pty_activity, 0.78) } else { s.pty_activity }
+    let eff = resolve_dot_scene(s, forced_scene)
+
+    let scene_a: u32 = 0u32
+    let scene_b: u32 = 1u32
+    let morph: f32 = 0.0
+    if eff == .Auto {
+        let cyc = t / 4.6
+        let idx_u = std.f32.floor(cyc).to_u64() % 6u64
+        scene_a = idx_u.to_u32()
+        scene_b = ((idx_u + 1u64) % 6u64).to_u32()
+        morph = dm_smooth(0.64, 0.98, std.f32.fract(cyc))
+    } else {
+        scene_a = (dot_scene_float(eff).to_u32()) - 1u32
+        scene_b = scene_a
+    }
+
+    let sock_col = ui.Color.from_rgb(0x161A26u32, 0.92)
+    let crimson = ui.Color.from_rgb(0xE02140u32, 1.0)
+    let rose = ui.Color.from_rgb(0xFF708Fu32, 1.0)
+    let ivory = ui.Color.from_rgb(0xFFEBF0u32, 1.0)
+    let back_disc = ui.Color.from_rgb(0x1E2230u32, 0.95)
+
+    if s.dot_mode == .Swarm {
+        // 88 glowing dots with soft halo + bright core = 176 strokes (<= 256)
+        let dot_r = if is_strip { 3.2 } else { 5.0 }
+        for k in 0u64..88u64 {
+            let fk = k.to_f32()
+            let (ax, ay) = dm_swarm_anchor_cpu(scene_a, k, t, aspect)
+            let (bx, by) = dm_swarm_anchor_cpu(scene_b, k, t, aspect)
+            let stag = std.f32.fract(fk * 0.1731)
+            let km = dm_smooth(stag * 0.35, 0.65 + stag * 0.35, morph)
+            let arc = std.f32.sin(km * std.f32.PI)
+            let ang = fk * 0.71 + t * 2.4
+            let sw = 0.28 * arc + 0.03 * activity
+            let qx = std.f32.lerp(ax, bx, km) + std.f32.cos(ang) * sw
+            let qy = std.f32.lerp(ay, by, km) + std.f32.sin(ang) * sw
+            let sx = (qx / aspect * 0.5 + 0.5) * w
+            let sy = (qy * 0.5 + 0.5) * h
+            let hot = dm_sat(0.55 + 0.45 * std.f32.sin(t * 3.2 + fk * 0.45))
+            let base_c = ui.Color.mix_srgb(crimson, rose, hot)
+            let core_c = ui.Color.mix_srgb(base_c, ivory, dm_sat(0.45 + arc * 0.4))
+            let halo_c = ui.Color { r: base_c.r, g: base_c.g, b: base_c.b, a: 0.24 }
+            let p0 = ui.canvas.Pt.new(sx - 0.05, sy)
+            let p1 = ui.canvas.Pt.new(sx + 0.05, sy)
+            canvas.line(p0, p1, ui.canvas.StrokeStyle { width: dot_r * 2.2, ink: halo_c, caps: ui.CAP_ROUND })
+            canvas.line(p0, p1, ui.canvas.StrokeStyle { width: dot_r, ink: core_c, caps: ui.CAP_ROUND })
+        }
+        return
+    }
+
+    // Fixed Dot-Matrix Grid: 24x10 = 240 dots (hero) or 36x6 = 216 dots (strip), both <= 256 strokes
+    let cols: u64 = if is_strip { 36u64 } else { 24u64 }
+    let rows: u64 = if is_strip { 6u64 } else { 10u64 }
+    let cell_w = w / cols.to_f32()
+    let cell_h = h / rows.to_f32()
+    let max_d = std.f32.min(cell_w, cell_h) * 0.68
+
+    for r in 0u64..rows {
+        let uv_y = (r.to_f32() + 0.5) / rows.to_f32()
+        let qy = uv_y * 2.0 - 1.0
+        let sy = uv_y * h
+        for col in 0u64..cols {
+            let uv_x = (col.to_f32() + 0.5) / cols.to_f32()
+            let qx = (uv_x * 2.0 - 1.0) * aspect
+            let sx = uv_x * w
+            let wave_delay = (uv_x * 0.55 + uv_y * 0.25) * 0.55
+            let cm = dm_smooth(wave_delay, wave_delay + 0.45, morph)
+            let va = dm_eval_scene_cpu(scene_a, qx, qy, t, activity)
+            let vb = dm_eval_scene_cpu(scene_b, qx, qy, t, activity)
+            let val = dm_sat(std.f32.lerp(va, vb, cm))
+
+            if s.dot_mode == .LedGrid {
+                let rad = std.f32.lerp(max_d * 0.36, max_d, val)
+                let col_c = if val < 0.08 {
+                    sock_col
+                } else if val < 0.72 {
+                    ui.Color.mix_srgb(crimson, rose, dm_sat((val - 0.08) / 0.64))
+                } else {
+                    ui.Color.mix_srgb(rose, ivory, dm_sat((val - 0.72) / 0.28))
+                }
+                canvas.line(
+                    ui.canvas.Pt.new(sx - 0.05, sy),
+                    ui.canvas.Pt.new(sx + 0.05, sy),
+                    ui.canvas.StrokeStyle { width: rad, ink: col_c, caps: ui.CAP_ROUND },
+                )
+            } else {
+                // 3D Flip-Dot: foreshortened vertical disc width + ivory/crimson front vs charcoal back
+                let cos_a = std.f32.cos(val * std.f32.PI)
+                let width_f = std.f32.max(std.f32.abs(cos_a), 0.18)
+                let disc_w = max_d * width_f
+                let half_h = (max_d - disc_w) * 0.35
+                let is_front = cos_a < 0.0
+                let disc_c = if is_front {
+                    ui.Color.mix_srgb(crimson, ivory, dm_sat(0.50 + 0.50 * val))
+                } else {
+                    back_disc
+                }
+                canvas.line(
+                    ui.canvas.Pt.new(sx, sy - half_h),
+                    ui.canvas.Pt.new(sx, sy + half_h),
+                    ui.canvas.StrokeStyle { width: disc_w, ink: disc_c, caps: ui.CAP_ROUND },
+                )
+            }
+        }
+    }
+}
+
+priv fn dot_matrix_canvas_width(s: DesktopState, extra_inset: f32) -> f32 {
+    let split = split_is_active(s)
+    let (pane_w, _) = pane_viewport_dims(s, split)
+    let show_side = s.agent.show_sidebar && (!split || s.win_w >= 1180.0)
+    let side_w: f32 = if show_side { 248.0 } else { 0.0 }
+    let feed_w = std.f32.min(880.0, pane_w - side_w - 40.0)
+    dm_clamp(feed_w - extra_inset, 240.0, 880.0 - extra_inset)
+}
+
+priv fn draw_dot_matrix_surface(
+    s: DesktopState,
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    w: f32,
+    h: f32,
+    forced_scene: Option<DotMatrixScene>,
+    is_strip: bool,
+) {
+    if s.shader_ready {
+        let (ca, cb, cc) = pack_dot_matrix_params(s, forced_scene, is_strip)
+        v.canvas_static(key, ui.Size { w, h }) { mut canvas =>
+            canvas.tri(
+                ui.canvas.Pt.new(0.0, 0.0),
+                ui.canvas.Pt.new(w, 0.0),
+                ui.canvas.Pt.new(0.0, h),
+                ca, cb, cc,
+                SHADER_TAG_DOT_MATRIX,
+            )
+        }
+    } else {
+        v.canvas_static(key, ui.Size { w, h }) { mut canvas =>
+            draw_dot_matrix_canvas_fallback(mut canvas, w, h, s, forced_scene, is_strip)
+        }
+    }
+}
+
+/// Interactive OLED-bezel Kinetic Dot-Matrix Display hero embedded in Crimson's welcome screen.
+priv fn draw_dot_matrix_hero(s: DesktopState, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let bezel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x08090Fu32, 1.0)),
+        border_w: 1.0,
+        border: .Some(gui_tint(c.border, c.accent, 0.45)),
+        radius: 12.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(6.0),
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(c.surface),
+        hover_bg: .Some(c.surface_hover),
+        pressed_bg: .Some(c.accent_soft),
+        color: .Some(c.muted),
+        hover_color: .Some(c.text),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(8.0, 4.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let pill_on_st = v.style(ui.Style {
+        bg: .Some(c.accent_soft),
+        hover_bg: .Some(gui_tint(c.accent_soft, c.accent, 0.35)),
+        border_w: 1.0,
+        border: .Some(gui_tint(c.border, c.accent, 0.72)),
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(11.0, ui.FACE_BOLD),
+        pad: ui.Insets.xy(8.0, 4.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let cap_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+
+    let w = dot_matrix_canvas_width(s, 66.0)
+    let h: f32 = 176.0
+
+    v.col("dot_matrix_hero", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.col("dm_bezel", ui.Box { w: .Fill, h: .Hug, align: .Center, style: bezel_st }) { mut v =>
+            draw_dot_matrix_surface(s, mut v, "dm_hero_canvas", w, h, .None, false)
+        }
+        if w >= 660.0 {
+            v.row("dm_controls", ui.Box {
+                w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween,
+            }) { mut v =>
+                draw_dot_matrix_mode_pills(s, mut v, pill_st, pill_on_st)
+                draw_dot_matrix_scene_pills(s, mut v, pill_st, pill_on_st)
+            }
+        } else {
+            v.col("dm_controls", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.row("dm_ctrl_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    draw_dot_matrix_mode_pills(s, mut v, pill_st, pill_on_st)
+                    v.text("dm_scene_cap", "${dot_mode_label(s.dot_mode)} · ${dot_scene_label(s.dot_scene)}", cap_st)
+                }
+                draw_dot_matrix_scene_pills(s, mut v, pill_st, pill_on_st)
+            }
+        }
+    }
+}
+
+priv fn draw_dot_matrix_mode_pills(
+    s: DesktopState,
+    mut v: ui.View<DesktopMsg>,
+    pill_st: ui.StyleId,
+    pill_on_st: ui.StyleId,
+) {
+    v.row("dm_modes", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        v.button_styled("dm_mode_led", "● LED Grid", if s.dot_mode == .LedGrid { pill_on_st } else { pill_st }, DesktopMsg.SetDotMode { mode: .LedGrid })
+        v.button_styled("dm_mode_flip", "◐ Flip-Dot", if s.dot_mode == .FlipDot { pill_on_st } else { pill_st }, DesktopMsg.SetDotMode { mode: .FlipDot })
+        v.button_styled("dm_mode_swarm", "✦ Swarm", if s.dot_mode == .Swarm { pill_on_st } else { pill_st }, DesktopMsg.SetDotMode { mode: .Swarm })
+    }
+}
+
+priv fn draw_dot_matrix_scene_pills(
+    s: DesktopState,
+    mut v: ui.View<DesktopMsg>,
+    pill_st: ui.StyleId,
+    pill_on_st: ui.StyleId,
+) {
+    v.row("dm_scenes", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.button_styled("dm_scene_auto", "∞ Auto", if s.dot_scene == .Auto { pill_on_st } else { pill_st }, DesktopMsg.SetDotScene { scene: .Auto })
+        v.button_styled("dm_scene_drop", "◆ Drop", if s.dot_scene == .Droplet { pill_on_st } else { pill_st }, DesktopMsg.SetDotScene { scene: .Droplet })
+        v.button_styled("dm_scene_code", "</> Code", if s.dot_scene == .Code { pill_on_st } else { pill_st }, DesktopMsg.SetDotScene { scene: .Code })
+        v.button_styled("dm_scene_shell", ">_ Shell", if s.dot_scene == .Shell { pill_on_st } else { pill_st }, DesktopMsg.SetDotScene { scene: .Shell })
+        v.button_styled("dm_scene_mind", "◈ Mind", if s.dot_scene == .Mind { pill_on_st } else { pill_st }, DesktopMsg.SetDotScene { scene: .Mind })
+        v.button_styled("dm_scene_wave", "∿ Wave", if s.dot_scene == .Wave { pill_on_st } else { pill_st }, DesktopMsg.SetDotScene { scene: .Wave })
+        v.button_styled("dm_scene_orbit", "✦ Orbit", if s.dot_scene == .Orbit { pill_on_st } else { pill_st }, DesktopMsg.SetDotScene { scene: .Orbit })
+    }
+}
+
+/// Compact live kinetic dot-matrix visualizer shown inside the streaming/thinking card.
+/// Click the display to cycle between LED Grid, Flip-Dot, and Particle Swarm on the fly.
+priv fn draw_dot_matrix_streaming_strip(s: DesktopState, mut v: ui.View<DesktopMsg>, c: GuiColors) {
+    let strip_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x08090Fu32, 1.0)),
+        border_w: 1.0,
+        border: .Some(gui_tint(c.border, c.accent, 0.52)),
+        radius: 9.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(4.0),
+    })
+    let forced: Option<DotMatrixScene> = if !s.agent.streaming_thinking.is_empty() || s.agent.streaming_text.is_empty() {
+        .Some(.Mind)
+    } else {
+        .Some(.Wave)
+    }
+    let w = dot_matrix_canvas_width(s, 44.0)
+    let h: f32 = 52.0
+
+    v.col("dm_stream_strip", ui.Box { w: .Fill, h: .Hug, align: .Center, style: strip_st }) { mut v =>
+        v.on_click(DesktopMsg.CycleDotMode)
+        draw_dot_matrix_surface(s, mut v, "dm_stream_canvas", w, h, forced, true)
+    }
+}

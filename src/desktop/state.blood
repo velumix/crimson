@@ -8,6 +8,24 @@ priv const DT_DEFAULT_FONT_PT: f32 = 13.5
 priv const DT_POLL_WAIT_MS: u64 = 8u64
 
 @derive(Copy, Eq)
+priv enum DotMatrixMode {
+    LedGrid
+    FlipDot
+    Swarm
+}
+
+@derive(Copy, Eq)
+priv enum DotMatrixScene {
+    Auto
+    Droplet
+    Code
+    Shell
+    Mind
+    Wave
+    Orbit
+}
+
+@derive(Copy, Eq)
 priv enum DesktopTabKind {
     Agent
     Shell
@@ -42,6 +60,10 @@ priv enum DesktopMsg {
     DismissNotice
     CopyText { text: str }
     FocusPrompt
+    // Kinetic Dot-Matrix Art controls
+    SetDotMode { mode: DotMatrixMode }
+    CycleDotMode
+    SetDotScene { scene: DotMatrixScene }
 }
 
 /// Pure UI state for one terminal tab (linear PTY `LocalSession` lives in a parallel `Vec` so
@@ -108,6 +130,9 @@ priv struct DesktopState {
     pending_clipboard: Option<str> = .None
     pending_scroll_bottom: bool = false
     pending_focus_target: u8 = 0u8
+    // Kinetic Dot-Matrix Art display state (Hybrid: LED Grid / Flip-Dot / Particle Swarm)
+    dot_mode: DotMatrixMode = .LedGrid
+    dot_scene: DotMatrixScene = .Auto
 }
 
 priv const FOCUS_NONE: u8 = 0u8
@@ -344,7 +369,8 @@ priv fn step_desktop_animations(mut s: DesktopState, now_ns: u64) -> bool {
     let changed = false
 
     // Smoothly advance GPU shader clock at 60 Hz when Motion FX is active and window is focused
-    if s.focused && s.shader_ready && s.fx == .Motion {
+    let dot_anim_active = s.focused && s.fx == .Motion && (s.shader_ready || active_tab_is_agent_gui(s))
+    if dot_anim_active {
         s.anim_time_s += dt_s
         if s.anim_time_s >= 512.0 {
             s.anim_time_s -= 512.0

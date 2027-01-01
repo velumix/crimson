@@ -1,13 +1,15 @@
 namespace crimson
 
 // Embedded so the desktop never looks for executable shader source in the workspace.
-// Dispatches 4 tagged GPU pixel shaders through ui's premultiplied-alpha triangle PSO:
+// Dispatches 5 tagged GPU pixel shaders through ui's premultiplied-alpha triangle PSO:
 //   0x4C: Crimson Dusk synthwave skyline (bottom toolbar, 60 FPS smooth)
 //   0x4D: Crimson Plasma Horizon Bar (2px reactive accent divider below tab bar)
 //   0x4E: TUI Atmospheric Shader Overlay (Band 1 premultiplied overlay over terminal viewport:
 //         soft breathing rim vignette, streaming edge aurora, pointer top highlight,
 //         and crisp tab-switch light-sweep wipe)
 //   0x4F: Split-Pane Energy Beam (glowing vertical divider in split mode)
+//   0x50: Kinetic Dot-Matrix Display (Hybrid LED Grid / 3D Flip-Dot / Particle Swarm
+//         morphing through 6 procedural icons: Droplet, Code, Shell, Mind, Wave, Orbit)
 priv const RETRO_HLSL: str = r#"
 cbuffer Frame : register(b0) { float2 viewport; float scale; uint frameIndex; };
 cbuffer Draw : register(b1) { uint base; uint clipCount; uint imageFlags; uint pad; };
@@ -181,6 +183,352 @@ float4 splitBeam(float2 uv, float time, float activity, float motion) {
     return float4(srgbToLinear(col), 1.0);
 }
 
+// 0x50: Kinetic Dot-Matrix Display (LED Grid / 3D Flip-Dot / Particle Swarm)
+float dmSegDist(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-5));
+    return length(pa - ba * h);
+}
+
+// Evaluates one of 6 iconic procedural artworks in aspect-corrected centered space q in [-aspect..aspect, -1..1]
+float dmSampleScene(uint sceneId, float2 q, float t, float activity) {
+    if (sceneId == 0u) {
+        // Crimson Droplet + full-width expanding concentric pulse ripples
+        float2 p = q * float2(1.0, -1.0);
+        float bulb = length(p - float2(0.0, -0.22)) - 0.46;
+        float topY = saturate((p.y + 0.10) / 0.88);
+        float coneW = (1.0 - topY) * 0.46;
+        float tip = max(abs(p.x) - coneW, max(p.y - 0.78, -0.18 - p.y));
+        float dropD = min(bulb, tip);
+        float body = smoothstep(0.11, -0.05, dropD);
+        float sheen = smoothstep(0.16, 0.0, length(p - float2(-0.14, -0.16))) * 0.38;
+        float r = length(p * float2(0.76, 1.0) - float2(0.0, -0.06));
+        float ringPhase = frac(r * 1.05 - t * (0.45 + 0.32 * activity));
+        float ring = smoothstep(0.19, 0.0, abs(ringPhase - 0.5)) * smoothstep(3.6, 0.42, r) * 0.62;
+        return saturate(body + sheen + ring * (1.0 - body * 0.55));
+    }
+    if (sceneId == 1u) {
+        // Animated </> code brackets + flanking scrolling code telemetry + scan beam
+        float d1 = dmSegDist(q, float2(-0.92, 0.0), float2(-0.42, -0.54));
+        float d2 = dmSegDist(q, float2(-0.92, 0.0), float2(-0.42,  0.54));
+        float d3 = dmSegDist(q, float2(-0.16, 0.62), float2( 0.16, -0.62));
+        float d4 = dmSegDist(q, float2( 0.92, 0.0), float2( 0.42, -0.54));
+        float d5 = dmSegDist(q, float2( 0.92, 0.0), float2( 0.42,  0.54));
+        float d = min(min(min(d1, d2), d3), min(d4, d5));
+        float glyph = smoothstep(0.14, 0.02, d);
+        float wings = 0.0;
+        if (abs(q.x) > 1.24) {
+            float row = floor((q.y + 0.85) * 3.2);
+            float rowY = abs(frac((q.y + 0.85) * 3.2) - 0.5);
+            float span = 0.55 + 0.85 * (0.5 + 0.5 * sin(row * 2.3 + sign(q.x) * 1.4 + t * 1.7));
+            if (abs(q.x) - 1.24 < span && rowY < 0.22 && row >= 0.0 && row < 5.5) {
+                wings = 0.42 + 0.22 * sin(q.x * 3.0 - t * 2.5);
+            }
+        }
+        float scanX = sin(t * (1.35 + activity)) * 2.1;
+        float scan = exp(-abs(q.x - scanX) * 2.8) * 0.48;
+        return saturate(max(glyph * (0.80 + scan), wings) + scan * 0.24 * smoothstep(0.95, 0.18, abs(q.y)));
+    }
+    if (sceneId == 2u) {
+        // >_ crsh Shell prompt + wide live telemetry bars
+        float d1 = dmSegDist(q, float2(-1.62, -0.46), float2(-1.14, 0.0));
+        float d2 = dmSegDist(q, float2(-1.62,  0.46), float2(-1.14, 0.0));
+        float blink = 0.35 + 0.65 * step(0.0, sin(t * 4.5));
+        float d3 = dmSegDist(q, float2(-0.98, 0.46), float2(-0.56, 0.46));
+        float prompt = smoothstep(0.14, 0.02, min(d1, d2)) + smoothstep(0.13, 0.02, d3) * blink;
+        float bars = 0.0;
+        if (q.x > -0.32 && q.x < 1.95) {
+            float row = floor((q.y + 0.85) * 3.5);
+            float rowY = abs(frac((q.y + 0.85) * 3.5) - 0.5);
+            float len = 0.55 + 1.55 * (0.5 + 0.5 * sin(row * 2.1 + t * (1.9 + activity * 2.2)));
+            if (q.x + 0.32 < len && rowY < 0.24 && row >= 0.0 && row < 6.0) {
+                bars = 0.72 + 0.28 * sin(q.x * 3.6 - t * 3.2);
+            }
+        }
+        return saturate(max(prompt, bars));
+    }
+    if (sceneId == 3u) {
+        // Neural Mind / AI Constellation with wide firing synapse nodes
+        float coreR = 0.24 + 0.05 * sin(t * (3.2 + activity * 3.0));
+        float core = smoothstep(coreR + 0.11, coreR - 0.04, length(q));
+        float val = core;
+        [unroll]
+        for (uint k = 0u; k < 6u; k++) {
+            float ang = (float)k * 1.0471975 + t * (0.45 + 0.35 * activity);
+            float rad = 0.72 + 0.10 * sin(t * 1.7 + (float)k * 1.3);
+            float2 node = float2(cos(ang) * rad * 1.95, sin(ang) * rad * 0.86);
+            float nd = length(q - node);
+            float pulse = 0.65 + 0.35 * sin(t * 3.6 - (float)k * 1.1);
+            val = max(val, smoothstep(0.20, 0.05, nd) * pulse);
+            float sd = dmSegDist(q, float2(0.0, 0.0), node);
+            float travel = frac(length(q * float2(0.65, 1.0)) * 1.1 - t * (0.9 + activity * 0.8) + (float)k * 0.17);
+            float wire = smoothstep(0.070, 0.012, sd) * (0.28 + 0.66 * smoothstep(0.22, 0.0, abs(travel - 0.5)));
+            val = max(val, wire);
+        }
+        return saturate(val);
+    }
+    if (sceneId == 4u) {
+        // Kinetic Harmonic Waveform + Equalizer Mirror
+        float w1 = sin(q.x * 2.4 - t * (2.6 + activity * 2.2)) * (0.44 + 0.22 * activity);
+        float w2 = sin(q.x * 4.8 + t * 3.4 + 1.1) * 0.22;
+        float curve = w1 + w2;
+        float waveLine = smoothstep(0.17, 0.02, abs(q.y - curve));
+        float fill = smoothstep(0.08, -0.05, abs(q.y) - abs(curve)) * 0.45;
+        float mirror = smoothstep(0.16, 0.02, abs(q.y + curve * 0.65)) * 0.58;
+        return saturate(max(max(waveLine, mirror), fill));
+    }
+    // sceneId == 5u: Orbiting Ringed Planet + Starfield
+    float tilt = 0.32;
+    float cs = cos(tilt), sn = sin(tilt);
+    float2 rq = float2(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+    float planet = smoothstep(0.48, 0.36, length(q));
+    float shade = saturate(0.55 + 0.45 * dot(normalize(q + float2(0.001, 0.001)), normalize(float2(-0.6, -0.6))));
+    float ringD = abs(length(rq * float2(0.52, 2.25)) - 0.72);
+    float ring = smoothstep(0.10, 0.015, ringD) * (rq.y > -0.06 ? 1.0 : (1.0 - planet));
+    float moonAng = t * (1.2 + 0.6 * activity);
+    float2 moon = float2(cos(moonAng) * 1.65, sin(moonAng) * 0.48);
+    float moonDot = smoothstep(0.15, 0.03, length(q - moon));
+    float star = step(0.945, hash(floor(q * 6.5))) * (0.40 + 0.45 * sin(t * 2.8 + q.x * 7.0));
+    return saturate(max(max(max(planet * shade, ring * 0.92), moonDot), star * (1.0 - planet)));
+}
+
+// Parametric anchor point for Swarm particle index k (0..87) in sceneId (0..5)
+float2 dmSwarmAnchor(uint sceneId, uint k, float t, float aspect) {
+    float fk = (float)k;
+    float tau = 6.2831853;
+    float spanX = min(aspect * 0.82, 2.45);
+    if (sceneId == 0u) {
+        // Droplet outline + wide pulsing ripple ring
+        if (k < 52u) {
+            float a = (fk / 52.0) * tau;
+            float sx = sin(a);
+            float cy = cos(a);
+            float cyPos = max(cy, 0.0001);
+            float r = (cy > 0.0) ? lerp(0.48, 0.04, pow(cyPos, 0.72)) : 0.48;
+            float y = (cy > 0.0) ? (-0.74 * pow(cyPos, 0.85) + 0.14) : (0.14 - cy * 0.48);
+            return float2(sx * r, y);
+        }
+        float a2 = ((float)(k - 52u) / 36.0) * tau + t * 0.48;
+        float r2 = 0.86 + 0.22 * sin(t * 1.6 + fk);
+        return float2(cos(a2) * r2 * min(aspect * 0.56, 1.85), sin(a2) * r2 * 0.82);
+    }
+    if (sceneId == 1u) {
+        // </> Code brackets spread cleanly across wide display
+        if (k < 30u) {
+            float s = fk / 29.0;
+            return (s < 0.5)
+                ? lerp(float2(-0.46, -0.56), float2(-1.12, 0.0), s * 2.0)
+                : lerp(float2(-1.12, 0.0), float2(-0.46, 0.56), (s - 0.5) * 2.0);
+        }
+        if (k < 58u) {
+            float s = (float)(k - 30u) / 27.0;
+            return lerp(float2(-0.18, 0.62), float2(0.18, -0.62), s);
+        }
+        float s = (float)(k - 58u) / 29.0;
+        return (s < 0.5)
+            ? lerp(float2(0.46, -0.56), float2(1.12, 0.0), s * 2.0)
+            : lerp(float2(1.12, 0.0), float2(0.46, 0.56), (s - 0.5) * 2.0);
+    }
+    if (sceneId == 2u) {
+        // >_ Shell + wide live telemetry bars
+        if (k < 28u) {
+            float s = fk / 27.0;
+            return (s < 0.5)
+                ? lerp(float2(-1.58, -0.46), float2(-1.08, 0.0), s * 2.0)
+                : lerp(float2(-1.08, 0.0), float2(-1.58, 0.46), (s - 0.5) * 2.0);
+        }
+        if (k < 44u) {
+            float s = (float)(k - 28u) / 15.0;
+            return lerp(float2(-0.94, 0.46), float2(-0.48, 0.46), s);
+        }
+        uint bi = k - 44u;
+        uint row = bi / 11u;
+        float col = (float)(bi % 11u) / 10.0;
+        float barLen = 0.65 + 1.25 * (0.5 + 0.5 * sin((float)row * 1.9 + t * 2.1));
+        return float2(-0.24 + col * barLen, -0.52 + (float)row * 0.34);
+    }
+    if (sceneId == 3u) {
+        // Neural Mind constellation
+        if (k < 24u) {
+            float a = (fk / 24.0) * tau - t * 0.8;
+            return float2(cos(a) * 0.26, sin(a) * 0.26);
+        }
+        uint arm = (k - 24u) % 6u;
+        float stepF = (float)((k - 24u) / 6u) / 10.0;
+        float ang = (float)arm * 1.0471975 + t * 0.42;
+        float2 tip = float2(cos(ang) * min(aspect * 0.62, 1.85), sin(ang) * 0.72);
+        return tip * (0.24 + 0.76 * stepF);
+    }
+    if (sceneId == 4u) {
+        // Full-width double harmonic wave
+        float halfK = (k < 44u) ? fk / 43.0 : (float)(k - 44u) / 43.0;
+        float x = (halfK * 2.0 - 1.0) * spanX;
+        float signF = (k < 44u) ? 1.0 : -0.62;
+        float y = signF * (sin(x * 2.5 - t * 2.7) * 0.46 + sin(x * 5.0 + t * 3.4) * 0.16);
+        return float2(x, y);
+    }
+    // sceneId == 5u: Wide Ringed Planet
+    if (k < 40u) {
+        float a = (fk / 40.0) * tau + t * 0.3;
+        float r = ((k & 1u) == 0u) ? 0.44 : 0.22;
+        return float2(cos(a) * r, sin(a) * r);
+    }
+    float a = ((float)(k - 40u) / 48.0) * tau + t * 0.75;
+    float2 rp = float2(cos(a) * min(aspect * 0.54, 1.55), sin(a) * 0.30);
+    float cs = cos(-0.32), sn = sin(-0.32);
+    return float2(rp.x * cs - rp.y * sn, rp.x * sn + rp.y * cs);
+}
+
+float4 dotMatrixDisplay(
+    float2 px,
+    float2 size,
+    float time,
+    float activity,
+    float modeF,
+    float sceneF,
+    float ptrX,
+    float ptrY,
+    float stripF,
+    float motion
+) {
+    float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float rawAspect = dim.x / dim.y;
+    float aspect = (stripF > 0.5) ? min(rawAspect, 4.4) : min(rawAspect, 3.8);
+    float t = time * motion;
+
+    // Scene cycling & smooth morph phase
+    uint sceneA = 0u;
+    uint sceneB = 1u;
+    float morph = 0.0;
+    if (sceneF < 0.5) {
+        float period = 4.6;
+        float cyc = t / period;
+        sceneA = (uint)floor(fmod(cyc, 6.0));
+        sceneB = (sceneA + 1u) % 6u;
+        float f = frac(cyc);
+        morph = smoothstep(0.64, 0.98, f);
+    } else {
+        sceneA = (uint)clamp((int)round(sceneF) - 1, 0, 5);
+        sceneB = sceneA;
+        morph = 0.0;
+    }
+
+    uint mode = (uint)clamp((int)round(modeF), 0, 2);
+    float3 bgCol = float3(0.032, 0.036, 0.056);
+    float3 sockCol = float3(0.075, 0.082, 0.118);
+    float3 crimson = float3(0.88, 0.13, 0.25);
+    float3 rose    = float3(1.00, 0.44, 0.56);
+    float3 ivory   = float3(1.00, 0.92, 0.94);
+
+    // Subtle dark OLED grid background gradient
+    float2 vigP = (uv - 0.5) * float2(1.2, 1.35);
+    float3 outCol = bgCol * (1.08 - 0.35 * dot(vigP, vigP));
+
+    if (mode == 2u) {
+        // MODE 2: Kinetic Particle-Dot Swarm (88 glowing dots morphing through space)
+        float2 q = float2((uv.x * 2.0 - 1.0) * aspect, uv.y * 2.0 - 1.0);
+        float2 pPtr = float2((ptrX * 2.0 - 1.0) * aspect, ptrY * 2.0 - 1.0);
+
+        // Faint background reference grid dots so it still feels like a dot-matrix display
+        float rows = (stripF > 0.5) ? 7.0 : 18.0;
+        float cols = clamp(round(rows * rawAspect), 16.0, 84.0);
+        float2 gf = frac(uv * float2(cols, rows)) - 0.5;
+        float bgDot = smoothstep(0.18, 0.08, length(gf));
+        outCol = lerp(outCol, sockCol, bgDot * 0.42);
+
+        float3 glowAcc = float3(0.0, 0.0, 0.0);
+        for (uint k = 0u; k < 88u; k++) {
+            float fk = (float)k;
+            float2 a = dmSwarmAnchor(sceneA, k, t, aspect);
+            float2 b = dmSwarmAnchor(sceneB, k, t, aspect);
+            float stagger = frac(fk * 0.1731);
+            float km = smoothstep(stagger * 0.35, 0.65 + stagger * 0.35, morph);
+            float arc = sin(km * 3.14159265);
+            float swirlAng = fk * 0.71 + t * 2.4;
+            float2 swirl = float2(cos(swirlAng), sin(swirlAng)) * (0.28 * arc + 0.03 * activity);
+            float2 pos = lerp(a, b, km) + swirl;
+
+            // Gentle magnetic repulsion around mouse cursor
+            float2 toP = pos - pPtr;
+            float pd = length(toP);
+            if (pd < 0.55 && pd > 0.001) {
+                pos += (toP / pd) * (0.55 - pd) * 0.16 * motion;
+            }
+
+            float d = length(q - pos);
+            float core = smoothstep(0.062, 0.018, d);
+            float halo = exp(-d * 14.0) * (0.17 + 0.15 * activity);
+            float hot = saturate(0.55 + 0.45 * sin(t * 3.2 + fk * 0.45));
+            float3 dCol = lerp(crimson, rose, hot);
+            dCol = lerp(dCol, ivory, saturate(core * 0.72 + arc * 0.35));
+            glowAcc += dCol * (core * 0.95 + halo);
+        }
+        outCol += glowAcc;
+        return float4(srgbToLinear(saturate(outCol)), 1.0);
+    }
+
+    // MODES 0 & 1: Fixed Dot-Matrix Grid (LED Grid & 3D Flip-Dot Board)
+    float rows = (stripF > 0.5) ? 7.0 : 19.0;
+    float cols = clamp(round(rows * rawAspect), 18.0, 84.0);
+    float2 gridPos = uv * float2(cols, rows);
+    float2 cellIdx = floor(gridPos);
+    float2 local = frac(gridPos) - 0.5;
+    float2 cellUv = (cellIdx + 0.5) / float2(cols, rows);
+    float2 q = float2((cellUv.x * 2.0 - 1.0) * aspect, cellUv.y * 2.0 - 1.0);
+
+    // Diagonal wave-staggered morph across columns so transitions ripple physically
+    float waveDelay = (cellUv.x * 0.55 + cellUv.y * 0.25 + hash(cellIdx) * 0.14) * 0.55;
+    float cellMorph = smoothstep(waveDelay, waveDelay + 0.45, morph);
+
+    float vA = dmSampleScene(sceneA, q, t, activity);
+    float vB = dmSampleScene(sceneB, q, t, activity);
+    float val = lerp(vA, vB, cellMorph);
+
+    // Interactive pointer ripple wave
+    float pDist = length((cellUv - float2(ptrX, ptrY)) * float2(aspect, 1.0));
+    float ptrPulse = exp(-pDist * 4.8) * 0.42 * motion;
+    val = saturate(val + ptrPulse * (0.45 + 0.55 * sin(pDist * 18.0 - t * 6.0)));
+
+    if (mode == 0u) {
+        // MODE 0: Crisp LED Dot-Matrix with realistic circular housing + bloom halo
+        float rDot = lerp(0.24, 0.42, val);
+        float d = length(local);
+        float socket = smoothstep(0.32, 0.24, d);
+        float led = smoothstep(rDot + 0.05, rDot - 0.06, d);
+        float bloom = exp(-d * 4.4) * val * (0.42 + 0.30 * activity);
+
+        float3 litCol = lerp(crimson, rose, saturate((val - 0.30) * 1.4));
+        litCol = lerp(litCol, ivory, saturate((val - 0.78) * 3.8));
+
+        outCol = lerp(outCol, sockCol, socket * 0.85);
+        outCol = lerp(outCol, litCol, led * saturate(val * 1.25));
+        outCol += litCol * bloom;
+        return float4(srgbToLinear(saturate(outCol)), 1.0);
+    }
+
+    // MODE 1: Electromechanical 3D Flip-Dot Board (discs flip around vertical axis with specular sheen)
+    float flipAngle = val * 3.14159265;
+    float cosA = cos(flipAngle);
+    float foreshorten = max(abs(cosA), 0.14);
+    float2 discLocal = float2(local.x / foreshorten, local.y);
+    float discMask = smoothstep(0.41, 0.34, length(discLocal));
+    float rimMask = smoothstep(0.44, 0.39, length(local)) * (1.0 - discMask) * 0.35;
+
+    // Front face (flipped ON): luminous warm ivory/crimson dot; Back face (OFF): matte charcoal disc
+    float isFront = step(0.0, -cosA);
+    float edgeSpec = (1.0 - abs(cosA)) * 0.55;
+    float3 backCol = float3(0.11, 0.12, 0.16) + edgeSpec * float3(0.35, 0.12, 0.18);
+    float3 frontCol = lerp(float3(0.95, 0.22, 0.35), float3(1.00, 0.90, 0.84), saturate(0.55 + 0.45 * val));
+    float3 discCol = lerp(backCol, frontCol, isFront) * (0.82 + 0.18 * (1.0 - local.y));
+    discCol += float3(1.0, 0.55, 0.62) * edgeSpec * 0.45;
+
+    outCol += sockCol * rimMask;
+    outCol = lerp(outCol, discCol, discMask);
+    return float4(srgbToLinear(saturate(outCol)), 1.0);
+}
+
 struct Varying {
     float4 pos:SV_Position;
     float2 pt:TEXCOORD0;
@@ -195,7 +543,7 @@ Varying tri_vs(uint v:SV_VertexID,uint instance:SV_InstanceID) {
     o.id=base+instance;
     Triangle t=triangles[o.id];
     uint tag = t.meta.y & 0xff000000u;
-    if (tag == 0x4c000000u || tag == 0x4d000000u || tag == 0x4e000000u || tag == 0x4f000000u) {
+    if (tag == 0x4c000000u || tag == 0x4d000000u || tag == 0x4e000000u || tag == 0x4f000000u || tag == 0x50000000u) {
         float2 uv = float2(v==1||v==3||v==4, v==2||v==4||v==5);
         o.pt = lerp(t.a, float2(t.b.x, t.c.y), uv);
         o.ink = 0;
@@ -213,7 +561,7 @@ float4 tri_fs(Varying i):SV_Target0 {
         if (any(box != 0) && (any(i.pt < box.xy) || any(i.pt >= box.xy + box.zw))) discard;
     }
     uint tag = t.meta.y & 0xff000000u;
-    if (tag != 0x4c000000u && tag != 0x4d000000u && tag != 0x4e000000u && tag != 0x4f000000u) {
+    if (tag != 0x4c000000u && tag != 0x4d000000u && tag != 0x4e000000u && tag != 0x4f000000u && tag != 0x50000000u) {
         return i.ink;
     }
     float2 size = max(float2(t.b.x, t.c.y) - t.a, float2(1.0, 1.0));
@@ -222,12 +570,16 @@ float4 tri_fs(Varying i):SV_Target0 {
 
     float4 p0 = decode(t.ca);
     float4 p1 = decode(t.cb);
+    float4 p2 = decode(t.cc);
     float time = p0.y * 8.0 + p0.x * 8.0;
     float activity = saturate(p0.z);
     float tabFlash = saturate(p1.x);
     float pointerX = saturate(p1.y);
     float motion = saturate(p1.z);
 
+    if (tag == 0x50000000u) {
+        return dotMatrixDisplay(localPt, size, time, activity, p1.x, p1.y, saturate(p1.z), saturate(p2.x), p2.y, saturate(p2.z));
+    }
     if (tag == 0x4c000000u) {
         float3 col = saturate(landscape(localPt, size, time, activity));
         return float4(srgbToLinear(col), 1.0);

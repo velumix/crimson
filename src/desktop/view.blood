@@ -385,6 +385,21 @@ priv fn on_desktop_msg(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.
         .FocusPrompt => {
             cmds.focus(gui_prompt_field_id(s))
         }
+        .SetDotMode { mode } => {
+            s.dot_mode = mode
+            s.tab_flash = 0.45
+            s.chrome_dirty = true
+        }
+        .CycleDotMode => {
+            s.dot_mode = cycle_dot_mode(s.dot_mode)
+            s.tab_flash = 0.45
+            s.chrome_dirty = true
+        }
+        .SetDotScene { scene } => {
+            s.dot_scene = scene
+            s.tab_flash = 0.35
+            s.chrome_dirty = true
+        }
     }
     move cmds
 }
@@ -663,9 +678,15 @@ priv fn draw_pane_tools(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         draw_landscape(s, mut v)
         v.rect("space", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
         if active_tab_is_agent_gui(s) {
-            if s.win_w >= 860.0 {
+            if s.win_w >= 980.0 {
                 v.text("agent_keys", "Ctrl+K Palette · Ctrl+P @File · Ctrl+B Sidebar · Ctrl+Shift+\\ Split", muted)
             }
+            v.button_styled(
+                "dot_mode_btn",
+                "◉ ${dot_mode_label(s.dot_mode)} · ${dot_scene_label(s.dot_scene)}",
+                tool,
+                DesktopMsg.CycleDotMode,
+            )
         } else {
             if s.win_w >= 900.0 { v.text("chord", "Ctrl+Shift", muted) }
             v.button_styled("find", "F Find", tool, DesktopMsg.PaneTool { tool: .Find })
