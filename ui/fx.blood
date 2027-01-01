@@ -39,6 +39,24 @@ pub fn fx_mix(a: FxRgb, b: FxRgb, permille: u64) -> FxRgb {
     }
 }
 
+/// Unpacks the low 24 bits of a packed sRGB terminal color.
+pub fn fx_unpack(c: ui.tokens.PackedColor) -> FxRgb {
+    let raw = c.raw()
+    FxRgb {
+        r: ((raw >> 16u32) & 0xFFu32).to_u8(),
+        g: ((raw >> 8u32) & 0xFFu32).to_u8(),
+        b: (raw & 0xFFu32).to_u8(),
+    }
+}
+
+/// Subtle accent-tinted row fill for mouse hover. Mixing from the theme's own
+/// card/accent colors keeps the effect visible but readable in every palette.
+pub fn palette_hover_fill(pal: ThemePalette) -> ui.tokens.PackedColor {
+    let base = fx_unpack(pal.card)
+    let accent = fx_unpack(pal.crimson)
+    fx_pack(fx_mix(base, accent, 150u64))
+}
+
 /// Small deterministic integer hash (inputs in this app are small enough not to overflow).
 pub fn fx_hash(n: u64) -> u64 {
     let x = n * 2654435761u64
