@@ -107,6 +107,24 @@ priv fn handle_worker_msg(
             s.notice = "OAuth failed or cancelled."
             .Redraw
         }
+        .CliLoginOpened { cli_id, ok } => {
+            if cli_id == "muse" {
+                if ok {
+                    persist_message(mut s, ChatMessage {
+                        role: .System,
+                        content: "Opened a separate Muse sign-in console. Complete the Meta browser/device code there, then return to Crimson and retry your prompt. If the window did not appear, run `muse login` in any terminal.",
+                    })
+                    s.notice = "Muse sign-in window opened — finish in browser, then retry."
+                } else {
+                    persist_message(mut s, ChatMessage {
+                        role: .System,
+                        content: "Could not open Muse's sign-in console automatically. Run `muse login` in a terminal (Meta browser/device code), or set META_API_KEY before starting Crimson.",
+                    })
+                    s.notice = "Run `muse login` in a terminal to connect Muse."
+                }
+            }
+            .Redraw
+        }
         .StreamDelta { request_id, text } => {
             if request_id != s.active_request_id { return .None }
             s.streaming = true

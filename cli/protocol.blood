@@ -326,6 +326,14 @@ priv fn looks_like_auth_error(msg: str) -> bool {
     low.contains("authentication") || low.contains("api key") || low.contains("unauthorized") || low.contains("401")
 }
 
+/// Turns Muse's terse local credential failure into the exact remediation Crimson supports.
+pub fn muse_missing_credential_remedy(cli_id: str, output: str) -> Option<str> {
+    if cli_id != "muse" { return .None }
+    let low = std.text.ascii_lower_str(output)
+    if !low.contains("missing meta credential") { return .None }
+    .Some("Muse is installed but signed out. Run `muse login` in a terminal to approve the Meta browser/device code, or set META_API_KEY before starting Crimson. Inside Crimson you can also run `/login muse` to open the sign-in console, or `/key <META_API_KEY>` for this session.")
+}
+
 priv fn stream_cli_turn_once(
     spec: CliRunSpec,
     base_env: Vec<ShellEnvVar>,
@@ -448,6 +456,10 @@ priv fn stream_cli_turn_once(
     let code = exit_code
     let text_out = (full_text.to_str() ?? "").trim()
     let err_out = strip_ansi_escapes(err_buf.to_str() ?? "").trim()
+    let combined_out = "${text_out}\n${err_out}"
+    if muse_missing_credential_remedy(cid, combined_out) is .Some(remedy) {
+        return .Err(remedy)
+    }
 
     if code != 0u64 {
         if !text_out.is_empty() && err_out.is_empty() {

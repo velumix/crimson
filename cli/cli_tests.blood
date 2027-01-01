@@ -39,7 +39,31 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
         mode: .Build,
         prompt: "check tests",
     })
-    assert muse_args == .Ok(["muse", "exec", "check tests"])
+    assert muse_args == .Ok(["muse", "exec", "--yolo", "--user-input-auto-resolve", "check tests"])
+
+    let muse_plan_args = build_cli_argv(CliRunSpec {
+        cli_id: "muse",
+        mode: .Plan,
+        prompt: "inspect",
+    })
+    assert muse_plan_args == .Ok(["muse", "exec", "--trust-workspace", "--disable-approval", "--user-input-auto-resolve", "[Crimson PLAN mode: analyze only, do not edit files or run destructive commands]\n\ninspect"])
+
+    let muse_env = cli_env_with_provider_key("muse", "secret", [])
+    assert muse_env.len() == 1
+    assert muse_env[0].key == "META_API_KEY"
+    assert muse_env[0].value == "secret"
+    let existing_env: Vec<ShellEnvVar> = [ShellEnvVar { key: "META_API_KEY", value: "from-shell" }]
+    let kept_env = cli_env_with_provider_key("muse", "crimson-key", existing_env)
+    assert kept_env.len() == 1
+    assert kept_env[0].value == "from-shell"
+    assert cli_env_with_provider_key("opencode", "x", []).is_empty()
+
+    let remedy = match muse_missing_credential_remedy("muse", "missing meta credential in auth.json") {
+        .Some(text) => text,
+        .None => "",
+    }
+    assert remedy.contains("muse login")
+    assert muse_missing_credential_remedy("opencode", "missing meta credential") == .None
 
     let codex_args = build_cli_argv(CliRunSpec {
         cli_id: "chatgpt",
