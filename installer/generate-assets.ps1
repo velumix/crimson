@@ -1,7 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Generates Crimson's bespoke faceted Blood-emblem icons (crimson.ico, crsh.ico, blood-file.ico),
-    Inno Setup modern wizard artwork (wizard-sidebar.bmp, wizard-small.bmp),
+    Generates Crimson's bespoke faceted Blood-emblem icons (crimson.ico, crsh.ico, blood-file.ico)
     and the C RGBA header (native/crimson_logo_data.h) used for the in-window GPU logo and runtime WM_SETICON.
 #>
 [CmdletBinding()]
@@ -288,69 +287,6 @@ Write-MultiResIco -Path (Join-Path $OutDir "blood-file.ico") -Sizes $icoSizes -D
     param($g, $sz)
     Draw-FacetedBloodDrop -g $g -X 0 -Y 0 -BoxSize $sz -WithChevron $false
 }
-
-# Wizard sidebar (328x628) + small icon (110x110)
-function Write-WizardSidebar {
-    param([string]$Path, [int]$W, [int]$H)
-    $bmp = New-Object System.Drawing.Bitmap($W, $H, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-
-    $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-        [System.Drawing.PointF]::new([float]0, [float]0),
-        [System.Drawing.PointF]::new([float]0, [float]$H),
-        [System.Drawing.Color]::FromArgb(255, 20, 14, 20),
-        [System.Drawing.Color]::FromArgb(255, 10, 10, 13)
-    )
-    $g.FillRectangle($bg, 0, 0, $W, $H)
-    $bg.Dispose()
-
-    $ruleBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 220, 31, 58))
-    $ruleW = [int][Math]::Max(2, [Math]::Round($W * 0.018))
-    $g.FillRectangle($ruleBrush, $W - $ruleW, 0, $ruleW, $H)
-    $ruleBrush.Dispose()
-
-    $iconSz = [int][Math]::Round($W * 0.56)
-    $iconBmp = Render-SupersampledBitmap -TargetSize $iconSz -DrawAt { param($ig, $isz) Draw-CrimsonAppIcon -g $ig -sz $isz }
-    $g.DrawImage($iconBmp, [int](($W - $iconSz) / 2), [int]($H * 0.19), $iconSz, $iconSz)
-    $iconBmp.Dispose()
-
-    $sf = New-Object System.Drawing.StringFormat
-    $sf.Alignment = [System.Drawing.StringAlignment]::Center
-    $titleFont = New-Object System.Drawing.Font("Segoe UI", [float]($W * 0.125), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-    $subFont = New-Object System.Drawing.Font("Consolas", [float]($W * 0.068), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-    $whiteBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 248, 248, 250))
-    $mutedBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 160, 156, 168))
-    $redBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 220, 31, 58))
-
-    $g.DrawString("CRIMSON", $titleFont, $whiteBrush, [float]($W / 2.0), [float]($H * 0.55), $sf)
-    $g.DrawString("GPU TERMINAL", $subFont, $mutedBrush, [float]($W / 2.0), [float]($H * 0.64), $sf)
-    $g.DrawString("AI AGENT + CRSH", $subFont, $mutedBrush, [float]($W / 2.0), [float]($H * 0.69), $sf)
-    $g.DrawString("PURE BLOOD", $subFont, $redBrush, [float]($W / 2.0), [float]($H * 0.86), $sf)
-
-    $titleFont.Dispose(); $subFont.Dispose(); $whiteBrush.Dispose(); $mutedBrush.Dispose(); $redBrush.Dispose(); $sf.Dispose()
-    $g.Dispose()
-    $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Bmp)
-    $bmp.Dispose()
-}
-
-function Write-WizardSmall {
-    param([string]$Path, [int]$W, [int]$H)
-    $bmp = New-Object System.Drawing.Bitmap($W, $H, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-    $g.Clear([System.Drawing.Color]::FromArgb(255, 12, 12, 16))
-    $iconBmp = Render-SupersampledBitmap -TargetSize $W -DrawAt { param($ig, $isz) Draw-CrimsonAppIcon -g $ig -sz $isz }
-    $g.DrawImage($iconBmp, 0, 0, $W, $H)
-    $iconBmp.Dispose()
-    $g.Dispose()
-    $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Bmp)
-    $bmp.Dispose()
-}
-
-Write-WizardSidebar -Path (Join-Path $OutDir "wizard-sidebar.bmp") -W 328 -H 628
-Write-WizardSmall -Path (Join-Path $OutDir "wizard-small.bmp") -W 110 -H 110
 
 # Generate native/crimson_logo_data.h (48x48 straight-alpha RGBA for GPU titlebar + runtime WM_SETICON)
 function Format-RgbaCArray {

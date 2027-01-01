@@ -1,13 +1,14 @@
 # Architecture
 
-Crimson `v0.3.1` is written **in Blood** across **86 modular source files** under `src/` (`package.blood` at root, two binary entry points `src/main.blood` & `src/sh_main.blood`, and 10 domain subfolders with dedicated `*_tests.blood` suites — every module kept under ~650 lines), with a small **Win32 C/FFI chrome layer** (`native/win_chrome.c`, stubbed on macOS/Linux), zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Host side effects—GPU windowing, ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—are tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`); the frameless window, tray and console-attachment chrome is the one native C/FFI surface.
+Crimson `v0.3.1` is written **in Blood** across **92 modular source files** under `src/` (`package.blood` at root, three binary entry points `src/main.blood`, `src/sh_main.blood` & `src/setup_main.blood`, and 11 domain subfolders with dedicated `*_tests.blood` suites — every module kept under ~650 lines), with a small **Win32 C/FFI chrome & installer layer** (`native/win_chrome.c`, `native/win_installer.c`, stubbed on macOS/Linux), zero garbage collector, and zero Node/Python/PowerShell runtime dependencies. Host side effects—GPU windowing, ConPTY/PTY, filesystem, networking, TLS, child processes, CSPRNG, clocks, and SQLite—are tracked explicitly through Blood's typed capability/effect system (`needs { ... }` / `provide { ... }`); the frameless window, tray, console-attachment, and Windows Registry/shortcut hooks are the native C/FFI surface.
 
 ## Module Map (Blood source layout)
 
 | Area | Path | Responsibility |
 |---|---|---|
 | Entry & Manifest | `package.blood` | Package manifest (`src: "src"`) declaring explicit capabilities (`Env`, `Fs`, `Net`, `Clock`, `Process`, `Random`, `Scheduler`, `Stdio`), native FFI, and transitive grants |
-| | `src/main.blood`, `src/sh_main.blood` | Main `crimson.main` entry point (structured `scope`/`fork` host wiring) and standalone `crimson.sh.main` (`crsh`) binary entry point |
+| | `src/main.blood`, `src/sh_main.blood`, `src/setup_main.blood` | Binary entry points for `crimson.main`, standalone `crimson.sh.main` (`crsh`), and the Pure-Blood GPU installer `crimson.setup.main` (`crimson-setup.exe`) |
+| Native Installer (`src/setup/`) | `src/setup/sfx.blood`, `engine.blood`, `view.blood`, `win_installer.blood`, `setup_tests.blood` | Pure-Blood Zstd + SHA-256 self-extracting bundle (`CRMSFX01`), GPU Setup & Uninstall wizard, silent CLI mode, and Win32 `HKCU` PATH/shortcut/Registry FFI (`native/win_installer.c`) |
 | App Core (`src/app/`) | `src/app/cli_args.blood`, `cli_commands.blood`, `update.blood` | Unified CLI argument parser & dispatcher (`--desktop`, `--tui`, `-p`, `--mode json/rpc`, `setup`, `cli`, `update`, `task`, `codemode`, `mcp`, `mcp-serve`, `sh`, `auth`) and GitHub Releases self-updater (`CRIMSON_VERSION`) |
 | | `src/app/config.blood`, `session.blood`, `config_tests.blood` | Provider presets, env + `.crimson/config.json` persistence, credential resolution, workspace/Git discovery, and pure-Blood SQLite (`sql.sqlite` / `bsqlite`) session store + Markdown export |
 | Agent & LLM (`src/agent/`) | `src/agent/worker.blood`, `jobs.blood`, `llm.blood`, `llm_request.blood`, `llm_tests.blood` | Background `WorkerJob` loop unifying CLI & HTTP multi-turn Code Mode, ASK approvals, hooks, `/steer` draining, plus OpenAI-compatible & Gemini SSE request builders and parsers |
@@ -54,8 +55,8 @@ Crimson `v0.3.1` is written **in Blood** across **86 modular source files** unde
 
 Every subsystem is verified deterministically with zero live network or terminal required using swappable Blood service layers (`std.sys.MemFs`, `std.sys.Clock.Fixed`, `sql.sqlite.Memory`, `tui.TestApp`):
 - `blood check` -> `ok: check`
-- `blood lint --dead --entry crimson.main --entry crimson.sh.main` -> `ok: 0 lint findings`, `0 dead`
-- `blood test` -> **58 / 58 passed, 0 failed** (some results served from Blood's incremental cache)
+- `blood lint --dead --entry crimson.main --entry crimson.sh.main --entry crimson.setup.main` -> `ok: 0 lint findings`, `0 dead`
+- `blood test` -> **61 / 61 passed, 0 failed** (some results served from Blood's incremental cache)
 
 ### Security notes (current threat model)
 

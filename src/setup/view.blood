@@ -1,0 +1,410 @@
+namespace crimson
+
+@derive(Copy, Eq)
+pub enum SetupPhase {
+    Configure
+    ConfirmUninstall
+    Running
+    Done
+    Failed
+}
+
+pub enum SetupMsg {
+    SetInstallDir { dir: str }
+    TogglePath
+    ToggleStartMenu
+    ToggleDesktopCrimson
+    ToggleDesktopCrsh
+    ToggleContextMenu
+    ToggleBloodIcon
+    StartInstall
+    StartUninstall
+    LaunchCrimson
+    CloseWindow
+}
+
+pub struct SetupGuiState {
+    pub phase: SetupPhase = .Configure
+    pub is_uninstall: bool = false
+    pub opts: SetupOptions = SetupOptions { install_dir: "" }
+    pub source: SetupPayloadSource = .Missing
+    pub progress: f32 = 0.0
+    pub status_line: str = ""
+    pub log_lines: Vec<str> = []
+    pub error_msg: str = ""
+    pub installed_exe: str = ""
+    pub summary_line: str = ""
+    pub logo_img: ui.ImageId = ui.ImageId.none()
+    pub start_requested: bool = false
+    pub launch_requested: bool = false
+    pub should_close: bool = false
+}
+
+priv fn draw_setup_checkbox(
+    mut v: ui.View<SetupMsg>,
+    key: str,
+    label: str,
+    hint: str,
+    checked: bool,
+    c: GuiColors,
+    msg: SetupMsg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(c.surface),
+        hover_bg: .Some(c.surface_hover),
+        border_w: 1.0,
+        border: .Some(if checked { gui_tint(c.border, c.accent, 0.55) } else { c.border_subtle }),
+        radius: 8.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(11.0, 7.0),
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(if checked { c.accent } else { c.input_bg }),
+        border_w: 1.0,
+        border: .Some(if checked { c.accent_hi } else { c.border }),
+        radius: 5.0,
+        corners: .Squircle,
+    })
+    let chk_st = v.style(ui.Style {
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(11.5, ui.FACE_BOLD),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.sized(12.5, if checked { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(msg.clone())
+        v.row("chk", ui.Box {
+            w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: box_st,
+        }) { mut v =>
+            if checked { v.text("tick", "✓", chk_st) }
+        }
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("l", label, lbl_st)
+            if !hint.is_empty() { v.text("h", hint, hint_st) }
+        }
+    }
+}
+
+/// Top-level declarative GPU UI for Crimson's Pure-Blood Windows installer & uninstaller.
+pub fn draw_setup_gui(s: SetupGuiState, mut v: ui.View<SetupMsg>) {
+    let c = gui_colors_from_palette(builtin_theme_palette("crimson"))
+
+    let root_st = v.style(ui.Style { bg: .Some(c.bg) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c.sidebar),
+        pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true },
+    })
+    let brand_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(12.5, ui.FACE_BOLD) })
+    let ver_st = v.style(ui.Style {
+        bg: .Some(c.accent_soft),
+        color: .Some(c.accent_hi),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+        pad: ui.Insets.xy(7.0, 2.0),
+        radius: 5.0,
+        corners: .Squircle,
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c.sidebar),
+        hover_bg: .Some(c.accent),
+        color: .Some(c.text),
+        font: ui.Font.sized(14.5, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(16.0, 9.0),
+    })
+    let horizon_st = v.style(ui.Style { bg: .Some(c.accent) })
+    let h1_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(20.0, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_REGULAR, line_height: 18.5, explicit_face: true },
+    })
+    let sec_lbl_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border_w: 1.0,
+        border: .Some(c.border),
+        color: .Some(c.text),
+        caret_ink: .Some(c.accent_hi),
+        font: ui.Font.sized(12.5, ui.FACE_MONO),
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let pri_btn_st = v.style(ui.Style {
+        bg: .Some(c.accent),
+        hover_bg: .Some(c.accent_hi),
+        pressed_bg: .Some(c.accent_soft),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(13.0, ui.FACE_BOLD),
+        pad: ui.Insets.xy(20.0, 9.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    let sec_btn_st = v.style(ui.Style {
+        bg: .Some(c.surface),
+        hover_bg: .Some(c.surface_hover),
+        border_w: 1.0,
+        border: .Some(c.border),
+        color: .Some(c.text),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(16.0, 9.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    let danger_btn_st = v.style(ui.Style {
+        bg: .Some(c.danger),
+        hover_bg: .Some(c.accent_hi),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(13.0, ui.FACE_BOLD),
+        pad: ui.Insets.xy(20.0, 9.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    let badge_ok_st = v.style(ui.Style {
+        bg: .Some(gui_tint(c.card, c.ok, 0.16)),
+        color: .Some(c.ok),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        pad: ui.Insets.xy(8.0, 3.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let badge_warn_st = v.style(ui.Style {
+        bg: .Some(gui_tint(c.card, c.warn, 0.16)),
+        color: .Some(c.warn),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        pad: ui.Insets.xy(8.0, 3.0),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c.card),
+        border_w: 1.0,
+        border: .Some(c.border),
+        radius: 11.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(14.0),
+    })
+    let foot_st = v.style(ui.Style {
+        bg: .Some(c.sidebar),
+        border_w: 1.0,
+        border: .Some(c.border_subtle),
+        pad: ui.Insets.xy(20.0, 12.0),
+    })
+
+    v.col("setup_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        // Frameless native top bar
+        v.row("setup_bar", ui.Box {
+            w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st,
+        }) { mut v =>
+            v.row("bar_l", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                if !s.logo_img.is_none() {
+                    v.image("logo", ui.Size { w: 20.0, h: 20.0 }, s.logo_img)
+                }
+                v.text("brand", if s.is_uninstall { "CRIMSON UNINSTALL" } else { "CRIMSON SETUP" }, brand_st)
+                v.text("ver", "v${CRIMSON_VERSION}", ver_st)
+            }
+            v.button_styled("btn_close_x", "×", close_st, SetupMsg.CloseWindow)
+        }
+        v.rect("horizon", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: horizon_st })
+
+        // Main Body
+        v.col("setup_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(22.0, 18.0) }) { mut v =>
+            match s.phase {
+                .Configure => {
+                    v.col("hero", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                        v.row("hero_r", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("h1", "Install Crimson v${CRIMSON_VERSION}", h1_st)
+                            match s.source {
+                                .EmbeddedSfx { payload_kb, short_sha } => {
+                                    v.text("src_b", "Zstd bundle · ${payload_kb} KB · sha256:${short_sha}", badge_ok_st)
+                                }
+                                .SiblingDir { .. } => {
+                                    v.text("src_b", "Local build binaries", badge_ok_st)
+                                }
+                                .Missing => {
+                                    v.text("src_b", "No bundle found (pack with --pack)", badge_warn_st)
+                                }
+                            }
+                        }
+                        v.text_box(
+                            "sub",
+                            "Pure-Blood GPU coding agent, Blood Code Mode, and crsh shell. Installs per-user with zero admin UAC prompt.",
+                            .Fill,
+                            .Hug,
+                            sub_st,
+                        )
+                    }
+
+                    v.col("dir_sec", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                        v.text("dir_lbl", "INSTALL LOCATION", sec_lbl_st)
+                        v.field(
+                            "install_dir_field",
+                            "Destination folder...",
+                            s.opts.install_dir,
+                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                            { move dir => SetupMsg.SetInstallDir { dir } },
+                        )
+                    }
+
+                    v.col("opts_sec", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("opts_lbl", "INTEGRATION OPTIONS", sec_lbl_st)
+                        v.scroll("opts_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                            draw_setup_checkbox(mut v, "opt_path", "Add crimson & crsh to user PATH", "Run crimson and crsh from any terminal or Win+R", s.opts.add_to_path, c, .TogglePath)
+                            draw_setup_checkbox(mut v, "opt_sm", "Create Start Menu shortcuts", "Crimson, Crimson Shell (crsh), and Uninstall", s.opts.start_menu, c, .ToggleStartMenu)
+                            draw_setup_checkbox(mut v, "opt_desk", "Create Desktop shortcut for Crimson", "", s.opts.desktop_crimson, c, .ToggleDesktopCrimson)
+                            draw_setup_checkbox(mut v, "opt_crsh", "Create Desktop shortcut for Crimson Shell (crsh)", "", s.opts.desktop_crsh, c, .ToggleDesktopCrsh)
+                            draw_setup_checkbox(mut v, "opt_ctx", "Add \"Open Crimson here\" to Explorer right-click menu", "", s.opts.context_menu, c, .ToggleContextMenu)
+                            draw_setup_checkbox(mut v, "opt_ico", "Register .blood source file icon in Windows Explorer", "", s.opts.blood_file_icon, c, .ToggleBloodIcon)
+                        }
+                    }
+                }
+                .ConfirmUninstall => {
+                    v.text("uh1", "Uninstall Crimson v${CRIMSON_VERSION}?", h1_st)
+                    v.text_box(
+                        "usub",
+                        "This removes Crimson binaries, Start Menu & Desktop shortcuts, user PATH entry, Explorer context menus, and .blood file associations.",
+                        .Fill,
+                        .Hug,
+                        sub_st,
+                    )
+                    v.col("ucard", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                        v.text("ulbl", "TARGET DIRECTORY", sec_lbl_st)
+                        v.text_box("udir", s.opts.install_dir, .Fill, .Hug, v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(12.5, ui.FACE_MONO) }))
+                        v.text_box("unote", "Your workspace .crimson/ project configs and chat databases are left untouched.", .Fill, .Hug, sub_st)
+                    }
+                }
+                .Running => {
+                    v.text("rh1", if s.is_uninstall { "Uninstalling Crimson..." } else { "Installing Crimson v${CRIMSON_VERSION}..." }, h1_st)
+                    let pct = (s.progress * 100.0).to_u64()
+                    let clamped_pct = if pct > 100u64 { 100u64 } else { pct }
+                    v.text("rstat", "${clamped_pct}%  ·  ${s.status_line}", v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+
+                    // Progress bar track + fill
+                    let track_w: f32 = 632.0
+                    let fill_w = track_w * (if s.progress < 0.0 { 0.0 } else if s.progress > 1.0 { 1.0 } else { s.progress })
+                    let track_st = v.style(ui.Style { bg: .Some(c.surface), border_w: 1.0, border: .Some(c.border), radius: 6.0, corners: .Squircle, clip_children: true })
+                    let fill_st = v.style(ui.Style { bg: .Some(c.accent), radius: 6.0, corners: .Squircle })
+                    v.row("pbar_track", ui.Box { w: .Fill, h: .Fixed { pt: 12.0 }, style: track_st }) { mut v =>
+                        if fill_w > 1.0 {
+                            v.rect("pbar_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+                        }
+                    }
+
+                    let log_st = v.style(ui.Style {
+                        bg: .Some(c.code_bg),
+                        border_w: 1.0,
+                        border: .Some(c.border),
+                        radius: 9.0,
+                        corners: .Squircle,
+                        pad: ui.Insets.all(12.0),
+                    })
+                    let line_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+                    v.scroll("rlog", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: log_st }) { mut v =>
+                        for i in 0..s.log_lines.len() {
+                            v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.text_box("ll", s.log_lines[i], .Fill, .Hug, line_st)
+                            }
+                        }
+                    }
+                }
+                .Done => {
+                    let ok_h1 = v.style(ui.Style { color: .Some(c.ok), font: ui.Font.sized(20.0, ui.FACE_BOLD) })
+                    v.text("dh1", if s.is_uninstall { "✓ Crimson Uninstalled" } else { "✓ Crimson v${CRIMSON_VERSION} Installed" }, ok_h1)
+                    v.col("dcard", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                        v.text_box("dsum", s.summary_line, .Fill, .Hug, v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+                        v.text_box("ddir", "Location: ${s.opts.install_dir}", .Fill, .Hug, v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+                        if !s.is_uninstall {
+                            v.text_box(
+                                "dtip",
+                                "Open a new terminal to use `crimson` or `crsh` on PATH, or click Launch Crimson below right now.",
+                                .Fill,
+                                .Hug,
+                                sub_st,
+                            )
+                        }
+                    }
+                }
+                .Failed => {
+                    let err_h1 = v.style(ui.Style { color: .Some(c.danger), font: ui.Font.sized(19.0, ui.FACE_BOLD) })
+                    v.text("eh1", if s.is_uninstall { "Uninstall Failed" } else { "Installation Failed" }, err_h1)
+                    v.col("ecard", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                        v.text_box("emsg", s.error_msg, .Fill, .Hug, v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(12.5, ui.FACE_MONO) }))
+                    }
+                }
+            }
+        }
+
+        // Bottom Action Bar
+        v.row("setup_foot", ui.Box {
+            w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: foot_st,
+        }) { mut v =>
+            v.text("foot_note", "100% Pure-Blood Installer · MIT License", v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+            v.row("foot_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                match s.phase {
+                    .Configure => {
+                        v.button_styled("btn_cancel", "Cancel", sec_btn_st, SetupMsg.CloseWindow)
+                        v.button_styled("btn_install", "Install Crimson", pri_btn_st, SetupMsg.StartInstall)
+                    }
+                    .ConfirmUninstall => {
+                        v.button_styled("btn_cancel", "Cancel", sec_btn_st, SetupMsg.CloseWindow)
+                        v.button_styled("btn_uninstall", "Uninstall Crimson", danger_btn_st, SetupMsg.StartUninstall)
+                    }
+                    .Running => {
+                        v.text("busy", "Working...", v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) }))
+                    }
+                    .Done => {
+                        if !s.is_uninstall && !s.installed_exe.is_empty() {
+                            v.button_styled("btn_launch", "Launch Crimson", pri_btn_st, SetupMsg.LaunchCrimson)
+                        }
+                        v.button_styled("btn_finish", "Close", sec_btn_st, SetupMsg.CloseWindow)
+                    }
+                    .Failed => {
+                        v.button_styled("btn_close_err", "Close", sec_btn_st, SetupMsg.CloseWindow)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn on_setup_msg(mut s: SetupGuiState, move msg: SetupMsg, move cmds: ui.Cmds<SetupMsg>) -> ui.Cmds<SetupMsg> {
+    match move msg {
+        .SetInstallDir { dir } => s.opts.install_dir = dir
+        .TogglePath => s.opts.add_to_path = !s.opts.add_to_path
+        .ToggleStartMenu => s.opts.start_menu = !s.opts.start_menu
+        .ToggleDesktopCrimson => s.opts.desktop_crimson = !s.opts.desktop_crimson
+        .ToggleDesktopCrsh => s.opts.desktop_crsh = !s.opts.desktop_crsh
+        .ToggleContextMenu => s.opts.context_menu = !s.opts.context_menu
+        .ToggleBloodIcon => s.opts.blood_file_icon = !s.opts.blood_file_icon
+        .StartInstall => {
+            if s.phase == .Configure {
+                s.phase = .Running
+                s.progress = 0.05
+                s.status_line = "Starting installation..."
+                s.log_lines = ["Installing Crimson v${CRIMSON_VERSION} -> ${s.opts.install_dir}"]
+                s.start_requested = true
+            }
+        }
+        .StartUninstall => {
+            if s.phase == .ConfirmUninstall {
+                s.phase = .Running
+                s.progress = 0.05
+                s.status_line = "Starting uninstallation..."
+                s.log_lines = ["Uninstalling Crimson from ${s.opts.install_dir}"]
+                s.start_requested = true
+            }
+        }
+        .LaunchCrimson => {
+            s.launch_requested = true
+            s.should_close = true
+        }
+        .CloseWindow => {
+            s.should_close = true
+        }
+    }
+    move cmds
+}

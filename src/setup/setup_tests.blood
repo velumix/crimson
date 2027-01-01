@@ -1,0 +1,149 @@
+namespace crimson
+
+test "sfx Zstd + SHA-256 self-extracting bundle round-trip, tamper detection, and path guards" {
+    // Reject traversal, absolute paths, drive letters, and empty paths
+    assert sfx_validate_rel_path("") is .Err(_)
+    assert sfx_validate_rel_path("../escape.exe") is .Err(_)
+    assert sfx_validate_rel_path("a/../../escape.exe") is .Err(_)
+    assert sfx_validate_rel_path("/etc/passwd") is .Err(_)
+    assert sfx_validate_rel_path("C:\\Windows\\evil.exe") is .Err(_)
+    assert sfx_validate_rel_path("crimson.exe") == .Ok("crimson.exe")
+    assert sfx_validate_rel_path("icons\\crimson.ico") == .Ok("icons/crimson.ico")
+
+    let stub: Vec<u8> = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8, 0x03u8, 0x00u8, 0xAAu8, 0xBBu8]
+    let d1 = std.bytes.of_str("fake-crimson-binary-payload-0000000000000000")
+    let v1: Vec<u8> = []
+    for i in 0..d1.len() { v1.push(d1[i]) }
+    let d2 = std.bytes.of_str("MIT License text")
+    let v2: Vec<u8> = []
+    for i in 0..d2.len() { v2.push(d2[i]) }
+
+    let packed = sfx_append_bundle(stub.view_of(), [
+        SfxEntry { rel_path: "crimson.exe", data: v1 },
+        SfxEntry { rel_path: "LICENSE", data: v2 },
+    ]).ok() ?? []
+    assert packed.len() > stub.len() + 64u64
+
+    let tr_opt = sfx_inspect_trailer(packed.view_of())
+    assert tr_opt is .Some(_)
+    if tr_opt is .Some(tr) {
+        assert tr.payload_offset == stub.len()
+        assert sfx_short_sha256(tr.sha256).len() == 16u64
+    }
+
+    // Round-trip extraction verifies SHA-256 and Zstd decompression
+    let extracted = sfx_extract_bundle(packed.view_of()).ok() ?? []
+    assert extracted.len() == 2u64
+    assert extracted[0].rel_path == "crimson.exe"
+    assert extracted[0].data.len() == d1.len()
+    assert extracted[1].rel_path == "LICENSE"
+    assert extracted[1].data.len() == d2.len()
+
+    // Flipping a single bit inside the compressed payload must fail SHA-256 verification fail-closed
+    packed[stub.len()] = packed[stub.len()] ^ 0x01u8
+    let tampered = sfx_extract_bundle(packed.view_of())
+    assert tampered is .Err(_)
+}
+
+test "pure-blood installer packs, installs, strips lean uninstaller, and uninstalls cleanly in MemFs" {
+    provide { std.sys.MemFs, WinInstaller } {
+        std.sys.Fs.make_dir_all("build/installer/assets")?
+        let stub_bytes = std.bytes.of_str("MZ-SETUP-STUB-HEADER-BYTES-1234567890")
+        std.sys.Fs.write_atomic("build/crimson-setup.exe", stub_bytes)?
+        std.sys.Fs.write_atomic("build/crimson.exe", std.bytes.of_str("CRIMSON-GUI-EXE-DATA-AAAAAA"))?
+        std.sys.Fs.write_atomic("build/crimson-cli.exe", std.bytes.of_str("CRIMSON-CLI-EXE-DATA-BBBBBB"))?
+        std.sys.Fs.write_atomic("build/crsh.exe", std.bytes.of_str("CRSH-SHELL-EXE-DATA-CCCCCC"))?
+        std.sys.Fs.write_atomic("build/installer/assets/crimson.ico", std.bytes.of_str("ICO1"))?
+        std.sys.write_text("build/LICENSE", "MIT")?
+
+        let pack_res = pack_self_extracting_installer(
+            "build/crimson-setup.exe",
+            "build",
+            "dist/Crimson-Setup-test.exe",
+        )
+        assert pack_res is .Ok(_)
+
+        let src_det = detect_setup_payload_source("dist/Crimson-Setup-test.exe")
+        assert src_det is .EmbeddedSfx { .. }
+
+        let opts = SetupOptions {
+            install_dir: "installed/Crimson",
+            apply_os_integration: false,
+        }
+        let steps: u64 = 0u64
+        let rec = run_install_pipeline(opts, "dist/Crimson-Setup-test.exe", { _, _ => steps += 1u64 })
+        assert rec is .Ok(_)
+        assert steps >= 5u64
+        assert std.sys.Fs.exists("installed/Crimson/crimson.exe") ?? false
+        assert std.sys.Fs.exists("installed/Crimson/crimson-cli.exe") ?? false
+        assert std.sys.Fs.exists("installed/Crimson/crsh.exe") ?? false
+        assert std.sys.Fs.exists("installed/Crimson/crimson.ico") ?? false
+        assert std.sys.Fs.exists("installed/Crimson/crimson-uninstall.exe") ?? false
+        assert std.sys.Fs.exists("installed/Crimson/install-manifest.txt") ?? false
+
+        // Verify the installed uninstaller is the lean stub (NOT carrying the appended payload)
+        let uninst_raw = std.sys.Fs.read_regular_bounded("installed/Crimson/crimson-uninstall.exe", 1_000_000u64)?
+        assert uninst_raw.len() == stub_bytes.len()
+        assert sfx_inspect_trailer(uninst_raw.view_of()) is .None
+
+        // Uninstall cleans up all installed binaries & manifest
+        let un_res = run_uninstall_pipeline("installed/Crimson", false, { _, _ => () })
+        assert un_res is .Ok(_)
+        assert !(std.sys.Fs.exists("installed/Crimson/crimson.exe") ?? true)
+        assert !(std.sys.Fs.exists("installed/Crimson/crimson-uninstall.exe") ?? true)
+    }
+}
+
+test "native GPU setup wizard renders all phases and routes toggles and install clicks" {
+    let s = SetupGuiState {
+        opts: SetupOptions { install_dir: "C:\\Users\\dev\\AppData\\Local\\Programs\\Crimson" },
+        source: .EmbeddedSfx { payload_kb: 9420u64, short_sha: "deadbeef01234567" },
+    }
+    let scene = ui.Scene.open<SetupMsg>(4096u64, 680.0, 560.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_setup_gui)
+
+    let root = ui.key("setup_root")
+    let opts_scroll = root.child("setup_body").child("opts_sec").child("opts_scroll")
+    let .Some(path_r) = scene.rect_of(opts_scroll.child("opt_path")) else { assert false; return }
+    assert s.opts.add_to_path
+    scene.input_with(mut s, .Down { x: path_r.x + 12.0, y: path_r.y + 8.0 }, draw_setup_gui, on_setup_msg)
+    scene.input_with(mut s, .Up { x: path_r.x + 12.0, y: path_r.y + 8.0 }, draw_setup_gui, on_setup_msg)
+    assert !s.opts.add_to_path
+
+    let .Some(inst_r) = scene.rect_of(root.child("setup_foot").child("foot_btns").child("btn_install")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: inst_r.x + 12.0, y: inst_r.y + 8.0 }, draw_setup_gui, on_setup_msg)
+    scene.input_with(mut s, .Up { x: inst_r.x + 12.0, y: inst_r.y + 8.0 }, draw_setup_gui, on_setup_msg)
+    assert s.phase == .Running && s.start_requested
+
+    // Render Running, Done (with Launch button), ConfirmUninstall, and Failed phases cleanly
+    s.progress = 0.65
+    s.status_line = "Extracting crimson.exe..."
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_setup_gui)
+
+    s.phase = .Done
+    s.installed_exe = "C:\\Users\\dev\\AppData\\Local\\Programs\\Crimson\\crimson.exe"
+    s.summary_line = "Installed 8 files cleanly."
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_setup_gui)
+    let .Some(launch_r) = scene.rect_of(root.child("setup_foot").child("foot_btns").child("btn_launch")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: launch_r.x + 10.0, y: launch_r.y + 6.0 }, draw_setup_gui, on_setup_msg)
+    scene.input_with(mut s, .Up { x: launch_r.x + 10.0, y: launch_r.y + 6.0 }, draw_setup_gui, on_setup_msg)
+    assert s.launch_requested && s.should_close
+
+    s.should_close = false
+    s.is_uninstall = true
+    s.phase = .ConfirmUninstall
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_setup_gui)
+    assert scene.rect_of(root.child("setup_foot").child("foot_btns").child("btn_uninstall")) is .Some(_)
+
+    s.phase = .Failed
+    s.error_msg = "Disk full"
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_setup_gui)
+    assert scene.rect_of(root.child("setup_foot").child("foot_btns").child("btn_close_err")) is .Some(_)
+}

@@ -34,9 +34,10 @@ blood check
 blood lint
 blood test
 
-# Build Crimson (GPU desktop terminal + AI agent) and standalone crsh shell
+# Build Crimson (GPU desktop GUI + AI agent), standalone crsh shell, and Pure-Blood GPU installer
 blood build --release -o crimson.exe
 blood build crimson.sh.main --release -o crsh.exe
+blood build crimson.setup.main --release -o crimson-setup.exe
 
 .\crimson.exe
 ```
@@ -71,7 +72,7 @@ crsh install-shell                        # Register crsh as Windows Terminal de
 | [OAuth 2.0 & Multi-CLI](docs/oauth.md) | OpenCode/Antigravity/Muse/ChatGPT CLIs, OpenRouter/Google PKCE, custom OIDC & Device Flow, API keys |
 | [Agent Tools & Safety](docs/tools.md) | Code Mode vs 10 classic tools, workspace sandboxing, `BUILD`/`PLAN`, `AUTO`/`ASK`, hooks, `@file` |
 | [TUI & CLI Reference](docs/tui-reference.md) | Desktop shortcuts, TUI keybindings, all slash commands (`/blood`, `/tree`, `/fork`, `/tasks`, `/theme`), config files |
-| [Architecture](docs/architecture.md) | Modular Blood layout (`src/` with 10 domain subfolders, 86 source files), native GPU Agent GUI + PTY terminal split, capability grants, loopback sandbox bridge, structured concurrency, 58/58 headless tests |
+| [Architecture](docs/architecture.md) | Modular Blood layout (`src/` with 11 domain subfolders, 92 source files), native GPU Agent GUI + PTY terminal split, Pure-Blood GPU installer, capability grants, loopback sandbox bridge, 61/61 headless tests |
 
 > **Pre-alpha notice:** Blood is early pre-alpha (`0.x`) and its built-in TLS/crypto libraries are currently unaudited. Crimson is intended for personal/experimental local workflows rather than production-audited security environments.
 

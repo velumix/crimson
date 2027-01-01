@@ -34,9 +34,10 @@ blood check
 blood lint
 blood test
 
-# Build Crimson desktop app + standalone crsh shell
+# Build Crimson desktop GUI + standalone crsh shell + Pure-Blood GPU installer
 blood build --release -o crimson.exe
 blood build crimson.sh.main --release -o crsh.exe
+blood build crimson.setup.main --release -o crimson-setup.exe
 ```
 
 Optional user-local install on Windows (`%USERPROFILE%\.local\bin` on `PATH`):

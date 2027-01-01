@@ -1,0 +1,343 @@
+namespace crimson.setup
+
+/// Progress messages sent from the background installer worker to the GPU Setup UI.
+priv enum SetupWorkerEvent {
+    Progress { frac: f32, line: str }
+    Installed { receipt: crimson.InstallReceipt }
+    Uninstalled { summary: str }
+    Failed { error: str }
+}
+
+priv fn setup_print(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        err => std.sys.Stdio.eprintln("crimson-setup: stdout error: $err")
+    }
+}
+
+priv fn setup_help() -> str {
+    """
+Crimson Setup v${crimson.CRIMSON_VERSION} — 100% Pure-Blood Native GPU Installer
+
+Usage:
+  crimson-setup.exe                                  Launch native GPU install wizard
+  crimson-setup.exe --silent [--dir DIR] [options]   Headless automated install
+  crimson-setup.exe --uninstall [--silent] [--dir D] Uninstall Crimson (GUI or silent)
+  crimson-setup.exe --pack --src DIR --out EXE       Pack Zstd+SHA-256 self-extracting setup EXE
+
+Install options:
+  --dir <path>           Override install directory (default: %LOCALAPPDATA%\\Programs\\Crimson)
+  --no-path              Skip adding install directory to user PATH
+  --no-start-menu        Skip Start Menu shortcuts
+  --no-desktop           Skip Desktop shortcut for Crimson
+  --desktop-crsh         Also create Desktop shortcut for Crimson Shell (crsh)
+  --no-context-menu      Skip Explorer "Open Crimson here" folder context menu
+  --no-blood-icon        Skip .blood file icon registration
+  --no-system-changes    Extract files only (skip PATH/Registry/shortcuts; ideal for CI verification)
+  -v, --version          Print version
+  -h, --help             Print this help
+"""
+}
+
+/// Standalone entry point for Crimson's Pure-Blood GPU Installer (`blood build crimson.setup.main`).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        crimson.WinChrome,
+        crimson.WinInstaller,
+    } {
+        let args = std.os.args()
+        let mode_pack = false
+        let mode_uninstall = false
+        let silent = false
+        let pack_src = "."
+        let pack_out = ""
+        let dir_override = ""
+        let opts = crimson.SetupOptions { install_dir: crimson.default_crimson_install_dir() }
+
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                let _ = crimson.WinChrome.attach_console(0u32)
+                setup_print("${setup_help()}\n")
+                return 0u8
+            } else if a == "-v" || a == "--version" {
+                let _ = crimson.WinChrome.attach_console(0u32)
+                setup_print("crimson-setup ${crimson.CRIMSON_VERSION} (Pure-Blood GPU installer)\n")
+                return 0u8
+            } else if a == "--pack" {
+                mode_pack = true
+            } else if a == "--src" && i + 1 < args.len() {
+                i += 1
+                pack_src = args[i].clone()
+            } else if a == "--out" && i + 1 < args.len() {
+                i += 1
+                pack_out = args[i].clone()
+            } else if a == "--uninstall" {
+                mode_uninstall = true
+            } else if a == "--silent" || a == "/S" || a == "/VERYSILENT" {
+                silent = true
+            } else if a == "--dir" && i + 1 < args.len() {
+                i += 1
+                dir_override = args[i].clone()
+            } else if a == "--no-path" {
+                opts.add_to_path = false
+            } else if a == "--no-start-menu" {
+                opts.start_menu = false
+            } else if a == "--no-desktop" {
+                opts.desktop_crimson = false
+            } else if a == "--desktop-crsh" {
+                opts.desktop_crsh = true
+            } else if a == "--no-context-menu" {
+                opts.context_menu = false
+            } else if a == "--no-blood-icon" {
+                opts.blood_file_icon = false
+            } else if a == "--no-system-changes" {
+                opts.apply_os_integration = false
+            }
+            i += 1
+        }
+
+        let self_exe = std.sys.Process.self_path() ?? "crimson-setup.exe"
+        if !dir_override.is_empty() {
+            opts.install_dir = dir_override.clone()
+        } else if mode_uninstall {
+            let self_dir = crimson.parent_dir_of(self_exe)
+            let flavor = std.path.host_flavor()
+            if std.sys.Fs.exists(std.path.join_in(flavor, self_dir, "install-manifest.txt")) ?? false {
+                opts.install_dir = self_dir
+            }
+        }
+
+        if mode_pack {
+            let _ = crimson.WinChrome.attach_console(0u32)
+            let out_path = if pack_out.is_empty() {
+                "dist\\Crimson-Setup-${crimson.CRIMSON_VERSION}-x64.exe"
+            } else {
+                pack_out
+            }
+            return match crimson.pack_self_extracting_installer(self_exe, pack_src, out_path) {
+                .Ok(msg) => {
+                    setup_print("${msg}\n")
+                    0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("crimson-setup --pack failed: $err")
+                    1u8
+                }
+            }
+        }
+
+        if silent {
+            let _ = crimson.WinChrome.attach_console(0u32)
+            if mode_uninstall {
+                return match crimson.run_uninstall_pipeline(
+                    opts.install_dir,
+                    opts.apply_os_integration,
+                    { _, line => setup_print("  ${line}\n") },
+                ) {
+                    .Ok(msg) => { setup_print("${msg}\n"); 0u8 }
+                    .Err(err) => { std.sys.Stdio.eprintln("Uninstall failed: $err"); 1u8 }
+                }
+            } else {
+                return match crimson.run_install_pipeline(
+                    opts,
+                    self_exe,
+                    { _, line => setup_print("  ${line}\n") },
+                ) {
+                    .Ok(rec) => {
+                        setup_print("Installed Crimson v${crimson.CRIMSON_VERSION} (${rec.files_written} files, ${rec.total_kb} KB) -> ${rec.install_dir}\n")
+                        0u8
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("Install failed: $err")
+                        1u8
+                    }
+                }
+            }
+        }
+
+        run_setup_gui_window(opts, self_exe, mode_uninstall)
+    }
+}
+
+priv fn run_setup_gui_window(
+    opts: crimson.SetupOptions,
+    self_exe: str,
+    mode_uninstall: bool,
+) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    ui.WindowHost,
+    crimson.WinChrome,
+    crimson.WinInstaller,
+} {
+    let init_w: f32 = 680.0
+    let init_h: f32 = 560.0
+    let title = if mode_uninstall { "Uninstall Crimson" } else { "Crimson Setup" }
+    let sh = ui.Window.open(
+        init_w,
+        init_h,
+        title,
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Standard { min_w_pt: 600.0, min_h_pt: 480.0 },
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("crimson-setup: failed to open GPU window (use --silent for headless install)")
+        return 2u8
+    }
+    defer sh.close()
+
+    let logo_dim = crimson.WinChrome.logo_dim().to_u64()
+    let logo_img = if logo_dim > 0u64 {
+        let nbytes = logo_dim * logo_dim * 4u64
+        let buf = std.buf.filled<u8>(nbytes, 0u8)
+        let copied = crimson.WinChrome.copy_logo_rgba(mut std.buf.slice_mut<u8>(mut buf, 0u64, nbytes), 0u32)
+        if copied.to_u64() == nbytes {
+            sh.upload_image(std.buf.slice<u8>(buf, 0u64, nbytes), logo_dim, logo_dim)
+        } else {
+            ui.ImageId.none()
+        }
+    } else {
+        ui.ImageId.none()
+    }
+    defer sh.release_image(logo_img)
+
+    let scene = ui.Scene.open<crimson.SetupMsg>(8192u64, init_w, init_h)
+    defer scene.close()
+
+    let src_info = if mode_uninstall {
+        crimson.SetupPayloadSource.Missing
+    } else {
+        crimson.detect_setup_payload_source(self_exe)
+    }
+    let state = crimson.SetupGuiState {
+        phase: if mode_uninstall { .ConfirmUninstall } else { .Configure },
+        is_uninstall: mode_uninstall,
+        opts: opts.clone(),
+        source: src_info,
+        logo_img,
+    }
+
+    let _ = crimson.WinChrome.init(40.0, 220.0, 56.0, 0u32)
+    crimson.WinChrome.cleanup_tray()
+
+    let job_ch = std.sync.Channel.new<(bool, crimson.SetupOptions)>(4)
+    defer std.sync.Channel.release(job_ch)
+    let ev_ch = std.sync.Channel.new<SetupWorkerEvent>(64)
+    defer std.sync.Channel.release(ev_ch)
+
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    let worker_exe = self_exe.clone()
+    let dirty = true
+
+    scope {
+        let worker = fork {
+            loop {
+                match try job_ch.recv() {
+                    .Ok((is_uninst, job_opts)) => {
+                        if is_uninst {
+                            match crimson.run_uninstall_pipeline(
+                                job_opts.install_dir,
+                                job_opts.apply_os_integration,
+                                { frac, line => let _ = ev_ch.send(.Progress { frac, line: line.clone() }) },
+                            ) {
+                                .Ok(summary) => { let _ = ev_ch.send(.Uninstalled { summary }) }
+                                .Err(error) => { let _ = ev_ch.send(.Failed { error }) }
+                            }
+                        } else {
+                            match crimson.run_install_pipeline(
+                                job_opts,
+                                worker_exe,
+                                { frac, line => let _ = ev_ch.send(.Progress { frac, line: line.clone() }) },
+                            ) {
+                                .Ok(receipt) => { let _ = ev_ch.send(.Installed { receipt }) }
+                                .Err(error) => { let _ = ev_ch.send(.Failed { error }) }
+                            }
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+
+        while !state.should_close && sh.is_open() {
+            let ev_n = sh.poll(12u64, mut std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64))
+            for ei in 0..ev_n {
+                let ev = std.buf.get<ui.engine.HostEvent>(ev_buf, ei)
+                if ev.kind == ui.engine.EV_QUIT {
+                    state.should_close = true
+                    break
+                }
+                let _ = sh.route_event_with(ev, mut scene, mut state, crimson.draw_setup_gui, crimson.on_setup_msg)
+                dirty = true
+            }
+
+            if state.start_requested {
+                state.start_requested = false
+                let _ = job_ch.send((state.is_uninstall, state.opts.clone()))
+                dirty = true
+            }
+
+            while ev_ch.try_recv() is .Ok(wev) {
+                match move wev {
+                    .Progress { frac, line } => {
+                        state.progress = frac
+                        state.status_line = line.clone()
+                        state.log_lines.push(line)
+                    }
+                    .Installed { receipt } => {
+                        state.phase = .Done
+                        state.progress = 1.0
+                        state.installed_exe = receipt.crimson_exe
+                        state.summary_line = "Installed ${receipt.files_written} files (${receipt.total_kb} KB) cleanly."
+                    }
+                    .Uninstalled { summary } => {
+                        state.phase = .Done
+                        state.progress = 1.0
+                        state.summary_line = summary
+                    }
+                    .Failed { error } => {
+                        state.phase = .Failed
+                        state.error_msg = error
+                    }
+                }
+                dirty = true
+            }
+
+            if state.launch_requested {
+                state.launch_requested = false
+                if !state.installed_exe.is_empty() {
+                    let _ = crimson.WinInstaller.launch(
+                        std.bytes.of_str(state.installed_exe),
+                        std.bytes.of_str(""),
+                        std.bytes.of_str(state.opts.install_dir),
+                    )
+                }
+            }
+
+            if state.should_close {
+                crimson.WinChrome.close_window()
+                break
+            }
+
+            if dirty || scene.wants_frame() {
+                dirty = false
+                scene.invalidate()
+                let kind = scene.step_host_with(state, mut sh, crimson.draw_setup_gui)
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+            }
+        }
+
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    0u8
+}

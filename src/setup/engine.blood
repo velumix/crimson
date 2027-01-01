@@ -1,0 +1,451 @@
+namespace crimson
+
+/// User-configurable options for installing Crimson.
+pub struct SetupOptions {
+    pub install_dir: str
+    pub add_to_path: bool = true
+    pub start_menu: bool = true
+    pub desktop_crimson: bool = true
+    pub desktop_crsh: bool = false
+    pub context_menu: bool = true
+    pub blood_file_icon: bool = true
+    pub apply_os_integration: bool = true
+}
+
+/// Where payload binaries/icons will come from during installation.
+@derive(Eq)
+pub enum SetupPayloadSource {
+    EmbeddedSfx { payload_kb: u64, short_sha: str }
+    SiblingDir { dir: str }
+    Missing
+}
+
+/// Summary returned after a successful installation.
+pub struct InstallReceipt {
+    pub install_dir: str
+    pub files_written: u64
+    pub total_kb: u64
+    pub crimson_exe: str
+}
+
+priv fn win_known_dir(kind: u32) -> str needs { WinInstaller } {
+    let buf = std.buf.filled<u8>(1024u64, 0u8)
+    let n = WinInstaller.known_dir(kind, mut std.buf.slice_mut<u8>(mut buf, 0u64, 1024u64)).to_u64()
+    if n == 0u64 || n > 1024u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(std.buf.slice<u8>(buf, 0u64, n))
+    b.to_str() ?? ""
+}
+
+pub fn default_crimson_install_dir() -> str needs { std.sys.Env, WinInstaller } {
+    let flavor = std.path.host_flavor()
+    let local_app = win_known_dir(4u32)
+    if !local_app.is_empty() {
+        return std.path.join_in(flavor, std.path.join_in(flavor, local_app, "Programs"), "Crimson")
+    }
+    let env_la = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if !env_la.is_empty() {
+        return std.path.join_in(flavor, std.path.join_in(flavor, env_la, "Programs"), "Crimson")
+    }
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "."
+    std.path.join_in(flavor, std.path.join_in(flavor, home, ".local"), "crimson")
+}
+
+pub fn parent_dir_of(path: str) -> str {
+    let last_sep: i64 = -1i64
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == 47u8 || ch == 92u8 { last_sep = i.to_i64() }
+    }
+    if last_sep > 0i64 {
+        let v: view str = path[0u64..last_sep.to_u64()]
+        v.to_owned()
+    } else {
+        "."
+    }
+}
+
+priv fn read_file_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let raw = match try std.sys.Fs.read_regular_bounded(path, SFX_MAX_EXE_BYTES) {
+        .Ok(b) => b
+        .Err(e) => return .Err("Failed reading '$path': $e")
+    }
+    let v = raw.view_of()
+    let out: Vec<u8> = []
+    for i in 0..v.len() { out.push(v[i]) }
+    .Ok(out)
+}
+
+priv fn reg_str(subkey: str, name: str, val: str) needs { WinInstaller } {
+    let _ = WinInstaller.reg_set_str(std.bytes.of_str(subkey), std.bytes.of_str(name), std.bytes.of_str(val))
+}
+
+priv fn reg_dword(subkey: str, name: str, val: u32) needs { WinInstaller } {
+    let _ = WinInstaller.reg_set_dword(std.bytes.of_str(subkey), std.bytes.of_str(name), val)
+}
+
+priv fn reg_del(subkey: str) needs { WinInstaller } {
+    let _ = WinInstaller.reg_del_tree(std.bytes.of_str(subkey))
+}
+
+/// Inspects `self_exe` for an appended `CRMSFX01` bundle, falling back to sibling build binaries.
+pub fn detect_setup_payload_source(self_exe: str) -> SetupPayloadSource needs { std.sys.Fs } {
+    if !self_exe.is_empty() {
+        if read_file_bytes(self_exe) is .Ok(exe_bytes) {
+            if sfx_inspect_trailer(exe_bytes.view_of()) is .Some(tr) {
+                let kb = (tr.payload_len + 1023u64) / 1024u64
+                return .EmbeddedSfx { payload_kb: kb, short_sha: sfx_short_sha256(tr.sha256) }
+            }
+        }
+        let dir = parent_dir_of(self_exe)
+        let flavor = std.path.host_flavor()
+        let sib_crimson = std.path.join_in(flavor, dir, "crimson.exe")
+        let sib_crsh = std.path.join_in(flavor, dir, "crsh.exe")
+        if (std.sys.Fs.exists(sib_crimson) ?? false) && (std.sys.Fs.exists(sib_crsh) ?? false) {
+            return .SiblingDir { dir: dir.clone() }
+        }
+    }
+    .Missing
+}
+
+/// Collects payload files from a build directory (`crimson.exe`, `crimson-cli.exe`, `crsh.exe`, icons, docs).
+priv fn collect_local_payload_entries(src_dir: str) -> Result<Vec<SfxEntry>, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let required: Vec<(str, str)> = [
+        ("crimson.exe", "crimson.exe"),
+        ("crimson-cli.exe", "crimson-cli.exe"),
+        ("crsh.exe", "crsh.exe"),
+    ]
+    let optional: Vec<(str, str)> = [
+        ("installer/assets/crimson.ico", "crimson.ico"),
+        ("installer/assets/crsh.ico", "crsh.ico"),
+        ("installer/assets/blood-file.ico", "blood-file.ico"),
+        ("crimson.ico", "crimson.ico"),
+        ("crsh.ico", "crsh.ico"),
+        ("blood-file.ico", "blood-file.ico"),
+        ("LICENSE", "LICENSE"),
+        ("README.md", "README.md"),
+    ]
+
+    let entries: Vec<SfxEntry> = []
+    for i in 0..required.len() {
+        let (src_rel, dst_rel) = required[i]
+        let full = std.path.join_in(flavor, src_dir, src_rel)
+        let data = read_file_bytes(full)?
+        entries.push(SfxEntry { rel_path: dst_rel.clone(), data })
+    }
+    for i in 0..optional.len() {
+        let (src_rel, dst_rel) = optional[i]
+        let already = for e in entries {
+            if e.rel_path == dst_rel { break true }
+        } else {
+            false
+        }
+        if already { continue }
+        let full = std.path.join_in(flavor, src_dir, src_rel)
+        if std.sys.Fs.exists(full) ?? false {
+            if read_file_bytes(full) is .Ok(data) {
+                entries.push(SfxEntry { rel_path: dst_rel.clone(), data })
+            }
+        }
+    }
+    .Ok(entries)
+}
+
+/// Packs `stub_exe` + all payload binaries/icons/docs from `src_dir` into a single-file
+/// Zstd + SHA-256 verified self-extracting `out_exe` (zero Inno Setup required).
+pub fn pack_self_extracting_installer(
+    stub_exe: str,
+    src_dir: str,
+    out_exe: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let stub_all = read_file_bytes(stub_exe)?
+    // Strip any previously appended bundle if re-packing from an already-packed binary
+    let stub_len = match sfx_inspect_trailer(stub_all.view_of()) {
+        .Some(tr) => tr.payload_offset
+        .None => stub_all.len()
+    }
+    let entries = collect_local_payload_entries(src_dir)?
+    let file_count = entries.len()
+    let combined = sfx_append_bundle(stub_all.view_of()[0u64..stub_len], entries)?
+    let out_dir = parent_dir_of(out_exe)
+    if !out_dir.is_empty() && out_dir != "." {
+        let _ = std.sys.Fs.make_dir_all(out_dir) ?? ()
+    }
+    match try std.sys.Fs.write_atomic(out_exe, combined.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => return .Err("Failed writing '$out_exe': $e")
+    }
+    let mb_x10 = (combined.len() * 10u64) / (1024u64 * 1024u64)
+    .Ok("Packed ${file_count} files into '$out_exe' (${mb_x10 / 10u64}.${mb_x10 % 10u64} MB, Zstd + SHA-256 verified)")
+}
+
+priv fn apply_windows_integration(opts: SetupOptions, total_kb: u64) needs { std.sys.Fs, WinInstaller } {
+    let flavor = std.path.host_flavor()
+    let dir = opts.install_dir
+    let crimson_exe = std.path.join_in(flavor, dir, "crimson.exe")
+    let crsh_exe = std.path.join_in(flavor, dir, "crsh.exe")
+    let uninst_exe = std.path.join_in(flavor, dir, "crimson-uninstall.exe")
+    let crimson_ico = std.path.join_in(flavor, dir, "crimson.ico")
+    let crsh_ico = std.path.join_in(flavor, dir, "crsh.ico")
+    let blood_ico = std.path.join_in(flavor, dir, "blood-file.ico")
+    let docs_dir = win_known_dir(3u32)
+
+    if opts.add_to_path {
+        let _ = WinInstaller.add_path(std.bytes.of_str(dir))
+    }
+
+    if opts.start_menu {
+        let sm_root = win_known_dir(2u32)
+        if !sm_root.is_empty() {
+            let grp = std.path.join_in(flavor, sm_root, "Crimson")
+            let _ = std.sys.Fs.make_dir_all(grp) ?? ()
+            let _ = WinInstaller.create_shortcut(
+                std.bytes.of_str(std.path.join_in(flavor, grp, "Crimson.lnk")),
+                std.bytes.of_str(crimson_exe),
+                std.bytes.of_str(""),
+                std.bytes.of_str(docs_dir),
+                std.bytes.of_str(crimson_ico),
+                std.bytes.of_str("Crimson GPU GUI, AI Coding Agent & crsh Shell"),
+            )
+            let _ = WinInstaller.create_shortcut(
+                std.bytes.of_str(std.path.join_in(flavor, grp, "Crimson Shell (crsh).lnk")),
+                std.bytes.of_str(crimson_exe),
+                std.bytes.of_str("--shell-window"),
+                std.bytes.of_str(docs_dir),
+                std.bytes.of_str(crsh_ico),
+                std.bytes.of_str("Crimson Pure-Blood Shell"),
+            )
+            let _ = WinInstaller.create_shortcut(
+                std.bytes.of_str(std.path.join_in(flavor, grp, "Uninstall Crimson.lnk")),
+                std.bytes.of_str(uninst_exe),
+                std.bytes.of_str("--uninstall"),
+                std.bytes.of_str(dir),
+                std.bytes.of_str(crimson_ico),
+                std.bytes.of_str("Uninstall Crimson"),
+            )
+        }
+    }
+
+    let desktop_dir = win_known_dir(1u32)
+    if !desktop_dir.is_empty() {
+        if opts.desktop_crimson {
+            let _ = WinInstaller.create_shortcut(
+                std.bytes.of_str(std.path.join_in(flavor, desktop_dir, "Crimson.lnk")),
+                std.bytes.of_str(crimson_exe),
+                std.bytes.of_str(""),
+                std.bytes.of_str(docs_dir),
+                std.bytes.of_str(crimson_ico),
+                std.bytes.of_str("Crimson GPU GUI & AI Coding Agent"),
+            )
+        }
+        if opts.desktop_crsh {
+            let _ = WinInstaller.create_shortcut(
+                std.bytes.of_str(std.path.join_in(flavor, desktop_dir, "Crimson Shell.lnk")),
+                std.bytes.of_str(crimson_exe),
+                std.bytes.of_str("--shell-window"),
+                std.bytes.of_str(docs_dir),
+                std.bytes.of_str(crsh_ico),
+                std.bytes.of_str("Crimson Pure-Blood Shell"),
+            )
+        }
+    }
+
+    // Add/Remove Programs (Settings -> Installed Apps)
+    let uninst_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Crimson"
+    reg_str(uninst_key, "DisplayName", "Crimson")
+    reg_str(uninst_key, "DisplayVersion", CRIMSON_VERSION)
+    reg_str(uninst_key, "Publisher", "Crimson")
+    reg_str(uninst_key, "DisplayIcon", crimson_ico)
+    reg_str(uninst_key, "InstallLocation", dir)
+    reg_str(uninst_key, "UninstallString", "\"${uninst_exe}\" --uninstall")
+    reg_str(uninst_key, "QuietUninstallString", "\"${uninst_exe}\" --uninstall --silent")
+    reg_str(uninst_key, "URLInfoAbout", "https://velumix.github.io/crimson/")
+    reg_dword(uninst_key, "NoModify", 1u32)
+    reg_dword(uninst_key, "NoRepair", 1u32)
+    reg_dword(uninst_key, "EstimatedSize", total_kb.to_u32())
+
+    // Win+R App Paths
+    let ap_c = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\crimson.exe"
+    reg_str(ap_c, "", crimson_exe)
+    reg_str(ap_c, "Path", dir)
+    let ap_s = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\crsh.exe"
+    reg_str(ap_s, "", crsh_exe)
+    reg_str(ap_s, "Path", dir)
+
+    // Explorer folder context menu ("Open Crimson here")
+    if opts.context_menu {
+        let bg_k = "Software\\Classes\\Directory\\Background\\shell\\OpenCrimsonHere"
+        reg_str(bg_k, "", "Open Crimson here")
+        reg_str(bg_k, "Icon", crimson_ico)
+        reg_str("${bg_k}\\command", "", "\"${crimson_exe}\" --workspace \"%V\"")
+
+        let dir_k = "Software\\Classes\\Directory\\shell\\OpenCrimsonHere"
+        reg_str(dir_k, "", "Open Crimson here")
+        reg_str(dir_k, "Icon", crimson_ico)
+        reg_str("${dir_k}\\command", "", "\"${crimson_exe}\" --workspace \"%1\"")
+    }
+
+    // .blood source file icon registration
+    if opts.blood_file_icon {
+        reg_str("Software\\Classes\\.blood", "", "BloodSourceFile")
+        reg_str("Software\\Classes\\.blood", "PerceivedType", "text")
+        reg_str("Software\\Classes\\.blood", "Content Type", "text/plain")
+        reg_str("Software\\Classes\\BloodSourceFile", "", "Blood Source File")
+        reg_str("Software\\Classes\\BloodSourceFile\\DefaultIcon", "", "\"${blood_ico}\",0")
+    }
+
+    WinInstaller.notify_assoc()
+}
+
+/// Runs the complete Pure-Blood installation pipeline (verify -> extract -> uninstaller -> OS integration).
+pub fn run_install_pipeline(
+    opts: SetupOptions,
+    self_exe: str,
+    on_progress: (f32, str) -> (),
+) -> Result<InstallReceipt, str> needs { std.sys.Fs, WinInstaller } {
+    let dir = opts.install_dir.trim()
+    if dir.is_empty() { return .Err("Install directory cannot be empty") }
+    let flavor = std.path.host_flavor()
+
+    on_progress(0.10, "Inspecting installer bundle...")
+    let self_bytes = read_file_bytes(self_exe)?
+    let stub_len: u64 = self_bytes.len()
+    let entries: Vec<SfxEntry> = match sfx_inspect_trailer(self_bytes.view_of()) {
+        .Some(tr) => {
+            stub_len = tr.payload_offset
+            on_progress(0.22, "Verifying SHA-256 & decompressing Zstd payload...")
+            sfx_extract_bundle(self_bytes.view_of())?
+        }
+        .None => {
+            on_progress(0.22, "Loading sibling binaries from build directory...")
+            collect_local_payload_entries(parent_dir_of(self_exe))?
+        }
+    }
+
+    on_progress(0.35, "Creating install directory ${dir}...")
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => ()
+        .Err(e) => return .Err("Failed creating '$dir': $e")
+    }
+
+    let total_bytes: u64 = 0u64
+    let manifest = std.bytes.Bytes.new()
+    manifest.push_str("version=${CRIMSON_VERSION}\n")
+    manifest.push_str("install_dir=${dir}\n")
+    let n = entries.len()
+    for i in 0..n {
+        let e = entries[i]
+        let frac = 0.38 + (0.40 * (i.to_f32() / (if n > 0u64 { n.to_f32() } else { 1.0 })))
+        on_progress(frac, "Installing ${e.rel_path}...")
+        let dst = std.path.join_in(flavor, dir, e.rel_path)
+        match try std.sys.Fs.write_atomic(dst, e.data.view_of()) {
+            .Ok(_) => ()
+            .Err(err) => return .Err("Failed writing '$dst': $err")
+        }
+        total_bytes += e.data.len()
+        manifest.push_str("file=${e.rel_path}\n")
+    }
+
+    // Write lean stub uninstaller (pre-payload executable bytes only)
+    on_progress(0.82, "Writing native uninstaller...")
+    let uninst_dst = std.path.join_in(flavor, dir, "crimson-uninstall.exe")
+    match try std.sys.Fs.write_atomic(uninst_dst, self_bytes.view_of()[0u64..stub_len]) {
+        .Ok(_) => ()
+        .Err(err) => return .Err("Failed writing uninstaller '$uninst_dst': $err")
+    }
+    total_bytes += stub_len
+    manifest.push_str("file=crimson-uninstall.exe\n")
+    let manifest_path = std.path.join_in(flavor, dir, "install-manifest.txt")
+    match try std.sys.write_text(manifest_path, manifest.to_str() ?? "") {
+        .Ok(_) => ()
+        .Err(err) => return .Err("Failed writing manifest '$manifest_path': $err")
+    }
+
+    let total_kb = (total_bytes + 1023u64) / 1024u64
+    if opts.apply_os_integration && (std.os.target() is .Windows) {
+        on_progress(0.90, "Updating PATH, shortcuts & Explorer integration...")
+        apply_windows_integration(opts, total_kb)
+    }
+
+    on_progress(1.0, "Crimson v${CRIMSON_VERSION} installed cleanly!")
+    .Ok(InstallReceipt {
+        install_dir: dir.clone(),
+        files_written: n + 1u64,
+        total_kb,
+        crimson_exe: std.path.join_in(flavor, dir, "crimson.exe"),
+    })
+}
+
+priv fn try_remove_fs_entry(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Removes Crimson's PATH entry, shortcuts, Registry keys, and installed payload files.
+pub fn run_uninstall_pipeline(
+    install_dir: str,
+    apply_os_integration: bool,
+    on_progress: (f32, str) -> (),
+) -> Result<str, str> needs { std.sys.Fs, WinInstaller } {
+    let dir = install_dir.trim()
+    if dir.is_empty() { return .Err("Install directory cannot be empty") }
+    let flavor = std.path.host_flavor()
+
+    if apply_os_integration && (std.os.target() is .Windows) {
+        on_progress(0.25, "Removing PATH entry and Registry registrations...")
+        let _ = WinInstaller.remove_path(std.bytes.of_str(dir))
+        reg_del("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Crimson")
+        reg_del("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\crimson.exe")
+        reg_del("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\crsh.exe")
+        reg_del("Software\\Classes\\Directory\\Background\\shell\\OpenCrimsonHere")
+        reg_del("Software\\Classes\\Directory\\shell\\OpenCrimsonHere")
+        reg_del("Software\\Classes\\BloodSourceFile")
+        reg_del("Software\\Classes\\.blood")
+        WinInstaller.notify_assoc()
+
+        on_progress(0.50, "Removing Start Menu and Desktop shortcuts...")
+        let sm_root = win_known_dir(2u32)
+        if !sm_root.is_empty() {
+            let grp = std.path.join_in(flavor, sm_root, "Crimson")
+            let _ = try_remove_fs_entry(std.path.join_in(flavor, grp, "Crimson.lnk"))
+            let _ = try_remove_fs_entry(std.path.join_in(flavor, grp, "Crimson Shell (crsh).lnk"))
+            let _ = try_remove_fs_entry(std.path.join_in(flavor, grp, "Uninstall Crimson.lnk"))
+            let _ = try_remove_fs_entry(grp)
+        }
+        let desktop_dir = win_known_dir(1u32)
+        if !desktop_dir.is_empty() {
+            let _ = try_remove_fs_entry(std.path.join_in(flavor, desktop_dir, "Crimson.lnk"))
+            let _ = try_remove_fs_entry(std.path.join_in(flavor, desktop_dir, "Crimson Shell.lnk"))
+        }
+    }
+
+    on_progress(0.78, "Removing installed Crimson files...")
+    let known_files: Vec<str> = [
+        "crimson.exe",
+        "crimson-cli.exe",
+        "crsh.exe",
+        "crimson.ico",
+        "crsh.ico",
+        "blood-file.ico",
+        "LICENSE",
+        "README.md",
+        "install-manifest.txt",
+        "crimson-uninstall.exe",
+    ]
+    let removed: u64 = 0u64
+    for f in known_files {
+        let p = std.path.join_in(flavor, dir, f)
+        if try_remove_fs_entry(p) {
+            removed += 1u64
+        }
+    }
+    let _ = try_remove_fs_entry(dir)
+
+    on_progress(1.0, "Crimson uninstalled (${removed} files removed).")
+    .Ok("Uninstalled Crimson from '$dir' (${removed} files removed).")
+}

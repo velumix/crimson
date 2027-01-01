@@ -1,0 +1,22 @@
+namespace crimson
+
+/// Native Win32 installer primitives (PATH, COM `.lnk` shortcuts, HKCU Registry, launch)
+/// backed by `native/win_installer.c` (stubbed cleanly on macOS/Linux).
+pub shareable extern service WinInstaller {
+    fn known_dir(kind: u32, mut out: [u8]) -> u32 = "crimson_win_inst_known_dir"
+    fn reg_set_str(subkey: [u8], name: [u8], val: [u8]) -> u32 = "crimson_win_inst_reg_set_str"
+    fn reg_set_dword(subkey: [u8], name: [u8], val: u32) -> u32 = "crimson_win_inst_reg_set_dword"
+    fn reg_del_tree(subkey: [u8]) -> u32 = "crimson_win_inst_reg_del_tree"
+    fn notify_assoc() = "crimson_win_inst_notify_assoc"
+    fn add_path(dir: [u8]) -> u32 = "crimson_win_inst_add_path"
+    fn remove_path(dir: [u8]) -> u32 = "crimson_win_inst_remove_path"
+    fn create_shortcut(
+        lnk: [u8],
+        target: [u8],
+        args: [u8],
+        workdir: [u8],
+        icon: [u8],
+        desc: [u8],
+    ) -> u32 = "crimson_win_inst_create_shortcut"
+    fn launch(exe: [u8], args: [u8], workdir: [u8]) -> u32 = "crimson_win_inst_launch"
+}
