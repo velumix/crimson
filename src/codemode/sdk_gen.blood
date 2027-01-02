@@ -249,7 +249,9 @@ pub fn format_sdk_docs(tools: Vec<McpToolDef>, servers: Vec<McpServerConfig>, fi
     let q = filter.trim()
     let out = std.bytes.Bytes.new()
     out.push_str("Crimson Blood Code Mode SDK (namespace codemode, sandboxed caps: [.Net, .Stdio, .Env])\n")
-    out.push_str("Every callable SDK function returns `ToolResp { ok: bool, summary: str, body: str }`.\n\n")
+    out.push_str("Every callable SDK function returns `ToolResp { ok: bool, summary: str, body: str, error_code: str, latency_ms: u64, truncated: bool, http_status: u16 }`.\n")
+    out.push_str("Structured helpers: resp_paths(r) -> Vec<str>, resp_count(r) -> u64, resp_lines(r) -> Vec<str>, resp_is_truncated(r) -> bool, resp_error_detail(r) -> str.\n")
+    out.push_str("Glob/list semantics: fs_glob('*.blood') == fs_glob('**/*.blood') (recursive, includes .crimson & hidden config dirs; skips .git/target/node_modules/.blood/dist/.venv unless named; caps at 200 files with r.truncated=true). fs_list caps at max_entries (default 200) and sets r.truncated=true when truncated.\n\n")
 
     let builtins = codemode_builtin_registry()
     if q.is_empty() {

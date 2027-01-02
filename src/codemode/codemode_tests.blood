@@ -319,3 +319,197 @@ test "codemode registry is single source of truth across sdk source, docs, searc
     assert codemode_rebrand_summary("fs_glob", "glob_files", "glob_files('*.blood') -> 2 files") == "fs_glob('*.blood') -> 2 files"
     assert codemode_rebrand_summary("shell", "run_command", "run_command ok (crsh, 0ms)") == "shell ok (crsh, 0ms)"
 }
+
+test "bridge security audit: bearer token hardening, HTTP method, audit JSONL, error codes, and SDK P0/P1 generation" {
+    // 1. Fail-closed bearer token checks: empty token rejected, duplicate Authorization headers rejected
+    assert !check_http_bearer_token("POST /v1/call HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n", "")
+    assert !check_http_bearer_token("POST /v1/call HTTP/1.1\r\nAuthorization: Bearer secret\r\nAuthorization: Bearer wrong\r\n\r\n", "secret")
+    assert !check_http_bearer_token("POST /v1/call HTTP/1.1\r\nAuthorization: Bearer secret\r\nAuthorization: Bearer secret\r\n\r\n", "secret")
+    assert check_http_bearer_token("POST /v1/call HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n", "secret")
+
+    // 2. HTTP method parser
+    assert parse_bridge_http_method("POST /v1/call HTTP/1.1\r\nHost: 127.0.0.1") == "POST"
+    assert parse_bridge_http_method("GET /v1/call HTTP/1.1\r\nHost: 127.0.0.1") == "GET"
+
+    // 3. Mutating/external tools are strictly audited; read-only tools are not
+    for mut_tool in ["fs_write", "fs_edit", "fs_delete", "shell", "task_create", "task_update", "cli_run", "mcp_call"] {
+        assert codemode_is_audited_mutating_tool(mut_tool)
+    }
+    for ro_tool in ["fs_list", "fs_glob", "fs_read", "fs_search", "git_status", "task_list", "cli_list", "search_tools", "web_fetch"] {
+        assert !codemode_is_audited_mutating_tool(ro_tool)
+    }
+
+    // 4. Structured JSONL audit formatting strips newlines and preserves required fields
+    let line = codemode_format_audit_line(1700000000i64, "fs_write", "src/a.blood\ninjected", "build", true, "", 12u64, "fs_write ok")
+    assert !line.contains("\n")
+    assert line.contains("\"tool\":\"fs_write\"")
+    assert line.contains("\"target\":\"src/a.blood injected\"")
+    assert line.contains("\"mode\":\"build\"")
+    assert line.contains("\"ok\":true")
+    assert line.contains("\"latency_ms\":12")
+
+    // 5. Error code classification
+    assert codemode_classify_error_code("fs_read", ToolOutput { ok: true, summary: "ok", body: "" }).is_empty()
+    assert codemode_classify_error_code("fs_read", ToolOutput { ok: false, summary: "fs_read failed", body: "NotFound" }) == "NOT_FOUND"
+    assert codemode_classify_error_code("fs_write", ToolOutput { ok: false, summary: "fs_write blocked in PLAN", body: "Blocked" }) == "PLAN_MODE_BLOCKED"
+    assert codemode_classify_error_code("task_update", ToolOutput { ok: false, summary: "task_update invalid input", body: "Invalid" }) == "INVALID_INPUT"
+    assert codemode_classify_error_code("bogus", ToolOutput { ok: false, summary: "unknown tool 'bogus'", body: "" }) == "UNKNOWN_TOOL"
+
+    // 6. Generator emits all P0/P1 robustness & structured-result features while preserving sandbox caps
+    let sdk = generate_blood_sdk([])
+    assert sdk.contains("pub error_code: str = \"\"")
+    assert sdk.contains("pub latency_ms: u64 = 0u64")
+    assert sdk.contains("pub truncated: bool = false")
+    assert sdk.contains("pub http_status: u16 = 0u16")
+    assert sdk.contains("cm_decode_chunked_body")
+    assert sdk.contains("BRIDGE_TRUNCATED")
+    assert sdk.contains("BRIDGE_RECV_TIMEOUT")
+    assert sdk.contains("BRIDGE_RECV_TRUNCATED")
+    assert sdk.contains("BRIDGE_CONNECT")
+    assert sdk.contains("BRIDGE_SEND")
+    assert sdk.contains("BRIDGE_PARSE")
+    assert sdk.contains("pub fn resp_lines(")
+    assert sdk.contains("pub fn resp_paths(")
+    assert sdk.contains("pub fn resp_count(")
+    assert sdk.contains("pub fn resp_is_truncated(")
+    assert sdk.contains("pub fn resp_error_detail(")
+    let manifest = codemode_package_manifest()
+    assert manifest.contains("caps: [.Net, .Stdio, .Env]")
+    assert !manifest.contains(".Fs")
+    assert !manifest.contains(".Process")
+    assert !manifest.contains(".Clock")
+}
+
+priv fn test_loopback_http_exchange(port: u16, raw_req: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+    let fd = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 })) {
+        .Ok(f) => f
+        .Err(_) => return ""
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req_b = std.bytes.Bytes.new()
+    req_b.push_str(raw_req)
+    let _ = try std.sys.Net.send(fd, req_b.view_of())
+    let resp_b = std.bytes.Bytes.new()
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut resp_b, 8192u64) {
+            .Ok(0u64) => break
+            .Ok(_) => ()
+            .Err(_) => break
+        }
+    }
+    resp_b.to_str() ?? ""
+}
+
+test "live loopback bridge enforces auth, method, route, structured JSON fields, and mutating audit log" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        let dir = std.r#test.TempDir.with_prefix("crimson_bridge_audit_")?
+        defer try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tempdir cleanup ($path): $kind") }
+        let ws = dir.path()
+        let audit_path = dir.join(".crimson/codemode/audit.log")?
+        std.sys.Fs.make_dir_all(dir.join(".crimson/codemode")?)?
+
+        let token = "test_bridge_token_64chars_0123456789abcdef0123456789abcdef012345"
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release(port_ch)
+        let out_ch = std.sync.Channel.new<BridgeOutcome>(1u64)
+        defer std.sync.Channel.release(out_ch)
+        let done_flag = Shared.new_atomic<u64>(0u64)
+        defer Shared.release_atomic(move done_flag)
+
+        let sh = ShellState.new_sandboxed(ws)
+        scope {
+            let srv = fork {
+                let srv_done = done_flag.share()
+                defer Shared.release_atomic(move srv_done)
+                let worker_shell = sh.clone()
+                serve_codemode_bridge(
+                    port_ch,
+                    token.clone(),
+                    ws.clone(),
+                    audit_path.clone(),
+                    .Build,
+                    "",
+                    .Build,
+                    false,
+                    mut worker_shell,
+                    [],
+                    [],
+                    srv_done,
+                    out_ch,
+                )
+            }
+
+            let port = try {
+                port_ch.recv()?
+            } catch {
+                std.sync.ChannelClosed {} => 0u16
+            }
+            assert port > 0u16
+
+            // 1. Wrong bearer token -> 401 Unauthorized + audit.log entry
+            let r401 = test_loopback_http_exchange(
+                port,
+                "POST /v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            assert r401.starts_with("HTTP/1.1 401 Unauthorized")
+            assert r401.contains("\"error_code\":\"UNAUTHORIZED\"")
+
+            // 2. Non-POST method -> 405 Method Not Allowed
+            let r405 = test_loopback_http_exchange(
+                port,
+                "GET /v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Length: 0\r\n\r\n",
+            )
+            assert r405.starts_with("HTTP/1.1 405 Method Not Allowed")
+            assert r405.contains("\"error_code\":\"METHOD_NOT_ALLOWED\"")
+
+            // 3. Unknown route -> 404 Not Found
+            let r404 = test_loopback_http_exchange(
+                port,
+                "POST /v1/bogus HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            assert r404.starts_with("HTTP/1.1 404 Not Found")
+
+            // 4. Valid mutating call (fs_write) -> 200 OK with latency_ms & audit.log entry
+            let write_body = "{\"tool\":\"fs_write\",\"args_json\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"hello\\\"}\"}"
+            let r200_w = test_loopback_http_exchange(
+                port,
+                "POST /v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${write_body.len()}\r\n\r\n${write_body}",
+            )
+            assert r200_w.starts_with("HTTP/1.1 200 OK")
+            assert r200_w.contains("\"ok\":true")
+            assert r200_w.contains("\"latency_ms\":")
+            assert r200_w.contains("\"truncated\":false")
+
+            // 5. Deliberate failing call (fs_read missing file) -> 200 OK with ok:false + NOT_FOUND
+            let miss_body = "{\"tool\":\"fs_read\",\"args_json\":\"{\\\"path\\\":\\\"does_not_exist.txt\\\"}\"}"
+            let r200_m = test_loopback_http_exchange(
+                port,
+                "POST /v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${miss_body.len()}\r\n\r\n${miss_body}",
+            )
+            assert r200_m.starts_with("HTTP/1.1 200 OK")
+            assert r200_m.contains("\"ok\":false")
+            assert r200_m.contains("\"error_code\":\"NOT_FOUND\"")
+
+            // Shut down bridge cleanly
+            Shared.with(done_flag, { a => a.store(1u64, .SeqCst) })
+            let _ = try out_ch.recv()
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        // Verify audit.log recorded both the 401 auth rejection and the fs_write mutation
+        let audit_txt = std.sys.Fs.read_text(audit_path) ?? ""
+        assert audit_txt.contains("\"tool\":\"bridge_auth\"")
+        assert audit_txt.contains("\"error_code\":\"UNAUTHORIZED\"")
+        assert audit_txt.contains("\"tool\":\"fs_write\"")
+        assert audit_txt.contains("\"target\":\"note.txt\"")
+        assert audit_txt.contains("\"ok\":true")
+    }
+}

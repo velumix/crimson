@@ -218,6 +218,127 @@ pub fn durable_update_task_status_at(
     }
 }
 
+/// Validates a durable task status value, returning the canonical lowercase status or an error.
+pub fn validate_durable_task_status(raw: str) -> Result<str, str> {
+    let clean = std.text.ascii_lower_str(raw.trim())
+    if clean == "pending" || clean == "running" || clean == "done" || clean == "failed" || clean == "blocked" {
+        return .Ok(clean)
+    }
+    .Err("Invalid task status '${raw.trim()}'. Allowed statuses: pending, running, done, failed, blocked.")
+}
+
+/// Validates and normalizes a comma-separated `depends_on` task ID list against existing task IDs.
+/// Rejects empty tokens (`"1,,2"`), non-numeric/zero IDs, duplicates, and references to unknown task IDs.
+pub fn validate_durable_depends_on(raw: str, existing_ids: Vec<i64>) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Ok("")
+    }
+    let seen: Vec<i64> = []
+    let out = std.bytes.Bytes.new()
+    for tok in trimmed.split(",") {
+        let part = tok.trim()
+        if part.is_empty() {
+            return .Err("Invalid depends_on '$raw': contains an empty dependency entry.")
+        }
+        let .Some(parsed) = parse_u64_digits(part) else {
+            return .Err("Invalid depends_on '$raw': '$part' is not a positive integer task ID.")
+        }
+        if parsed == 0u64 {
+            return .Err("Invalid depends_on '$raw': task ID must be >= 1.")
+        }
+        let dep_id = parsed.to_i64()
+        let is_dup = for s in seen {
+            if s == dep_id { break true }
+        } else {
+            false
+        }
+        if is_dup {
+            return .Err("Invalid depends_on '$raw': duplicate task ID #$dep_id.")
+        }
+        let exists = for eid in existing_ids {
+            if eid == dep_id { break true }
+        } else {
+            false
+        }
+        if !exists {
+            return .Err("Invalid depends_on '$raw': prerequisite task #$dep_id does not exist.")
+        }
+        seen.push(dep_id)
+        if !out.is_empty() { out.push_byte(',') }
+        out.push_u64(parsed)
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+/// Validates title and `depends_on` against the current task graph in `db_path`, then creates the task.
+pub fn durable_create_task_validated_at(
+    db_path: str,
+    spec: NewDurableTask,
+    now_s: i64,
+) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let clean_title = spec.title.trim()
+    if clean_title.is_empty() {
+        return .Err("Task title must not be empty.")
+    }
+    let existing = match try durable_list_tasks_at(db_path) {
+        .Ok(ts) => ts
+        .Err(err) => return .Err("Durable DB error: $err")
+    }
+    let ids: Vec<i64> = []
+    for t in existing { ids.push(t.id) }
+    let norm_deps = match validate_durable_depends_on(spec.depends_on, ids) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let clean_spec = NewDurableTask {
+        parent_id: spec.parent_id,
+        title: clean_title,
+        prompt: spec.prompt.clone(),
+        depends_on: norm_deps,
+        assigned_cli: spec.assigned_cli.clone(),
+        max_attempts: spec.max_attempts,
+    }
+    match try durable_create_task_at(db_path, clean_spec, now_s) {
+        .Ok(id) => .Ok(id)
+        .Err(err) => .Err("Durable DB error: $err")
+    }
+}
+
+/// Validates `status` and verifies `task_id` exists in `db_path`, then updates the task without corrupting the graph.
+pub fn durable_update_task_status_validated_at(
+    db_path: str,
+    task_id: i64,
+    status: str,
+    result_summary: str,
+    bump_attempt: bool,
+    now_s: i64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if task_id <= 0i64 {
+        return .Err("Invalid task_id $task_id: must be >= 1.")
+    }
+    let valid_status = match validate_durable_task_status(status) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let existing = match try durable_list_tasks_at(db_path) {
+        .Ok(ts) => ts
+        .Err(err) => return .Err("Durable DB error: $err")
+    }
+    let found = for t in existing {
+        if t.id == task_id { break true }
+    } else {
+        false
+    }
+    if !found {
+        return .Err("Task #$task_id not found in durable task graph.")
+    }
+    match try durable_update_task_status_at(db_path, task_id, valid_status, result_summary, bump_attempt, now_s) {
+        .Ok(_) => .Ok(valid_status)
+        .Err(err) => .Err("Durable DB error: $err")
+    }
+}
+
 /// Opens `db_path` briefly and recovers interrupted `running` tasks after a crash.
 pub fn durable_recover_interrupted_at(db_path: str, now_s: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let driver = durable_busy_retry_schedule().start_at(std.sys.Clock.now())

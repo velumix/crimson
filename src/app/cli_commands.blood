@@ -123,10 +123,16 @@ priv fn run_cli_codemode(cfg: Config, args: Vec<str>) -> u8 needs {
         let code = ""
         let mode = cfg.mode
         let read_stdin = false
+        let script_args: Vec<str> = []
+        let pass_through = false
         let i: u64 = 1
         while i < args.len() {
             let a = args[i]
-            if (a == "-e" || a == "--eval") && i + 1 < args.len() {
+            if pass_through {
+                script_args.push(a.clone())
+            } else if a == "--" {
+                pass_through = true
+            } else if (a == "-e" || a == "--eval") && i + 1 < args.len() {
                 i += 1
                 code = args[i].clone()
             } else if a == "-" || a == "--stdin" {
@@ -135,7 +141,7 @@ priv fn run_cli_codemode(cfg: Config, args: Vec<str>) -> u8 needs {
                 mode = .Plan
             } else if a == "--build" {
                 mode = .Build
-            } else if !a.starts_with("-") && code.is_empty() {
+            } else if !a.starts_with("-") && code.is_empty() && !read_stdin {
                 code = try {
                     std.sys.Fs.read_text(a)?
                 } catch {
@@ -148,6 +154,8 @@ priv fn run_cli_codemode(cfg: Config, args: Vec<str>) -> u8 needs {
                         return 1u8
                     }
                 }
+            } else {
+                script_args.push(a.clone())
             }
             i += 1
         }
@@ -165,7 +173,7 @@ priv fn run_cli_codemode(cfg: Config, args: Vec<str>) -> u8 needs {
             code = in_buf.to_str() ?? ""
         }
         if code.trim().is_empty() {
-            std.sys.Stdio.eprintln("Usage: crimson codemode run [-e \"<blood code>\" | <script.blood> | -] [--plan|--build]")
+            std.sys.Stdio.eprintln("Usage: crimson codemode run [-e \"<blood code>\" | <script.blood> | -] [--plan|--build] [-- <args...>]")
             return 1u8
         }
         let res = run_blood_codemode(
@@ -177,6 +185,8 @@ priv fn run_cli_codemode(cfg: Config, args: Vec<str>) -> u8 needs {
             mut sh,
             code,
             60,
+            "",
+            script_args,
         )
         print_out("${res.body}\n")
         if !res.ok {
@@ -536,14 +546,21 @@ priv fn run_cli_task(cfg: Config, raw_args: Vec<str>) -> u8 needs { std.sys.Host
                 }
                 i += 1
             }
-            let tid = durable_create_task_at(db_path, NewDurableTask {
+            match durable_create_task_validated_at(db_path, NewDurableTask {
                 title: title.clone(),
                 prompt,
                 depends_on: deps,
                 assigned_cli: cli,
-            }, now_s)?
-            print_out("Created durable task #$tid: $title\n")
-            return 0u8
+            }, now_s) {
+                .Ok(tid) => {
+                    print_out("Created durable task #$tid: $title\n")
+                    return 0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("crimson task add: $e")
+                    return 1u8
+                }
+            }
         }
         if sub == "done" || sub == "fail" || sub == "block" {
             if args.len() < 2 {
@@ -553,9 +570,16 @@ priv fn run_cli_task(cfg: Config, raw_args: Vec<str>) -> u8 needs { std.sys.Host
             let tid = (parse_u64_digits(args[1].replace("#", "")) ?? 0u64).to_i64()
             let note = if args.len() >= 3 { args[2].clone() } else { "" }
             let st = if sub == "fail" { "failed" } else if sub == "block" { "blocked" } else { "done" }
-            durable_update_task_status_at(db_path, tid, st, note, false, now_s)?
-            print_out("Updated durable task #$tid -> $st\n")
-            return 0u8
+            match durable_update_task_status_validated_at(db_path, tid, st, note, false, now_s) {
+                .Ok(clean_st) => {
+                    print_out("Updated durable task #$tid -> $clean_st\n")
+                    return 0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("crimson task $sub: $e")
+                    return 1u8
+                }
+            }
         }
         print_out("Usage:\n  crimson task list\n  crimson task ready\n  crimson task add \"<title>\" [--after 1,2] [--cli opencode|antigravity|muse|chatgpt]\n  crimson task done|fail|block <id> [summary]\n")
         0u8

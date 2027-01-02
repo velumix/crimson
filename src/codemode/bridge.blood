@@ -30,16 +30,36 @@ priv fn constant_time_eq_str(a: str, b: str) -> bool {
 }
 
 priv fn check_http_bearer_token(headers_text: str, expected_token: str) -> bool {
+    if expected_token.trim().is_empty() { return false }
     let want = "bearer ${std.text.ascii_lower_str(expected_token)}"
+    let seen = 0u64
+    let matched = false
     for line in headers_text.lines() {
-        let low = std.text.ascii_lower_str(line.trim())
+        let trimmed = line.trim()
+        let low = std.text.ascii_lower_str(trimmed)
         if low.starts_with("authorization:") {
-            let rest: view str = line.trim()[14..]
+            seen += 1u64
+            let rest: view str = trimmed[14..]
             let val = std.text.ascii_lower_str(rest.to_owned().trim())
-            return constant_time_eq_str(val, want)
+            if constant_time_eq_str(val, want) {
+                matched = true
+            } else {
+                return false
+            }
         }
     }
-    false
+    seen == 1u64 && matched
+}
+
+priv fn parse_bridge_http_method(headers_text: str) -> str {
+    let first_line = if (try headers_text.find("\n")) is .Ok(nl) {
+        let fv: view str = headers_text[0..nl]
+        fv.to_owned().trim()
+    } else {
+        headers_text.trim()
+    }
+    let parts = first_line.split(" ")
+    if parts.is_empty() { "" } else { parts[0].clone() }
 }
 
 /// Parses a raw HTTP/1.1 POST request into `(path, headers_text, body_text)`.
@@ -71,10 +91,11 @@ pub fn parse_bridge_http_request(raw: str) -> (str, str, str) {
     (path, hdrs, body)
 }
 
-priv fn read_bridge_http_request(conn: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+priv fn read_bridge_http_request(conn: std.os.Fd) -> (str, bool) needs { std.sys.Net, std.sys.Clock } {
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let deadline = std.sys.Clock.now() + 2_000_000_000u64
     let expected_total: Option<u64> = .None
+    let too_large = false
 
     while std.sys.Clock.now() < deadline {
         let would_block = false
@@ -109,19 +130,30 @@ priv fn read_bridge_http_request(conn: std.os.Fd) -> str needs { std.sys.Net, st
             if (try so_far.find("\r\n\r\n")) is .Ok(pos) {
                 let hv: view str = so_far[0..pos]
                 let cl = parse_http_content_length(hv.to_owned())
+                if cl > 2_000_000u64 {
+                    too_large = true
+                    break
+                }
                 expected_total = .Some(pos + 4u64 + cl)
             } else if (try so_far.find("\n\n")) is .Ok(pos) {
                 let hv: view str = so_far[0..pos]
                 let cl = parse_http_content_length(hv.to_owned())
+                if cl > 2_000_000u64 {
+                    too_large = true
+                    break
+                }
                 expected_total = .Some(pos + 2u64 + cl)
             }
         }
         if expected_total is .Some(tot) {
             if buf.len() >= tot { break }
         }
-        if buf.len() > 2_000_000u64 { break }
+        if buf.len() > 2_000_000u64 {
+            too_large = true
+            break
+        }
     }
-    buf.to_str() ?? ""
+    (buf.to_str() ?? "", too_large)
 }
 
 priv fn send_bridge_json_response(conn: std.os.Fd, status_line: str, json_body: str) -> bool needs { std.sys.Net } {
@@ -140,7 +172,43 @@ priv fn send_bridge_json_response(conn: std.os.Fd, status_line: str, json_body: 
     }
 }
 
-priv fn encode_tool_output_json(out: ToolOutput) -> str {
+/// Classifies a failed `ToolOutput` into a stable machine-readable `error_code`.
+pub fn codemode_classify_error_code(tool: str, out: ToolOutput) -> str {
+    if out.ok { return "" }
+    let s = std.text.ascii_lower_str(out.summary)
+    let b = std.text.ascii_lower_str(out.body)
+    if s.contains("blocked in plan") || b.contains("plan mode") || s.contains("blocked") {
+        return "PLAN_MODE_BLOCKED"
+    }
+    if s.contains("denied") || b.contains("escapes workspace") || b.contains("not allowed") {
+        return "PATH_DENIED"
+    }
+    if s.contains("ambiguous") {
+        return "AMBIGUOUS_EDIT"
+    }
+    if s.contains("not found") || b.contains("notfound") || b.contains("not found") || b.contains("not_found") || b.contains("no such file") || b.contains("cannot find") || b.contains("enoent") || b.contains("os error 2") {
+        return "NOT_FOUND"
+    }
+    if s.contains("invalid") || s.contains("missing") {
+        return "INVALID_INPUT"
+    }
+    if s.contains("unknown tool") {
+        return "UNKNOWN_TOOL"
+    }
+    if b.contains("durable db error") {
+        return "DURABLE_DB_ERROR"
+    }
+    if tool == "shell" || s.contains("exited") {
+        return "EXEC_FAILED"
+    }
+    "TOOL_ERROR"
+}
+
+priv fn codemode_output_truncated(out: ToolOutput) -> bool {
+    out.summary.contains("truncated") || out.body.contains("... [truncated")
+}
+
+priv fn encode_tool_output_json(out: ToolOutput, error_code: str, latency_ms: u64, truncated: bool) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"ok\":")
     b.push_str(if out.ok { "true" } else { "false" })
@@ -148,8 +216,120 @@ priv fn encode_tool_output_json(out: ToolOutput) -> str {
     std.json.push_str(mut b, out.summary)
     b.push_str(",\"body\":")
     std.json.push_str(mut b, out.body)
+    b.push_str(",\"error_code\":")
+    std.json.push_str(mut b, error_code)
+    b.push_str(",\"latency_ms\":")
+    b.push_u64(latency_ms)
+    b.push_str(",\"truncated\":")
+    b.push_str(if truncated { "true" } else { "false" })
     b.push_byte('}')
     b.to_str() ?? "{}"
+}
+
+/// Returns `true` for bridge-exposed tools that can mutate workspace files, execute commands,
+/// delegate external CLIs, or write durable tasks/MCP state.
+pub fn codemode_is_audited_mutating_tool(canonical_tool: str) -> bool {
+    canonical_tool == "fs_write"
+        || canonical_tool == "fs_edit"
+        || canonical_tool == "fs_delete"
+        || canonical_tool == "shell"
+        || canonical_tool == "task_create"
+        || canonical_tool == "task_update"
+        || canonical_tool == "cli_run"
+        || canonical_tool == "mcp_call"
+}
+
+priv fn sanitize_audit_field(raw: str, max_len: u64) -> str {
+    let flat = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+    if flat.len() <= max_len { return flat }
+    let cut = flat.floor_char_boundary(max_len)
+    let hv: view str = flat[0..cut]
+    "${hv}..."
+}
+
+priv struct AuditTargetCtx {
+    tool: str,
+    args_json: str,
+    mcp_srv: str,
+    mcp_tool: str,
+}
+
+priv fn codemode_extract_audit_target(ctx: AuditTargetCtx) -> str {
+    if ctx.tool == "mcp_call" {
+        return sanitize_audit_field("${ctx.mcp_srv}.${ctx.mcp_tool}", 160u64)
+    }
+    let ab = std.bytes.Bytes.new()
+    ab.push_str(ctx.args_json)
+    let ac = std.json.Cursor.new(ab.view_of())
+    if ctx.tool == "fs_write" || ctx.tool == "fs_edit" || ctx.tool == "fs_delete" {
+        return sanitize_audit_field(ac.str_or("path", "") ?? "", 200u64)
+    }
+    if ctx.tool == "shell" {
+        return sanitize_audit_field(ac.str_or("command", "") ?? "", 200u64)
+    }
+    if ctx.tool == "task_create" {
+        let title = ac.str_or("title", "") ?? ""
+        let deps = ac.str_or("depends_on", "") ?? ""
+        return sanitize_audit_field(if deps.is_empty() { title } else { "${title} (depends_on=${deps})" }, 200u64)
+    }
+    if ctx.tool == "task_update" {
+        let tid = ac.u64_or("task_id", 0u64) ?? 0u64
+        let st = ac.str_or("status", "") ?? ""
+        return sanitize_audit_field("#${tid}->${st}", 120u64)
+    }
+    if ctx.tool == "cli_run" {
+        return sanitize_audit_field(ac.str_or("cli", "") ?? "", 80u64)
+    }
+    ""
+}
+
+/// Formats one structured JSONL audit log line for mutating/auth-denied bridge events.
+pub fn codemode_format_audit_line(
+    ts_s: i64,
+    tool: str,
+    target: str,
+    mode_label: str,
+    ok: bool,
+    error_code: str,
+    latency_ms: u64,
+    summary: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ts\":${ts_s},\"tool\":")
+    std.json.push_str(mut b, tool)
+    b.push_str(",\"target\":")
+    std.json.push_str(mut b, sanitize_audit_field(target, 200u64))
+    b.push_str(",\"mode\":")
+    std.json.push_str(mut b, mode_label)
+    b.push_str(",\"ok\":")
+    b.push_str(if ok { "true" } else { "false" })
+    b.push_str(",\"error_code\":")
+    std.json.push_str(mut b, error_code)
+    b.push_str(",\"latency_ms\":")
+    b.push_u64(latency_ms)
+    b.push_str(",\"summary\":")
+    std.json.push_str(mut b, sanitize_audit_field(summary, 200u64))
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn append_codemode_audit_log(audit_path: str, line: str) needs { std.sys.Fs } {
+    if audit_path.is_empty() { return }
+    let prev = std.sys.Fs.read_text(audit_path) ?? ""
+    // Keep audit log bounded (~256 KiB tail) so long-running workspaces never grow unbounded
+    let trimmed_prev = if prev.len() > 262_144u64 {
+        let keep_start = prev.floor_char_boundary(prev.len() - 131_072u64)
+        let tail: view str = prev[keep_start..]
+        tail.to_owned()
+    } else {
+        prev
+    }
+    let next = if trimmed_prev.is_empty() || trimmed_prev.ends_with("\n") {
+        "${trimmed_prev}${line}\n"
+    } else {
+        "${trimmed_prev}\n${line}\n"
+    }
+    let _ = std.sys.write_text(audit_path, next) ?? ()
 }
 
 /// Generates a 256-bit hex bearer token (32 random bytes = 64 hex chars). Returns `.None`
@@ -186,6 +366,7 @@ priv fn serve_codemode_bridge(
     port_ch: std.sync.Channel<u16>,
     token: str,
     workspace: str,
+    audit_path: str,
     mode: AgentMode,
     mcp_actions: str,
     requested_mode: AgentMode,
@@ -258,14 +439,30 @@ priv fn serve_codemode_bridge(
             }
             .Ok(conn) => {
                 defer std.sys.Net.close_quiet(move conn)
-                let raw = read_bridge_http_request(conn)
+                let call_t0 = std.perf.now_ns()
+                let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+                let mode_label = if mode == .Plan { "plan" } else { "build" }
+                let (raw, too_large) = read_bridge_http_request(conn)
+                if too_large {
+                    let line = codemode_format_audit_line(now_s, "bridge_http", "/v1/call", mode_label, false, "PAYLOAD_TOO_LARGE", 0u64, "request exceeded 2MB cap")
+                    append_codemode_audit_log(audit_path, line)
+                    let _ = send_bridge_json_response(conn, "413 Payload Too Large", "{\"ok\":false,\"summary\":\"payload too large\",\"body\":\"Request exceeded 2000000-byte limit.\",\"error_code\":\"PAYLOAD_TOO_LARGE\",\"latency_ms\":0,\"truncated\":true}")
+                    continue
+                }
                 let (path, hdrs, body) = parse_bridge_http_request(raw)
+                let http_method = parse_bridge_http_method(hdrs)
                 if !check_http_bearer_token(hdrs, token) {
-                    let _ = send_bridge_json_response(conn, "401 Unauthorized", "{\"ok\":false,\"summary\":\"unauthorized\",\"body\":\"Invalid Crimson Code Mode bearer token.\"}")
+                    let line = codemode_format_audit_line(now_s, "bridge_auth", "${http_method} ${path}", mode_label, false, "UNAUTHORIZED", 0u64, "invalid bearer token")
+                    append_codemode_audit_log(audit_path, line)
+                    let _ = send_bridge_json_response(conn, "401 Unauthorized", "{\"ok\":false,\"summary\":\"unauthorized\",\"body\":\"Invalid Crimson Code Mode bearer token.\",\"error_code\":\"UNAUTHORIZED\",\"latency_ms\":0,\"truncated\":false}")
+                    continue
+                }
+                if http_method != "POST" {
+                    let _ = send_bridge_json_response(conn, "405 Method Not Allowed", "{\"ok\":false,\"summary\":\"method not allowed\",\"body\":\"Crimson bridge requires HTTP POST.\",\"error_code\":\"METHOD_NOT_ALLOWED\",\"latency_ms\":0,\"truncated\":false}")
                     continue
                 }
                 if path != "/v1/call" {
-                    let _ = send_bridge_json_response(conn, "404 Not Found", "{\"ok\":false,\"summary\":\"not found\",\"body\":\"Unknown bridge route.\"}")
+                    let _ = send_bridge_json_response(conn, "404 Not Found", "{\"ok\":false,\"summary\":\"not found\",\"body\":\"Unknown bridge route.\",\"error_code\":\"NOT_FOUND\",\"latency_ms\":0,\"truncated\":false}")
                     continue
                 }
                 let jb = std.bytes.Bytes.new()
@@ -274,6 +471,8 @@ priv fn serve_codemode_bridge(
                 let raw_tool = cur.str_or("tool", "") ?? ""
                 let args_json = cur.str_or("args_json", "{}") ?? "{}"
                 let tool = codemode_resolve_tool_name(raw_tool) ?? raw_tool.clone()
+                let audit_srv = ""
+                let audit_mtool = ""
 
                 let res = if tool == "mcp_call" {
                     let srv = cur.str_or("server", "") ?? ""
@@ -285,6 +484,8 @@ priv fn serve_codemode_bridge(
                         srv = ac.str_or("server", "") ?? ""
                         mtool = ac.str_or("tool", "") ?? ""
                     }
+                    audit_srv = srv.clone()
+                    audit_mtool = mtool.clone()
                     call_trace.push("mcp:$srv.$mtool")
                     let scoped = !mcp_actions.is_empty() && std.text.ascii_lower_str(srv.trim()) == std.text.ascii_lower_str(mcp_actions.trim())
                     let read_only = if scoped { requested_mode == .Plan } else { mode == .Plan }
@@ -352,49 +553,57 @@ priv fn serve_codemode_bridge(
                 } else if tool == "task_list" || tool == "task_create" || tool == "task_update" {
                     call_trace.push(tool.clone())
                     let db_p = durable_tasks_db_path(workspace)
-                    let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
-                    try {
-                        if tool == "task_list" {
-                            let tasks = durable_list_tasks_at(db_p)?
-                            ToolOutput { ok: true, summary: "task_list -> ${tasks.len()} tasks", body: format_durable_tasks(tasks) }
-                        } else if tool == "task_create" {
-                            if mode == .Plan {
-                                ToolOutput { ok: false, summary: "task_create blocked in PLAN", body: "Blocked in read-only PLAN mode." }
-                            } else {
-                                let ab = std.bytes.Bytes.new()
-                                ab.push_str(args_json)
-                                let ac = std.json.Cursor.new(ab.view_of())
-                                let tid = durable_create_task_at(db_p, NewDurableTask {
-                                    title: ac.str_or("title", "Untitled task") ?? "Untitled task",
-                                    prompt: ac.str_or("prompt", "") ?? "",
-                                    depends_on: ac.str_or("depends_on", "") ?? "",
-                                    assigned_cli: ac.str_or("assigned_cli", "") ?? "",
-                                }, now_s)?
-                                ToolOutput { ok: true, summary: "task_create #$tid", body: "Created durable task #$tid." }
-                            }
+                    if tool == "task_list" {
+                        match try durable_list_tasks_at(db_p) {
+                            .Ok(tasks) => ToolOutput { ok: true, summary: "task_list -> ${tasks.len()} tasks", body: format_durable_tasks(tasks) }
+                            .Err(err) => ToolOutput { ok: false, summary: "task_list error", body: "Durable DB error: $err" }
+                        }
+                    } else if tool == "task_create" {
+                        if mode == .Plan {
+                            ToolOutput { ok: false, summary: "task_create blocked in PLAN", body: "Blocked in read-only PLAN mode." }
                         } else {
-                            if mode == .Plan {
-                                ToolOutput { ok: false, summary: "task_update blocked in PLAN", body: "Blocked in read-only PLAN mode." }
-                            } else {
-                                let ab = std.bytes.Bytes.new()
-                                ab.push_str(args_json)
-                                let ac = std.json.Cursor.new(ab.view_of())
-                                let tid = (ac.u64_or("task_id", 0u64) ?? 0u64).to_i64()
-                                let st = ac.str_or("status", "done") ?? "done"
-                                let sm = ac.str_or("summary", "") ?? ""
-                                durable_update_task_status_at(db_p, tid, st, sm, false, now_s)?
-                                ToolOutput { ok: true, summary: "task_update #$tid -> $st", body: "Updated task #$tid to $st." }
+                            let ab = std.bytes.Bytes.new()
+                            ab.push_str(args_json)
+                            let ac = std.json.Cursor.new(ab.view_of())
+                            match durable_create_task_validated_at(db_p, NewDurableTask {
+                                title: ac.str_or("title", "") ?? "",
+                                prompt: ac.str_or("prompt", "") ?? "",
+                                depends_on: ac.str_or("depends_on", "") ?? "",
+                                assigned_cli: ac.str_or("assigned_cli", "") ?? "",
+                            }, now_s) {
+                                .Ok(tid) => ToolOutput { ok: true, summary: "task_create #$tid", body: "Created durable task #$tid." }
+                                .Err(err) => ToolOutput { ok: false, summary: "task_create invalid input", body: err }
                             }
                         }
-                    } catch {
-                        err => ToolOutput { ok: false, summary: "$tool error", body: "Durable DB error: $err" }
+                    } else {
+                        if mode == .Plan {
+                            ToolOutput { ok: false, summary: "task_update blocked in PLAN", body: "Blocked in read-only PLAN mode." }
+                        } else {
+                            let ab = std.bytes.Bytes.new()
+                            ab.push_str(args_json)
+                            let ac = std.json.Cursor.new(ab.view_of())
+                            let tid = (ac.u64_or("task_id", 0u64) ?? 0u64).to_i64()
+                            let st = ac.str_or("status", "") ?? ""
+                            let sm = ac.str_or("summary", "") ?? ""
+                            match durable_update_task_status_validated_at(db_p, tid, st, sm, false, now_s) {
+                                .Ok(clean_st) => ToolOutput { ok: true, summary: "task_update #$tid -> $clean_st", body: "Updated task #$tid to $clean_st." }
+                                .Err(err) => {
+                                    let sum = if err.contains("not found") {
+                                        "task_update #$tid not found"
+                                    } else {
+                                        "task_update invalid input"
+                                    }
+                                    ToolOutput { ok: false, summary: sum, body: err }
+                                }
+                            }
+                        }
                     }
                 } else if codemode_legacy_exec_name(tool) is .Some(exec_name) {
                     call_trace.push(tool.clone())
                     let out = execute_tool_with_shell(workspace, mode, use_host_shell, mut shell, ToolCall {
                         id: "cm",
                         name: exec_name.clone(),
-                        args_json,
+                        args_json: args_json.clone(),
                     })
                     out.summary = codemode_rebrand_summary(tool, exec_name, out.summary)
                     out
@@ -406,7 +615,20 @@ priv fn serve_codemode_bridge(
                         body: "Unknown Code Mode tool '$raw_tool'. Call search_tools(\"\") or <sdk_docs/> to list callable SDK functions.",
                     }
                 }
-                let _ = send_bridge_json_response(conn, "200 OK", encode_tool_output_json(res))
+                let call_ms = (std.perf.now_ns() - call_t0) / 1_000_000u64
+                let err_code = codemode_classify_error_code(tool, res)
+                let trunc_flag = codemode_output_truncated(res)
+                if codemode_is_audited_mutating_tool(tool) {
+                    let target = codemode_extract_audit_target(AuditTargetCtx {
+                        tool: tool.clone(),
+                        args_json: args_json.clone(),
+                        mcp_srv: audit_srv.clone(),
+                        mcp_tool: audit_mtool.clone(),
+                    })
+                    let audit_line = codemode_format_audit_line(now_s, tool, target, mode_label, res.ok, err_code, call_ms, res.summary)
+                    append_codemode_audit_log(audit_path, audit_line)
+                }
+                let _ = send_bridge_json_response(conn, "200 OK", encode_tool_output_json(res, err_code, call_ms, trunc_flag))
             }
         }
     }
@@ -430,6 +652,7 @@ pub fn run_blood_codemode(
     raw_code: str,
     timeout_sec: u64,
     mcp_actions: str = "",
+    script_args: Vec<str> = [],
 ) -> ToolOutput needs {
     std.sys.Fs,
     std.sys.Process,
@@ -502,6 +725,7 @@ pub fn run_blood_codemode(
     let clamped_s = if cm_opts.timeout_sec == 0 { 60u64 } else if cm_opts.timeout_sec > 180u64 { 180u64 } else { cm_opts.timeout_sec }
     let timeout_ns = clamped_s * 1_000_000_000u64
 
+    let audit_path = std.path.join_in(flavor, cm_dir, "audit.log")
     scope {
         let srv_task = fork {
             let srv_done = done_flag.share()
@@ -511,6 +735,7 @@ pub fn run_blood_codemode(
                 port_ch,
                 token.clone(),
                 workspace.clone(),
+                audit_path.clone(),
                 if mcp_actions.is_empty() { mode } else { AgentMode.Plan },
                 mcp_actions.clone(),
                 mode,
@@ -539,7 +764,14 @@ pub fn run_blood_codemode(
                 ShellEnvVar { key: "CRIMSON_CM_PORT", value: "$port" },
                 ShellEnvVar { key: "CRIMSON_CM_TOKEN", value: token.clone() },
             ]
-            let cmd = build_external_command(runner_sh, extra_env, ["blood", "run", "--dev"], timeout_ns)
+            let run_argv: Vec<str> = ["blood", "run", "--dev"]
+            if !script_args.is_empty() {
+                run_argv.push("--")
+                for sa in script_args {
+                    run_argv.push(sa.clone())
+                }
+            }
+            let cmd = build_external_command(runner_sh, extra_env, run_argv, timeout_ns)
             match try std.sys.Process.run_status(cmd) {
                 .Ok(out) => {
                     exit_code = match out.status {

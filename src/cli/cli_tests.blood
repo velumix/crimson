@@ -216,3 +216,52 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
     assert sse_deltas.len() == 1
     assert sse_st.usage.total_tokens == 120
 }
+
+test "fenced run_blood examples in prose never execute while genuine unfenced blocks do" {
+    let prose_only = """
+To run Blood Code Mode, wrap code in a tag like this:
+
+```blood
+<run_blood>
+let r = fs_delete("should_never_run.txt")
+println(r.summary)
+</run_blood>
+```
+
+Or in XML documentation:
+
+```xml
+<run_blood timeout_sec="10">
+println("also_never_runs")
+</run_blood>
+```
+
+Inline mentions like `<run_blood>` and "<run_blood>" must also stay inert.
+"""
+    let (clean_only, calls_only) = extract_cli_codemode_calls(prose_only)
+    assert calls_only.is_empty()
+    assert clean_only.contains("should_never_run.txt")
+    assert clean_only.contains("also_never_runs")
+
+    // Mixed reply: fenced example is ignored while the real unfenced block IS extracted
+    let mixed = """
+Example (not executed):
+```blood
+<run_blood>
+println("example_only")
+</run_blood>
+```
+
+Now running the real check:
+<run_blood>
+let t = task_list()
+println(t.summary)
+</run_blood>
+"""
+    let (clean_mixed, calls_mixed) = extract_cli_codemode_calls(mixed)
+    assert calls_mixed.len() == 1u64
+    assert calls_mixed[0].name == "run_blood"
+    assert calls_mixed[0].args_json.contains("task_list")
+    assert !calls_mixed[0].args_json.contains("example_only")
+    assert clean_mixed.contains("example_only")
+}

@@ -275,3 +275,135 @@ test "durable sqlite busy retry schedule uses bounded jittered exponential backo
         }
     }
 }
+
+test "durable task validation rejects bad status and depends_on without corrupting graph" {
+    assert validate_durable_task_status("pending") == .Ok("pending")
+    assert validate_durable_task_status("  RUNNING ") == .Ok("running")
+    assert validate_durable_task_status("Done") == .Ok("done")
+    assert validate_durable_task_status("failed") == .Ok("failed")
+    assert validate_durable_task_status("blocked") == .Ok("blocked")
+    assert validate_durable_task_status("") is .Err(_)
+    assert validate_durable_task_status("completed") is .Err(_)
+    assert validate_durable_task_status("bogus") is .Err(_)
+
+    let existing_ids: Vec<i64> = [1i64, 2i64, 5i64]
+    assert validate_durable_depends_on("", existing_ids) == .Ok("")
+    assert validate_durable_depends_on("1", existing_ids) == .Ok("1")
+    assert validate_durable_depends_on(" 1 , 5 ", existing_ids) == .Ok("1,5")
+    assert validate_durable_depends_on("1,,2", existing_ids) is .Err(_)
+    assert validate_durable_depends_on("abc", existing_ids) is .Err(_)
+    assert validate_durable_depends_on("0", existing_ids) is .Err(_)
+    assert validate_durable_depends_on("1,1", existing_ids) is .Err(_)
+    assert validate_durable_depends_on("99", existing_ids) is .Err(_)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crimson_task_val_")?
+        defer try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tempdir cleanup ($path): $kind") }
+        let db_p = dir.join("tasks.db")?
+
+        let r1 = durable_create_task_validated_at(db_p, NewDurableTask { title: "Initial task" }, 100i64)
+        assert r1 is .Ok(_)
+        let t1 = match r1 {
+            .Ok(id) => id
+            .Err(_) => 0i64
+        }
+        assert t1 >= 1i64
+
+        // Bad creates must fail cleanly without inserting junk rows
+        assert durable_create_task_validated_at(db_p, NewDurableTask { title: "   " }, 101i64) is .Err(_)
+        assert durable_create_task_validated_at(db_p, NewDurableTask { title: "Bad dep text", depends_on: "not_a_num" }, 102i64) is .Err(_)
+        assert durable_create_task_validated_at(db_p, NewDurableTask { title: "Missing dep", depends_on: "999" }, 103i64) is .Err(_)
+        assert durable_create_task_validated_at(db_p, NewDurableTask { title: "Dup dep", depends_on: "${t1},${t1}" }, 104i64) is .Err(_)
+
+        // Valid dependency succeeds
+        let r2 = durable_create_task_validated_at(db_p, NewDurableTask { title: "Dependent task", depends_on: " ${t1} " }, 105i64)
+        assert r2 is .Ok(_)
+
+        // Bad updates must fail without corrupting existing tasks
+        assert durable_update_task_status_validated_at(db_p, t1, "bogus_status", "bad", false, 106i64) is .Err(_)
+        assert durable_update_task_status_validated_at(db_p, 999999i64, "done", "ghost", false, 107i64) is .Err(_)
+        assert durable_update_task_status_validated_at(db_p, 0i64, "done", "zero", false, 108i64) is .Err(_)
+
+        // Valid update succeeds and graph remains intact (exactly 2 tasks, t1 updated to done)
+        assert durable_update_task_status_validated_at(db_p, t1, "DONE", "finished", false, 109i64) == .Ok("done")
+        let tasks = durable_list_tasks_at(db_p)?
+        assert tasks.len() == 2u64
+        assert tasks[0].status == "done"
+        assert tasks[1].depends_on == "${t1}"
+    }
+}
+
+test "durable task graph survives parallel concurrent task_create and task_list without Error.Busy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("crimson_task_conc_")?
+        defer try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tempdir cleanup ($path): $kind") }
+        let db_p = dir.join("tasks.db")?
+
+        // Pre-initialize schema once, then hammer the SQLite DB concurrently from 4 parallel workers
+        let _ = durable_list_tasks_at(db_p)?
+
+        let err_ch = std.sync.Channel.new<str>(64u64)
+        defer std.sync.Channel.release(err_ch)
+        scope {
+            let t0 = fork {
+                for step in 0u64..5u64 {
+                    let ts = (1000u64 + step).to_i64()
+                    if durable_create_task_validated_at(db_p.clone(), NewDurableTask { title: "w0-s${step}" }, ts) is .Err(e) {
+                        let _ = err_ch.send("w0 create s${step}: $e")
+                    }
+                    if (try durable_list_tasks_at(db_p.clone())) is .Err(e) {
+                        let _ = err_ch.send("w0 list s${step}: $e")
+                    }
+                }
+            }
+            let t1 = fork {
+                for step in 0u64..5u64 {
+                    let ts = (1100u64 + step).to_i64()
+                    if durable_create_task_validated_at(db_p.clone(), NewDurableTask { title: "w1-s${step}" }, ts) is .Err(e) {
+                        let _ = err_ch.send("w1 create s${step}: $e")
+                    }
+                    if (try durable_list_tasks_at(db_p.clone())) is .Err(e) {
+                        let _ = err_ch.send("w1 list s${step}: $e")
+                    }
+                }
+            }
+            let t2 = fork {
+                for step in 0u64..5u64 {
+                    let ts = (1200u64 + step).to_i64()
+                    if durable_create_task_validated_at(db_p.clone(), NewDurableTask { title: "w2-s${step}" }, ts) is .Err(e) {
+                        let _ = err_ch.send("w2 create s${step}: $e")
+                    }
+                    if (try durable_list_tasks_at(db_p.clone())) is .Err(e) {
+                        let _ = err_ch.send("w2 list s${step}: $e")
+                    }
+                }
+            }
+            let t3 = fork {
+                for step in 0u64..5u64 {
+                    let ts = (1300u64 + step).to_i64()
+                    if durable_create_task_validated_at(db_p.clone(), NewDurableTask { title: "w3-s${step}" }, ts) is .Err(e) {
+                        let _ = err_ch.send("w3 create s${step}: $e")
+                    }
+                    if (try durable_list_tasks_at(db_p.clone())) is .Err(e) {
+                        let _ = err_ch.send("w3 list s${step}: $e")
+                    }
+                }
+            }
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+        }
+        std.sync.Channel.close(err_ch)
+        let errors: Vec<str> = []
+        loop {
+            match try err_ch.recv() {
+                .Ok(msg) => errors.push(msg)
+                .Err(_) => break
+            }
+        }
+        assert errors.is_empty()
+        let final_tasks = durable_list_tasks_at(db_p)?
+        assert final_tasks.len() == 20u64
+    }
+}

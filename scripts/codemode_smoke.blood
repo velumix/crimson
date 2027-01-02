@@ -1,0 +1,146 @@
+// Committed Crimson Blood Code Mode smoke & regression harness (P2).
+// Runs inside the capability sandbox: caps = [.Net, .Stdio, .Env] ONLY.
+//
+// Usage:
+//   crimson codemode run scripts/codemode_smoke.blood -- <FRESH_MARKER>
+//   crimson codemode run scripts/codemode_smoke.blood -- --marker <FRESH_MARKER>
+namespace codemode
+
+priv fn smoke_parse_marker(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].trim()
+        if (a == "--marker" || a == "-m") && i + 1u64 < args.len() {
+            let v = args[i + 1u64].trim()
+            if !v.is_empty() { return .Some(v) }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--marker=") {
+            let v: view str = a[9u64..]
+            let cleaned = v.to_owned().trim()
+            if !cleaned.is_empty() { return .Some(cleaned) }
+            i += 1u64
+            continue
+        }
+        if !a.is_empty() && !a.starts_with("-") {
+            return .Some(a)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn smoke_has_path(paths: Vec<str>, needle: str) -> bool {
+    for p in paths {
+        if p == needle { return true }
+    }
+    false
+}
+
+priv fn smoke_paths_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for p in a {
+        if !smoke_has_path(b, p) { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let marker = match smoke_parse_marker(args) {
+            .Some(m) => m
+            .None => {
+                println("SMOKE_FAIL: missing required marker argument (pass `-- <MARKER>` or `-- --marker <MARKER>`)")
+                return 1u8
+            }
+        }
+
+        let failures: u64 = 0u64
+
+        // 1. task_list: must succeed cleanly over authenticated bridge with HTTP 200 and no Error.Busy
+        let tl = task_list()
+        let tl_count = resp_count(tl)
+        if tl.ok && tl.http_status == 200u16 && tl.error_code.is_empty() {
+            println("CHECK task_list: PASS (count=${tl_count}, http=${tl.http_status}, latency_ms=${tl.latency_ms}, summary=${tl.summary})")
+        } else {
+            println("CHECK task_list: FAIL (ok=${tl.ok}, http=${tl.http_status}, err=${resp_error_detail(tl)})")
+            failures += 1u64
+        }
+
+        // 2. fs_glob parity: "*.blood" == "**/*.blood" (recursive, includes .crimson/codemode)
+        let g1 = fs_glob("*.blood", ".")
+        let g2 = fs_glob("**/*.blood", ".")
+        let p1 = resp_paths(g1)
+        let p2 = resp_paths(g2)
+        let has_pkg = smoke_has_path(p1, ".crimson/codemode/package.blood")
+        let has_sdk = smoke_has_path(p1, ".crimson/codemode/sdk.blood")
+        let same = smoke_paths_equal(p1, p2)
+        if g1.ok && g2.ok && same && has_pkg && has_sdk {
+            println("CHECK fs_glob_parity: PASS (star=${p1.len()}, globstar=${p2.len()}, includes_crimson=true)")
+        } else {
+            println("CHECK fs_glob_parity: FAIL (g1.ok=${g1.ok}, g2.ok=${g2.ok}, star=${p1.len()}, globstar=${p2.len()}, same=${same}, pkg=${has_pkg}, sdk=${has_sdk})")
+            failures += 1u64
+        }
+
+        // 3. cli_list: reports installed backends cleanly
+        let cl = cli_list()
+        let cl_ready = resp_count(cl)
+        let has_all_cli_names = cl.body.contains("opencode")
+            && cl.body.contains("antigravity")
+            && cl.body.contains("muse")
+            && cl.body.contains("chatgpt")
+        if cl.ok && cl_ready >= 1u64 && has_all_cli_names {
+            println("CHECK cli_list: PASS (ready=${cl_ready}, summary=${cl.summary})")
+        } else {
+            println("CHECK cli_list: FAIL (ok=${cl.ok}, ready=${cl_ready}, err=${resp_error_detail(cl)})")
+            failures += 1u64
+        }
+
+        // 4. fs_list: flat listing + max_entries truncation signalling
+        let fl_all = fs_list(".", false, 200u64)
+        let fl_cap = fs_list(".", false, 2u64)
+        let fl_all_paths = resp_paths(fl_all)
+        let fl_cap_paths = resp_paths(fl_cap)
+        let cap_trunc_ok = if fl_all_paths.len() > 2u64 {
+            fl_cap_paths.len() == 2u64 && resp_is_truncated(fl_cap)
+        } else {
+            fl_cap_paths.len() == fl_all_paths.len()
+        }
+        if fl_all.ok && fl_cap.ok && fl_all_paths.len() >= 1u64 && cap_trunc_ok {
+            println("CHECK fs_list: PASS (all=${fl_all_paths.len()}, capped=${fl_cap_paths.len()}, truncated=${resp_is_truncated(fl_cap)})")
+        } else {
+            println("CHECK fs_list: FAIL (all.ok=${fl_all.ok}, cap.ok=${fl_cap.ok}, all=${fl_all_paths.len()}, capped=${fl_cap_paths.len()}, truncated=${resp_is_truncated(fl_cap)})")
+            failures += 1u64
+        }
+
+        // 5. Deliberate failing call: fs_read on missing file must return ok=false with structured error
+        let missing = fs_read("__codemode_smoke_nonexistent_file__.blood")
+        let missing_detail = resp_error_detail(missing)
+        if !missing.ok && missing.http_status == 200u16 && !missing.error_code.is_empty() && !missing_detail.is_empty() {
+            println("CHECK deliberate_fail_fs_read: PASS (ok=false, error_code=${missing.error_code}, detail=${missing_detail})")
+        } else {
+            println("CHECK deliberate_fail_fs_read: FAIL (ok=${missing.ok}, http=${missing.http_status}, error_code=${missing.error_code}, summary=${missing.summary})")
+            failures += 1u64
+        }
+
+        // 6. Task validation guard: invalid status in task_update rejected cleanly without corrupting DB
+        let bad_upd = task_update(999999u64, "invalid_smoke_status", "")
+        if !bad_upd.ok && bad_upd.error_code == "INVALID_INPUT" {
+            println("CHECK task_update_validation: PASS (ok=false, error_code=${bad_upd.error_code}, summary=${bad_upd.summary})")
+        } else {
+            println("CHECK task_update_validation: FAIL (ok=${bad_upd.ok}, error_code=${bad_upd.error_code}, summary=${bad_upd.summary})")
+            failures += 1u64
+        }
+
+        println("SMOKE_MARKER:${marker}")
+        if failures == 0u64 {
+            println("SMOKE_RESULT:PASS (6/6 checks)")
+            0u8
+        } else {
+            println("SMOKE_RESULT:FAIL (${failures} failed)")
+            1u8
+        }
+    }
+}

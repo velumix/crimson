@@ -157,6 +157,8 @@ test "fs_glob finds nested .crimson/codemode blood files and handles ** and path
         assert g2.ok
         assert g2.body.contains(".crimson/codemode/package.blood")
         assert g2.body.contains(".crimson/codemode/sdk.blood")
+        // Parity invariant: "*.blood" and "**/*.blood" yield the exact same file list
+        assert g1.body == g2.body
 
         let g3 = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
             id: "g3",
@@ -166,6 +168,35 @@ test "fs_glob finds nested .crimson/codemode blood files and handles ** and path
         assert g3.ok
         assert g3.body.contains(".crimson/codemode/package.blood")
         assert g3.body.contains(".crimson/codemode/sdk.blood")
+    }
+}
+
+test "fs_list signals max_entries truncation in both summary and body" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sh = ShellState.new_sandboxed(".")
+        std.sys.write_text("a.txt", "1")?
+        std.sys.write_text("b.txt", "2")?
+        std.sys.write_text("c.txt", "3")?
+        std.sys.write_text("d.txt", "4")?
+        std.sys.write_text("e.txt", "5")?
+
+        let capped = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "l1",
+            name: "list_files",
+            args_json: "{\"path\":\".\",\"recursive\":false,\"max_entries\":2}",
+        })
+        assert capped.ok
+        assert capped.summary.contains("truncated at max_entries=2")
+        assert capped.body.contains("... [truncated at max_entries=2]")
+
+        let full = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "l2",
+            name: "list_files",
+            args_json: "{\"path\":\".\",\"recursive\":false,\"max_entries\":20}",
+        })
+        assert full.ok
+        assert !full.summary.contains("truncated")
+        assert !full.body.contains("... [truncated")
     }
 }
 

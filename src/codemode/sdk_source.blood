@@ -24,7 +24,14 @@ pub struct ToolResp {
     pub ok: bool
     pub summary: str
     pub body: str
+    pub error_code: str = ""
+    pub latency_ms: u64 = 0u64
+    pub truncated: bool = false
+    pub http_status: u16 = 0u16
 }
+
+priv const CM_MAX_RESPONSE_BYTES: u64 = 4_000_000u64
+priv const CM_DEFAULT_RECV_TIMEOUT_MS: u64 = 60_000u64
 
 pub fn print(s: str) needs { std.sys.Stdio } {
     if s.is_empty() { return }
@@ -47,47 +54,379 @@ pub fn json_quote(s: str) -> str {
     b.to_str() ?? "\"\""
 }
 
-priv fn cm_parse_u16(s: str) -> u16 {
+priv fn cm_parse_u64(s: str) -> Option<u64> {
     let t = s.trim()
-    let acc: u64 = 0
+    if t.is_empty() { return .None }
+    let acc: u64 = 0u64
     for i in 0..t.len() {
         let ch = t.byte(i)
-        if ch < '0' || ch > '9' { return 0u16 }
+        if ch < '0' || ch > '9' { return .None }
+        if acc > 1_844_674_407_370_955_160u64 { return .None }
         acc = acc * 10u64 + (ch - '0').to_u64()
-        if acc > 65535u64 { return 0u16 }
     }
-    acc.to_u16()
+    .Some(acc)
 }
 
-priv fn cm_find_http_body_start(raw: str) -> Option<u64> {
+priv fn cm_parse_hex_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        let digit: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a').to_u64() + 10u64
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+        acc = (acc << 4u64) | digit
+    }
+    .Some(acc)
+}
+
+priv fn cm_parse_u16(s: str) -> u16 {
+    match cm_parse_u64(s) {
+        .Some(v) => if v <= 65535u64 { v.to_u16() } else { 0u16 }
+        .None => 0u16
+    }
+}
+
+priv fn cm_preview_partial(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes { return raw.clone() }
+    let cut = raw.floor_char_boundary(max_bytes)
+    let head: view str = raw[0..cut]
+    "${head}... [${raw.len()} total bytes]"
+}
+
+priv fn cm_split_http_headers_body(raw: str) -> Option<(str, str)> {
     if (try raw.find("\r\n\r\n")) is .Ok(pos) {
-        return .Some(pos + 4u64)
+        let hv: view str = raw[0..pos]
+        let bv: view str = raw[(pos + 4u64)..]
+        return .Some((hv.to_owned(), bv.to_owned()))
     }
     if (try raw.find("\n\n")) is .Ok(pos) {
-        return .Some(pos + 2u64)
+        let hv: view str = raw[0..pos]
+        let bv: view str = raw[(pos + 2u64)..]
+        return .Some((hv.to_owned(), bv.to_owned()))
     }
     .None
+}
+
+priv fn cm_parse_http_status(headers: str) -> u16 {
+    let first_line = if (try headers.find("\n")) is .Ok(nl) {
+        let fv: view str = headers[0..nl]
+        fv.to_owned().trim()
+    } else {
+        headers.trim()
+    }
+    if !first_line.starts_with("HTTP/") { return 0u16 }
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 { return 0u16 }
+    let code = cm_parse_u16(parts[1])
+    if code >= 100u16 && code <= 599u16 { code } else { 0u16 }
+}
+
+priv fn cm_header_content_length(headers: str) -> Option<u64> {
+    let lines = headers.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("content-length:") {
+            let rv: view str = line[15u64..]
+            return cm_parse_u64(rv.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn cm_header_is_chunked(headers: str) -> bool {
+    let lines = headers.lines()
+    for i in 1..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i].trim())
+        if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cm_decode_chunked_body(raw_body: str) -> Result<str, str> {
+    let src = std.bytes.Bytes.new()
+    src.push_str(raw_body)
+    let d = src.view_of()
+    let n = d.len()
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+
+    loop {
+        if pos >= n {
+            return .Err("incomplete chunked body (missing terminal 0 chunk)")
+        }
+        let nl_opt: Option<u64> = .None
+        let k = pos
+        while k < n {
+            if d[k] == '\n' {
+                nl_opt = .Some(k)
+                break
+            }
+            k += 1u64
+        }
+        let .Some(nl) = nl_opt else {
+            return .Err("incomplete chunk size line")
+        }
+        let line_end = if nl > pos && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let sb = std.bytes.Bytes.new()
+        if line_end > pos { sb.push_bytes(d[pos..line_end]) }
+        let size_line = sb.to_str() ?? ""
+        let hex_only = if (try size_line.find(";")) is .Ok(semi) {
+            let sv: view str = size_line[0..semi]
+            sv.to_owned()
+        } else {
+            size_line
+        }
+        let .Some(chunk_len) = cm_parse_hex_u64(hex_only) else {
+            return .Err("invalid chunk size hex '${hex_only.trim()}'")
+        }
+        pos = nl + 1u64
+        if chunk_len == 0u64 {
+            let rem_b = std.bytes.Bytes.new()
+            if pos < n { rem_b.push_bytes(d[pos..n]) }
+            let rem = rem_b.to_str() ?? ""
+            if rem.starts_with("\r\n") || rem.starts_with("\n") || rem.contains("\r\n\r\n") || rem.contains("\n\n") {
+                return .Ok(out.to_str() ?? "")
+            }
+            return .Err("incomplete chunked trailer")
+        }
+        if pos + chunk_len > n {
+            return .Err("truncated chunk payload (need ${chunk_len} bytes, have ${n - pos})")
+        }
+        if out.len() + chunk_len > CM_MAX_RESPONSE_BYTES {
+            return .Err("chunked payload exceeds ${CM_MAX_RESPONSE_BYTES}-byte cap")
+        }
+        out.push_bytes(d[pos..(pos + chunk_len)])
+        pos += chunk_len
+        if pos + 1u64 < n && d[pos] == '\r' && d[pos + 1u64] == '\n' {
+            pos += 2u64
+        } else if pos < n && d[pos] == '\n' {
+            pos += 1u64
+        } else {
+            return .Err("missing CRLF after chunk payload")
+        }
+    }
+}
+
+priv fn cm_parse_bridge_http_response(raw: str, elapsed_ms: u64) -> ToolResp {
+    if raw.is_empty() {
+        return ToolResp {
+            ok: false,
+            summary: "bridge recv failed (empty response / EOF)",
+            body: "Crimson bridge closed the connection before sending HTTP headers.",
+            error_code: "BRIDGE_RECV",
+            latency_ms: elapsed_ms,
+        }
+    }
+    let .Some((headers, raw_body)) = cm_split_http_headers_body(raw) else {
+        return ToolResp {
+            ok: false,
+            summary: "bridge parse failed (malformed HTTP response)",
+            body: "Missing HTTP header/body separator. Raw prefix:\n${cm_preview_partial(raw, 512u64)}",
+            error_code: "BRIDGE_PARSE",
+            latency_ms: elapsed_ms,
+        }
+    }
+
+    let status = cm_parse_http_status(headers)
+    if status == 0u16 {
+        return ToolResp {
+            ok: false,
+            summary: "bridge parse failed (invalid HTTP status)",
+            body: "Could not parse HTTP status line. Headers:\n${cm_preview_partial(headers, 512u64)}",
+            error_code: "BRIDGE_PARSE",
+            latency_ms: elapsed_ms,
+        }
+    }
+
+    let is_chunked = cm_header_is_chunked(headers)
+    let cl_opt = cm_header_content_length(headers)
+    let payload = if is_chunked {
+        match cm_decode_chunked_body(raw_body) {
+            .Ok(decoded) => decoded
+            .Err(err) => return ToolResp {
+                ok: false,
+                summary: "bridge parse failed (chunked decode: $err)",
+                body: "Failed to decode chunked bridge response ($err). Partial body:\n${cm_preview_partial(raw_body, 512u64)}",
+                error_code: "BRIDGE_PARSE",
+                latency_ms: elapsed_ms,
+                truncated: true,
+                http_status: status,
+            }
+        }
+    } else if cl_opt is .Some(cl) {
+        if cl > CM_MAX_RESPONSE_BYTES {
+            return ToolResp {
+                ok: false,
+                summary: "bridge response truncated (Content-Length $cl > ${CM_MAX_RESPONSE_BYTES})",
+                body: "Bridge declared Content-Length $cl exceeding ${CM_MAX_RESPONSE_BYTES}-byte cap. Partial body:\n${cm_preview_partial(raw_body, 512u64)}",
+                error_code: "BRIDGE_TRUNCATED",
+                latency_ms: elapsed_ms,
+                truncated: true,
+                http_status: status,
+            }
+        }
+        if raw_body.len() < cl {
+            return ToolResp {
+                ok: false,
+                summary: "bridge recv truncated (${raw_body.len()}/${cl} bytes)",
+                body: "Incomplete HTTP response body: received ${raw_body.len()} of ${cl} declared bytes. Partial body:\n${cm_preview_partial(raw_body, 512u64)}",
+                error_code: "BRIDGE_RECV_TRUNCATED",
+                latency_ms: elapsed_ms,
+                truncated: true,
+                http_status: status,
+            }
+        }
+        if raw_body.len() > cl {
+            let cut = raw_body.floor_char_boundary(cl)
+            let bv: view str = raw_body[0..cut]
+            bv.to_owned()
+        } else {
+            raw_body.clone()
+        }
+    } else {
+        raw_body.clone()
+    }
+
+    if status != 200u16 {
+        let trimmed = payload.trim()
+        let err_sum = ""
+        let err_body = trimmed.clone()
+        let err_code = "HTTP_${status}"
+        if trimmed.starts_with("{") {
+            let jbuf = std.bytes.Bytes.new()
+            jbuf.push_str(trimmed)
+            let cur = std.json.Cursor.new(jbuf.view_of())
+            err_sum = cur.str_or("summary", "") ?? ""
+            err_body = cur.str_or("body", trimmed) ?? trimmed
+            let ec = cur.str_or("error_code", "") ?? ""
+            if !ec.is_empty() { err_code = ec }
+        }
+        let sum_text = if err_sum.is_empty() {
+            "bridge HTTP ${status}"
+        } else {
+            "bridge HTTP ${status}: ${err_sum}"
+        }
+        let body_text = if err_body.is_empty() {
+            "Crimson bridge returned HTTP ${status} with an empty body."
+        } else {
+            "HTTP ${status}: ${err_body}"
+        }
+        return ToolResp {
+            ok: false,
+            summary: sum_text,
+            body: body_text,
+            error_code: err_code,
+            latency_ms: elapsed_ms,
+            truncated: false,
+            http_status: status,
+        }
+    }
+
+    let trimmed = payload.trim()
+    if trimmed.is_empty() {
+        return ToolResp {
+            ok: false,
+            summary: "bridge parse failed (empty HTTP 200 body)",
+            body: "Crimson bridge returned HTTP 200 with an empty JSON body.",
+            error_code: "BRIDGE_PARSE",
+            latency_ms: elapsed_ms,
+            http_status: status,
+        }
+    }
+    if !trimmed.starts_with("{") {
+        return ToolResp {
+            ok: false,
+            summary: "bridge parse failed (non-JSON HTTP 200 body)",
+            body: "Expected JSON object from Crimson bridge. Body preview:\n${cm_preview_partial(trimmed, 512u64)}",
+            error_code: "BRIDGE_PARSE",
+            latency_ms: elapsed_ms,
+            http_status: status,
+        }
+    }
+
+    let jbuf = std.bytes.Bytes.new()
+    jbuf.push_str(trimmed)
+    let cur = std.json.Cursor.new(jbuf.view_of())
+    let ok_val = match try cur.field("ok") {
+        .Ok(c) => match try c.as_bool() {
+            .Ok(b) => b
+            .Err(_) => return ToolResp {
+                ok: false,
+                summary: "bridge parse failed (invalid 'ok' field)",
+                body: "Bridge JSON 'ok' field is not a boolean. Body preview:\n${cm_preview_partial(trimmed, 512u64)}",
+                error_code: "BRIDGE_PARSE",
+                latency_ms: elapsed_ms,
+                http_status: status,
+            }
+        }
+        .Err(_) => return ToolResp {
+            ok: false,
+            summary: "bridge parse failed (missing 'ok' field)",
+            body: "Bridge JSON response missing required 'ok' field. Body preview:\n${cm_preview_partial(trimmed, 512u64)}",
+            error_code: "BRIDGE_PARSE",
+            latency_ms: elapsed_ms,
+            http_status: status,
+        }
+    }
+    let summary = cur.str_or("summary", "") ?? ""
+    let body = cur.str_or("body", "") ?? ""
+    let error_code = cur.str_or("error_code", "") ?? ""
+    let srv_latency = cur.u64_or("latency_ms", 0u64) ?? 0u64
+    let truncated = cur.bool_or("truncated", false) ?? false
+    ToolResp {
+        ok: ok_val,
+        summary,
+        body,
+        error_code,
+        latency_ms: if srv_latency > 0u64 { srv_latency } else { elapsed_ms },
+        truncated,
+        http_status: status,
+    }
 }
 
 priv fn cm_bridge_post(body_json: str) -> ToolResp needs { std.sys.Net, std.sys.Env } {
     let port_s = std.sys.Env.var("CRIMSON_CM_PORT") ?? "0"
     let token = std.sys.Env.var("CRIMSON_CM_TOKEN") ?? ""
+    let timeout_ms = match cm_parse_u64(std.sys.Env.var("CRIMSON_CM_RECV_TIMEOUT_MS") ?? "") {
+        .Some(v) => if v < 50u64 { 50u64 } else if v > 300_000u64 { 300_000u64 } else { v }
+        .None => CM_DEFAULT_RECV_TIMEOUT_MS
+    }
     let port = cm_parse_u16(port_s)
     if port == 0u16 {
-        return ToolResp { ok: false, summary: "bridge not configured", body: "Missing CRIMSON_CM_PORT environment variable." }
+        return ToolResp {
+            ok: false,
+            summary: "bridge not configured",
+            body: "Missing CRIMSON_CM_PORT environment variable.",
+            error_code: "BRIDGE_CONFIG",
+        }
     }
 
+    let t0 = std.perf.now_ns()
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
         port,
     }
     let fd = try {
-        std.sys.Net.connect(addr, .None)?
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
     } catch {
         std.sys.IoError { path, kind } => return ToolResp {
             ok: false,
-            summary: "bridge connect failed",
+            summary: "bridge connect failed ($kind)",
             body: "Failed to connect to Crimson Code Mode bridge ($path): $kind",
+            error_code: "BRIDGE_CONNECT",
+            latency_ms: (std.perf.now_ns() - t0) / 1_000_000u64,
         }
     }
     defer std.sys.Net.close_quiet(move fd)
@@ -105,46 +444,234 @@ priv fn cm_bridge_post(body_json: str) -> ToolResp needs { std.sys.Net, std.sys.
     } catch {
         std.sys.IoError { path, kind } => return ToolResp {
             ok: false,
-            summary: "bridge send failed",
+            summary: "bridge send failed ($kind)",
             body: "Failed to send to Crimson bridge ($path): $kind",
+            error_code: "BRIDGE_SEND",
+            latency_ms: (std.perf.now_ns() - t0) / 1_000_000u64,
         }
+    }
+
+    let _nb_ok = match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => true
+        .Err(_) => false
     }
 
     let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
-    loop {
-        let got = try {
-            std.sys.Net.recv_upto(fd, mut resp_buf, 65536u64)?
-        } catch {
-            std.sys.IoError { .. } => 0u64
-        }
-        if got == 0u64 { break }
-        if resp_buf.len() > 4_000_000u64 { break }
-    }
+    let deadline_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let hit_cap = false
+    let timed_out = false
+    let recv_err = ""
+    let hdr_parsed = false
+    let hdr_end: u64 = 0u64
+    let is_chunked = false
+    let cl_opt: Option<u64> = .None
 
-    let raw = resp_buf.to_str() ?? ""
-    let payload = match cm_find_http_body_start(raw) {
-        .Some(off) => {
-            if off <= raw.len() {
-                let tail: view str = raw[off..]
-                tail.to_owned()
-            } else {
-                ""
+    loop {
+        let got_res = try std.sys.Net.recv_upto(fd, mut resp_buf, 65536u64)
+        match got_res {
+            .Ok(got) => {
+                if got == 0u64 { break }
+                if resp_buf.len() > CM_MAX_RESPONSE_BYTES {
+                    hit_cap = true
+                    break
+                }
+                if !hdr_parsed {
+                    let probe = resp_buf.to_str() ?? ""
+                    if (try probe.find("\r\n\r\n")) is .Ok(pos) {
+                        hdr_parsed = true
+                        hdr_end = pos + 4u64
+                        let hv: view str = probe[0..pos]
+                        let hdrs = hv.to_owned()
+                        is_chunked = cm_header_is_chunked(hdrs)
+                        cl_opt = cm_header_content_length(hdrs)
+                    } else if (try probe.find("\n\n")) is .Ok(pos) {
+                        hdr_parsed = true
+                        hdr_end = pos + 2u64
+                        let hv: view str = probe[0..pos]
+                        let hdrs = hv.to_owned()
+                        is_chunked = cm_header_is_chunked(hdrs)
+                        cl_opt = cm_header_content_length(hdrs)
+                    }
+                }
+                if hdr_parsed {
+                    if is_chunked {
+                        let n = resp_buf.len()
+                        if n > hdr_end + 4u64 {
+                            let rv = resp_buf.view_of()
+                            if rv[n - 1u64] == '\n' {
+                                let bb = std.bytes.Bytes.new()
+                                bb.push_bytes(rv[hdr_end..n])
+                                if cm_decode_chunked_body(bb.to_str() ?? "") is .Ok(_) {
+                                    break
+                                }
+                            }
+                        }
+                    } else if cl_opt is .Some(cl) {
+                        if cl > CM_MAX_RESPONSE_BYTES {
+                            hit_cap = true
+                            break
+                        }
+                        if resp_buf.len() >= hdr_end + cl {
+                            break
+                        }
+                    }
+                }
+            }
+            .Err(std.sys.IoError { path, kind }) => {
+                if kind is std.sys.IoKind.WouldBlock || kind is std.sys.IoKind.TimedOut {
+                    if std.perf.now_ns() >= deadline_ns {
+                        timed_out = true
+                        break
+                    }
+                } else {
+                    recv_err = "Bridge socket recv failed ($path): $kind"
+                    break
+                }
             }
         }
-        .None => raw
+        if std.perf.now_ns() >= deadline_ns {
+            timed_out = true
+            break
+        }
     }
 
-    if payload.trim().is_empty() {
-        return ToolResp { ok: false, summary: "empty bridge response", body: "Crimson bridge returned an empty HTTP body." }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    let raw = resp_buf.to_str() ?? ""
+    let partial_status = match cm_split_http_headers_body(raw) {
+        .Some((h, _)) => cm_parse_http_status(h)
+        .None => 0u16
     }
 
-    let jbuf = std.bytes.Bytes.new()
-    jbuf.push_str(payload)
-    let cur = std.json.Cursor.new(jbuf.view_of())
-    let ok = cur.bool_or("ok", false) ?? false
-    let summary = cur.str_or("summary", "") ?? ""
-    let body = cur.str_or("body", payload) ?? payload
-    ToolResp { ok, summary, body }
+    if hit_cap {
+        return ToolResp {
+            ok: false,
+            summary: "bridge response truncated (>${CM_MAX_RESPONSE_BYTES} bytes)",
+            body: "Bridge response exceeded ${CM_MAX_RESPONSE_BYTES}-byte safety limit (received ${resp_buf.len()} bytes). Partial prefix:\n${cm_preview_partial(raw, 512u64)}",
+            error_code: "BRIDGE_TRUNCATED",
+            latency_ms: elapsed_ms,
+            truncated: true,
+            http_status: partial_status,
+        }
+    }
+
+    if timed_out {
+        return ToolResp {
+            ok: false,
+            summary: "bridge recv timeout (${timeout_ms}ms)",
+            body: "Timed out after ${timeout_ms}ms waiting for Crimson bridge response (${resp_buf.len()} bytes received). Partial response:\n${cm_preview_partial(raw, 512u64)}",
+            error_code: "BRIDGE_RECV_TIMEOUT",
+            latency_ms: elapsed_ms,
+            truncated: resp_buf.len() > 0u64,
+            http_status: partial_status,
+        }
+    }
+
+    if !recv_err.is_empty() {
+        return ToolResp {
+            ok: false,
+            summary: "bridge recv failed",
+            body: "${recv_err} (${resp_buf.len()} bytes received). Partial response:\n${cm_preview_partial(raw, 512u64)}",
+            error_code: "BRIDGE_RECV",
+            latency_ms: elapsed_ms,
+            truncated: resp_buf.len() > 0u64,
+            http_status: partial_status,
+        }
+    }
+
+    cm_parse_bridge_http_response(raw, elapsed_ms)
+}
+
+// --- Structured Result Helpers (zero ad-hoc string scraping for callers) ---
+
+/// Returns non-empty trimmed body lines from `r`, excluding trailing truncation markers.
+pub fn resp_lines(r: ToolResp) -> Vec<str> {
+    let out: Vec<str> = []
+    if !r.ok { return out }
+    for line in r.body.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("... [truncated") { continue }
+        out.push(t)
+    }
+    out
+}
+
+/// Extracts clean relative paths from `fs_glob` or `fs_list` responses (stripping `[file] ` / `[dir]  ` tags).
+pub fn resp_paths(r: ToolResp) -> Vec<str> {
+    let out: Vec<str> = []
+    if !r.ok { return out }
+    for line in r.body.lines() {
+        let t = line.trim()
+        if t.is_empty() || t == "(empty directory)" || t.starts_with("No files matched") || t.starts_with("... [truncated") {
+            continue
+        }
+        if t.starts_with("[file] ") {
+            let p: view str = t[7u64..]
+            let cleaned = p.to_owned().trim()
+            if !cleaned.is_empty() { out.push(cleaned) }
+        } else if t.starts_with("[dir]  ") {
+            let p: view str = t[7u64..]
+            let cleaned = p.to_owned().trim()
+            if !cleaned.is_empty() { out.push(cleaned) }
+        } else if t.starts_with("[dir] ") {
+            let p: view str = t[6u64..]
+            let cleaned = p.to_owned().trim()
+            if !cleaned.is_empty() { out.push(cleaned) }
+        } else {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Extracts the primary count reported by `fs_list`, `fs_glob`, `fs_search`, `task_list`, `search_tools`, or `cli_list`.
+pub fn resp_count(r: ToolResp) -> u64 {
+    if !r.ok { return 0u64 }
+    if (try r.summary.find("-> ")) is .Ok(pos) {
+        let after: view str = r.summary[(pos + 3u64)..]
+        let rest = after.to_owned().trim()
+        let end: u64 = 0u64
+        while end < rest.len() {
+            let ch = rest.byte(end)
+            if ch >= '0' && ch <= '9' {
+                end += 1u64
+            } else {
+                break
+            }
+        }
+        if end > 0u64 {
+            let num_v: view str = rest[0..end]
+            if cm_parse_u64(num_v.to_owned()) is .Some(n) {
+                return n
+            }
+        }
+    }
+    resp_paths(r).len()
+}
+
+/// Returns `true` when the bridge or tool reported truncated/capped output.
+pub fn resp_is_truncated(r: ToolResp) -> bool {
+    r.truncated || r.body.contains("... [truncated") || r.summary.contains("truncated")
+}
+
+/// Returns a structured error diagnostic string when `!r.ok`, or `""` when `r.ok`.
+pub fn resp_error_detail(r: ToolResp) -> str {
+    if r.ok { return "" }
+    let code = if r.error_code.is_empty() { "ERROR" } else { r.error_code.clone() }
+    let first_line = ""
+    for line in r.body.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            first_line = t
+            break
+        }
+    }
+    if first_line.is_empty() {
+        "[$code] ${r.summary}"
+    } else if r.summary.is_empty() {
+        "[$code] $first_line"
+    } else {
+        "[$code] ${r.summary}: $first_line"
+    }
 }
 
 /// Low-level call to any built-in Crimson workspace tool.

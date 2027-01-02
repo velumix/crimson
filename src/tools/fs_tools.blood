@@ -6,13 +6,17 @@ priv fn list_tree_rec(
     depth: u64,
     max_entries: u64,
     mut count: u64,
+    mut truncated: bool,
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs } {
-    if depth > 4 || count >= max_entries { return }
+    if depth > 4 { return }
     let entries = std.sys.Fs.list(dir) ?? []
     for e in entries {
-        if count >= max_entries { return }
         if should_skip_dir(e.name) { continue }
+        if count >= max_entries {
+            truncated = true
+            return
+        }
         let shown = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
         match e.kind {
             .Dir => {
@@ -21,7 +25,7 @@ priv fn list_tree_rec(
                 out.push_byte('\n')
                 count += 1
                 let full = std.path.join(dir, e.name)
-                list_tree_rec(full, shown, depth + 1, max_entries, mut count, mut out)
+                list_tree_rec(full, shown, depth + 1, max_entries, mut count, mut truncated, mut out)
             }
             _ => {
                 out.push_str("[file] ")
@@ -43,8 +47,9 @@ priv fn run_list_files(workspace: str, args: std.json.Cursor) -> ToolOutput need
     }
     let out = std.bytes.Bytes.new()
     let count: u64 = 0
+    let truncated = false
     if recursive {
-        list_tree_rec(target, if rel == "." { "" } else { rel }, 0, max_entries, mut count, mut out)
+        list_tree_rec(target, if rel == "." { "" } else { rel }, 0, max_entries, mut count, mut truncated, mut out)
     } else {
         let entries = try {
             std.sys.Fs.list(target)?
@@ -56,7 +61,10 @@ priv fn run_list_files(workspace: str, args: std.json.Cursor) -> ToolOutput need
             }
         }
         for e in entries {
-            if count >= max_entries { break }
+            if count >= max_entries {
+                truncated = true
+                break
+            }
             let tag = match e.kind {
                 .Dir => "[dir]  "
                 _ => "[file] "
@@ -67,10 +75,18 @@ priv fn run_list_files(workspace: str, args: std.json.Cursor) -> ToolOutput need
             count += 1
         }
     }
+    if truncated {
+        out.push_str("... [truncated at max_entries=${max_entries}]\n")
+    }
     let body = out.to_str() ?? ""
+    let sum = if truncated {
+        "list_files($rel) -> $count entries (truncated at max_entries=${max_entries})"
+    } else {
+        "list_files($rel) -> $count entries"
+    }
     ToolOutput {
         ok: true,
-        summary: "list_files($rel) -> $count entries",
+        summary: sum,
         body: if body.is_empty() { "(empty directory)" } else { trunc_output(body, 16_000) },
     }
 }
@@ -85,18 +101,30 @@ priv fn run_glob_files(workspace: str, args: std.json.Cursor) -> ToolOutput need
     let all_files = collect_glob_files(target, pattern, 4000u64)
     let out = std.bytes.Bytes.new()
     let matched: u64 = 0
-    for f in all_files {
+    let truncated = for f in all_files {
         if glob_match(pattern, f) {
+            if matched >= 200u64 {
+                break true
+            }
             out.push_str(f)
             out.push_byte('\n')
             matched += 1
-            if matched >= 200 { break }
         }
+    } else {
+        false
+    }
+    if truncated {
+        out.push_str("... [truncated at 200 files]\n")
     }
     let body = out.to_str() ?? ""
+    let sum = if truncated {
+        "glob_files('$pattern') -> $matched files (truncated at 200)"
+    } else {
+        "glob_files('$pattern') -> $matched files"
+    }
     ToolOutput {
         ok: true,
-        summary: "glob_files('$pattern') -> $matched files",
+        summary: sum,
         body: if body.is_empty() {
             "No files matched pattern '$pattern' under '$rel' (recursive glob includes .crimson & hidden config dirs; skips .git/target/node_modules/.blood/dist/.venv unless named)."
         } else {
