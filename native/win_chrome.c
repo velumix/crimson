@@ -549,6 +549,18 @@ static LRESULT CALLBACK crimson_chrome_proc(
 }
 
 uint32_t crimson_win_init(float caption_h_pt, float left_w_pt, float right_w_pt, uint32_t is_shell) {
+    // Defense-in-depth: if this GUI window was launched from a console-subsystem
+    // binary directly (Explorer/shortcut) and Windows auto-created a dedicated
+    // console window solely for this process, detach immediately without touching
+    // any parent PowerShell/CMD/Windows Terminal session (which has count >= 2).
+    if (GetConsoleWindow() != NULL) {
+        DWORD pids[2];
+        DWORD count = GetConsoleProcessList(pids, 2u);
+        if (count == 1u) {
+            FreeConsole();
+        }
+    }
+
     HWND hwnd = find_own_window();
     if (!hwnd) return 0u;
 

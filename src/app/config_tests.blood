@@ -97,3 +97,31 @@ test "resolve_credentials keeps explicit local ollama intact when saved oauth ex
         assert ollama.auth_profile.is_empty()
     }
 }
+
+test "detect_git_branch reads .git/HEAD without spawning git.exe" {
+    provide { std.sys.MemFs } {
+        let flavor = std.path.host_flavor()
+        let repo = std.path.join_in(flavor, "proj", "repo")
+        let sub = std.path.join_in(flavor, repo, "src")
+        let dot_git = std.path.join_in(flavor, repo, ".git")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(dot_git)?
+        let head = std.path.join_in(flavor, dot_git, "HEAD")
+        std.sys.write_text(head, "ref: refs/heads/feat/ruby-glass\n")?
+        assert detect_git_branch(repo) == "feat/ruby-glass"
+        assert detect_git_branch(sub) == "feat/ruby-glass"
+
+        // Detached HEAD returns 7-char short SHA
+        std.sys.write_text(head, "9f8e7d6c5b4a32109876543210fedcba98765432\n")?
+        assert detect_git_branch(repo) == "9f8e7d6"
+
+        // Worktree `.git` pointer file
+        let wt = std.path.join_in(flavor, "proj", "wt")
+        let wt_meta = std.path.join_in(flavor, "proj", "wt_meta")
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.Fs.make_dir_all(wt_meta)?
+        std.sys.write_text(std.path.join_in(flavor, wt, ".git"), "gitdir: ../wt_meta\n")?
+        std.sys.write_text(std.path.join_in(flavor, wt_meta, "HEAD"), "ref: refs/heads/main\n")?
+        assert detect_git_branch(wt) == "main"
+    }
+}

@@ -756,134 +756,151 @@ float4 rubyGlassCapsule(
     float brBounce = pow(saturate(dot(n, normalize(float2(0.56, 0.83)))), 2.0);
     float edgeDist = max(-d, 0.0);
 
-    // Beer-Lambert optical crystal palette derived from true sRGB gemstone tint (matches crimson-master.png)
-    float3 deepCore  = pow(max(tint, float3(0.001, 0.001, 0.001)), float3(1.85, 1.85, 1.85)) * 0.44 + tint * 0.08;
-    float3 abyssCore = deepCore * 0.46;
-    float3 midGem    = lerp(deepCore, tint, 0.62);
-    float3 fireGem   = saturate(pow(max(tint, float3(0.001, 0.001, 0.001)), float3(0.75, 0.75, 0.75)) * 1.14);
-    float3 crownSpec = lerp(tint, float3(1.0, 0.96, 0.98), 0.82);
+    // Beer-Lambert optical crystal palette derived from true sRGB gemstone tint (matches crimson-master.png).
+    // Chroma-deepen high-value pastel inputs so every gem (ruby, emerald, amethyst, amber) keeps deep crystal richness.
+    float maxCh = max(tint.r, max(tint.g, tint.b));
+    float minCh = min(tint.r, min(tint.g, tint.b));
+    float3 richTint = saturate(lerp(tint, (tint - minCh * 0.55) / max(1.0 - minCh * 0.55, 0.25), 0.45));
+    float3 deepCore  = pow(max(richTint, float3(0.001, 0.001, 0.001)), float3(2.05, 2.05, 2.05)) * 0.40 + richTint * 0.06;
+    float3 abyssCore = deepCore * 0.42;
+    float3 midGem    = lerp(deepCore, richTint, 0.58);
+    float3 fireGem   = saturate(pow(max(richTint, float3(0.001, 0.001, 0.001)), float3(0.76, 0.76, 0.76)) * 1.15);
+    float3 crownSpec = lerp(richTint, float3(1.0, 0.96, 0.98), 0.84);
 
-    // Geometric cut-crystal facet planes (inspired by our ruby logo's upper-left specular plane & lower-right fire)
-    float aspect = clamp(dim.x / max(dim.y, 1.0), 0.75, 3.4);
+    // Geometric cut-crystal facet planes (directly echoing crimson-master.png's crisp left specular facet,
+    // deep dark-oxblood table heart, opposing dark right-shoulder facet, and glowing lower-right pavilion fire).
+    float aspect = clamp(dim.x / max(dim.y, 1.0), 0.75, 3.6);
     float2 fp = (uv - 0.5) * float2(aspect, 1.0);
-    float tilt = (pointerX - 0.5) * 0.16 * motion;
+    float tilt = (pointerX - 0.5) * 0.14 * motion;
 
-    float planeCrown = fp.x * 0.55 + fp.y * 0.84 + tilt;
-    float facetCrown = smoothstep(0.14, -0.34, planeCrown);
-    float ridgeCrown = exp(-pow((planeCrown + 0.05) * 13.0, 2.0));
+    // 1. Upper-left crisp diagonal crown facet + thin refractive crease ridge
+    float planeCrown = fp.x * 0.54 + fp.y * 0.84 + 0.18 + tilt;
+    float facetCrown = smoothstep(0.06, -0.09, planeCrown);
+    float ridgeCrown = exp(-pow(planeCrown * 19.0, 2.0));
 
-    float planePav   = fp.x * 0.46 - fp.y * 0.88 - tilt * 0.55;
-    float facetPav   = smoothstep(-0.20, 0.44, planePav) * smoothstep(0.15, 0.94, uv.y) * smoothstep(0.14, 0.92, uv.x);
+    // 2. Opposing dark right-shoulder facet (carves crisp jewel contrast like the dark upper-right facets of our logo)
+    float planeDark  = fp.x * 0.58 - fp.y * 0.82 - 0.24 - tilt * 0.4;
+    float facetDark  = smoothstep(-0.08, 0.16, planeDark) * (1.0 - smoothstep(0.45, 0.92, uv.y));
 
-    // Calm central dark crystal table (keeps text effortless to read & creates deep 3D optical thickness)
-    float tableMask  = 1.0 - smoothstep(0.16, 0.84, length((uv - float2(0.49, 0.48)) * float2(1.12, 1.38)));
+    // 3. Lower-right internal pavilion bounce pocket (total internal reflection glowing scarlet inside the cut glass)
+    float planePav   = fp.x * 0.42 + fp.y * 0.90 - 0.14 - tilt * 0.5;
+    float facetPav   = smoothstep(-0.14, 0.34, planePav) * smoothstep(0.18, 0.95, uv.y) * smoothstep(0.12, 0.95, uv.x);
 
-    // Bevel refraction band & razor-crisp outer + inner double Fresnel crystal rims
-    float bevelW    = clamp(min(dim.x, dim.y) * 0.24, 2.8, 9.5);
+    // 4. Calm velvet-dark central crystal table (keeps text effortless to read & creates unmistakable optical thickness)
+    float tableMask  = 1.0 - smoothstep(0.14, 0.82, length((uv - float2(0.48, 0.48)) * float2(1.10, 1.35)));
+
+    // Tight optical bevel edge, razor 1.1pt Fresnel rim & subtle corner catchlights (zero milky pillow wash)
+    float bevelW    = clamp(min(dim.x, dim.y) * 0.22, 2.5, 8.5);
     float inBevel   = 1.0 - smoothstep(0.0, bevelW, edgeDist);
-    float outerRim  = saturate(fillCov - saturate(0.5 - (d + 1.15) / (2.0 * aa)));
-    float innerEcho = exp(-abs(edgeDist - 2.3) * 1.45) * (1.0 - outerRim);
-    float meniscus  = exp(-localPt.y / clamp(dim.y * 0.18, 2.8, 5.8)) * topVis;
+    float outerRim  = saturate(fillCov - saturate(0.5 - (d + 1.12) / (2.0 * aa)));
+    float innerEcho = exp(-abs(edgeDist - 2.2) * 1.65) * (1.0 - outerRim);
+    float topBevel  = exp(-localPt.y / clamp(dim.y * 0.08, 1.3, 2.5)) * topVis;
+    float tlGlint   = pow(tlLight, 2.8) * inBevel;
+    float brCaustic = pow(brBounce, 2.4) * inBevel;
 
-    // Gentle living hover sheen gliding across the upper crystal ridge
-    float hoverSheen = exp(-pow((planeCrown + 0.18 - sin(time * 1.6) * 0.22 * motion) * 9.5, 2.0)) * hoverAmt * 0.22;
+    // Gentle living hover sheen gliding along the cut-crystal ridge
+    float hoverSheen = exp(-pow((planeCrown - sin(time * 1.5) * 0.24 * motion) * 11.0, 2.0)) * hoverAmt * 0.22;
 
     float3 col = deepCore;
     float outAlpha = 1.0;
 
     if (variant < 0.25) {
-        // Variant 0: RUBY_HERO — rich jewel-deep cut ruby glass CTA (+ New Session, Send, Save Name, Setup, Approve)
-        col = lerp(midGem, abyssCore, tableMask * 0.46);
-        // Upper-left deep ruby shoulder -> lower-right warm fiery internal pavilion bounce
-        float fireAmt = saturate(facetPav * 0.56 + brBounce * inBevel * 0.50 + hoverAmt * 0.22);
-        col = lerp(col, fireGem, fireAmt * 0.62);
-        // Crisp diagonal upper-left crystal facet plane & specular ridge
-        col = lerp(col, crownSpec, saturate(facetCrown * 0.14 + ridgeCrown * 0.065 + hoverSheen));
-        // Wet curved crystal top meniscus
-        col += crownSpec * (meniscus * (0.17 + 0.08 * hoverAmt));
-        // Dark burgundy optical absorption just inside the bevel edge so specular rim pops like cut glass
-        col *= (1.0 - inBevel * 0.18 * (1.0 - tlLight) * (1.0 - brBounce));
-        // Internal refracted double-rim echo
-        col += lerp(fireGem, crownSpec, tlLight) * (innerEcho * (0.12 + 0.10 * hoverAmt));
-        // Crisp 1.15pt Fresnel crystal rim (cool diamond-rose top-left, fiery scarlet bottom-right)
-        float3 rimCol = lerp(deepCore * 0.9, tint * 0.92, 0.55);
-        rimCol = lerp(rimCol, fireGem, saturate(brBounce * 0.85));
-        rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.88 + topLight * 0.42 + hoverAmt * 0.15));
-        float rimStr = saturate(0.45 + 0.55 * tlLight + 0.45 * brBounce + 0.25 * topLight);
+        // Variant 0: RUBY_HERO — deep cut-ruby crystal bar (+ New Session, Send, Save Name, Setup, Approve/Deny)
+        col = lerp(midGem, abyssCore, tableMask * 0.54);
+        // Dark opposing right-shoulder facet deepens real-crystal contrast
+        col = lerp(col, abyssCore * 0.88, facetDark * 0.28);
+        // Fiery internal pavilion refraction glowing up from the lower-right bevel
+        float fireAmt = saturate(facetPav * 0.58 + brCaustic * 0.65 + brBounce * inBevel * 0.35 + hoverAmt * 0.22);
+        col = lerp(col, fireGem, fireAmt * 0.66);
+        // Crisp angled upper-left crystal crown facet + thin diamond crease catchlight
+        col = lerp(col, crownSpec, saturate(facetCrown * 0.13 + ridgeCrown * 0.075 + tlGlint * 0.20 + hoverSheen));
+        // Tight optical top-edge glass bevel reflection (crisp crystal, not hazy plastic)
+        col += crownSpec * (topBevel * (0.14 + 0.07 * hoverAmt));
+        // Subtle dark internal edge absorption so the outer specular rim snaps cleanly
+        col *= (1.0 - inBevel * 0.22 * (1.0 - tlLight) * (1.0 - brBounce));
+        // Delicate internal refracted double-rim echo
+        col += lerp(fireGem, crownSpec, tlLight) * (innerEcho * (0.11 + 0.09 * hoverAmt));
+        // Crisp 1.12pt Fresnel crystal rim (diamond-rose top-left, glowing scarlet bottom-right)
+        float3 rimCol = lerp(deepCore * 0.85, richTint * 0.90, 0.52);
+        rimCol = lerp(rimCol, fireGem, saturate(brBounce * 0.88));
+        rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.92 + topLight * 0.42 + hoverAmt * 0.14));
+        float rimStr = saturate(0.46 + 0.54 * tlLight + 0.48 * brBounce + 0.24 * topLight);
         col = lerp(col, rimCol, outerRim * rimStr);
         outAlpha = 0.99;
     } else if (variant < 0.55) {
         // Variant 1: RUBY_BUBBLE — smoked obsidian-ruby glass chat message capsule
         if (isLight > 0.5) {
-            float3 roseBase = lerp(float3(0.986, 0.946, 0.958), tint, 0.11);
-            col = lerp(roseBase, lerp(float3(0.99, 0.96, 0.97), fireGem, 0.22), facetPav * 0.52 + brBounce * inBevel * 0.42);
-            col = lerp(col, float3(1.0, 0.99, 0.995), saturate(facetCrown * 0.26 + ridgeCrown * 0.12 + meniscus * 0.30));
-            float3 rimCol = lerp(lerp(float3(0.90, 0.72, 0.78), tint, 0.42), float3(1.0, 0.98, 0.99), saturate(tlLight * 0.72 + topLight * 0.35));
-            col = lerp(col, rimCol, outerRim * 0.82);
+            float3 roseBase = lerp(float3(0.986, 0.946, 0.958), richTint, 0.10);
+            col = lerp(roseBase, lerp(float3(0.99, 0.95, 0.96), fireGem, 0.22), facetPav * 0.50 + brCaustic * 0.45);
+            col = lerp(col, float3(1.0, 0.992, 0.996), saturate(facetCrown * 0.24 + ridgeCrown * 0.11 + topBevel * 0.26));
+            float3 rimCol = lerp(lerp(float3(0.90, 0.72, 0.78), richTint, 0.42), float3(1.0, 0.98, 0.99), saturate(tlLight * 0.74 + topLight * 0.34));
+            col = lerp(col, rimCol, outerRim * 0.84);
             outAlpha = 0.96;
         } else {
-            float3 smokedBase = lerp(float3(0.088, 0.042, 0.064), deepCore, 0.54);
-            col = lerp(smokedBase, abyssCore * 0.92 + float3(0.04, 0.015, 0.025), tableMask * 0.42);
-            // Warm deep-ruby internal pavilion glow tucked into the lower-right corner
-            float pavGlow = saturate(facetPav * 0.48 + brBounce * inBevel * 0.46 + hoverAmt * 0.12);
-            col = lerp(col, lerp(midGem, fireGem, 0.35), pavGlow * 0.34);
-            // Gossamer smoked-glass upper-left plane catchlight (calm, effortless text contrast)
-            col = lerp(col, crownSpec, saturate(facetCrown * 0.055 + ridgeCrown * 0.032 + hoverSheen * 0.45));
-            col += crownSpec * (meniscus * 0.075);
-            col += lerp(tint, crownSpec, tlLight) * (innerEcho * 0.075);
+            float3 smokedBase = lerp(float3(0.082, 0.036, 0.056), deepCore, 0.52);
+            col = lerp(smokedBase, abyssCore * 0.90 + float3(0.035, 0.012, 0.022), tableMask * 0.48);
+            col = lerp(col, abyssCore * 0.85, facetDark * 0.20);
+            // Warm ruby internal pavilion refraction glowing softly in lower-right bevel
+            float pavGlow = saturate(facetPav * 0.50 + brCaustic * 0.55 + brBounce * inBevel * 0.32 + hoverAmt * 0.12);
+            col = lerp(col, lerp(midGem, fireGem, 0.42), pavGlow * 0.36);
+            // Delicate architectural diagonal glass facet catchlight (preserves AAA text contrast)
+            col = lerp(col, crownSpec, saturate(facetCrown * 0.050 + ridgeCrown * 0.036 + tlGlint * 0.08 + hoverSheen * 0.45));
+            col += crownSpec * (topBevel * 0.065);
+            col += lerp(richTint, crownSpec, tlLight) * (innerEcho * 0.075);
             // Razor-crisp ruby-rose Fresnel glass edge rim
-            float3 rimCol = lerp(deepCore * 1.15, tint * 0.85, 0.50);
-            rimCol = lerp(rimCol, fireGem, saturate(brBounce * 0.72));
-            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.78 + topLight * 0.32));
-            float rimStr = saturate(0.42 + 0.55 * tlLight + 0.42 * brBounce + 0.20 * topLight);
+            float3 rimCol = lerp(deepCore * 1.10, richTint * 0.88, 0.50);
+            rimCol = lerp(rimCol, fireGem, saturate(brBounce * 0.78));
+            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.82 + topLight * 0.32));
+            float rimStr = saturate(0.44 + 0.56 * tlLight + 0.44 * brBounce + 0.20 * topLight);
             col = lerp(col, rimCol, outerRim * rimStr);
             outAlpha = 0.95;
         }
     } else if (variant < 0.80) {
         // Variant 2: GEM_PILL — miniature cut-gemstone glass status & mode capsule (BUILD, AUTO, CODE, git, Terminal)
         if (isLight > 0.5) {
-            float3 gemPale = lerp(float3(0.975, 0.978, 0.990), tint, 0.15 + 0.08 * hoverAmt);
-            col = lerp(gemPale, lerp(gemPale, fireGem, 0.32), facetPav * 0.55 + brBounce * inBevel * 0.45);
-            col = lerp(col, float3(1.0, 1.0, 1.0), saturate(facetCrown * 0.28 + ridgeCrown * 0.12 + meniscus * 0.35));
-            float3 rimCol = lerp(lerp(float3(0.75, 0.76, 0.82), tint, 0.62), float3(1.0, 1.0, 1.0), saturate(tlLight * 0.65 + topLight * 0.30));
+            float3 gemPale = lerp(float3(0.975, 0.978, 0.990), richTint, 0.14 + 0.08 * hoverAmt);
+            col = lerp(gemPale, lerp(gemPale, fireGem, 0.34), facetPav * 0.52 + brCaustic * 0.48);
+            col = lerp(col, float3(1.0, 1.0, 1.0), saturate(facetCrown * 0.26 + ridgeCrown * 0.12 + topBevel * 0.30));
+            float3 rimCol = lerp(lerp(float3(0.75, 0.76, 0.82), richTint, 0.62), float3(1.0, 1.0, 1.0), saturate(tlLight * 0.68 + topLight * 0.30));
             col = lerp(col, rimCol, outerRim * 0.86);
             outAlpha = 0.97;
         } else {
-            float3 gemDark = lerp(float3(0.072, 0.075, 0.102), deepCore, 0.72);
-            col = lerp(gemDark, midGem, 0.26 + 0.18 * hoverAmt);
-            col = lerp(col, abyssCore * 0.85 + float3(0.03, 0.03, 0.045), tableMask * 0.30);
-            // Warm glowing internal bounce in lower-right bevel
-            float pavGlow = saturate(facetPav * 0.55 + brBounce * inBevel * 0.55 + hoverAmt * 0.22);
-            col = lerp(col, fireGem, pavGlow * 0.44);
-            // Miniature cut-crystal top-left diagonal catchlight
-            col = lerp(col, crownSpec, saturate(facetCrown * 0.11 + ridgeCrown * 0.055 + hoverSheen * 0.75));
-            col += crownSpec * (meniscus * (0.14 + 0.07 * hoverAmt));
+            float3 gemDark = lerp(float3(0.068, 0.070, 0.096), deepCore, 0.74);
+            col = lerp(gemDark, midGem, 0.24 + 0.18 * hoverAmt);
+            col = lerp(col, abyssCore * 0.82 + float3(0.025, 0.025, 0.040), tableMask * 0.34);
+            col = lerp(col, abyssCore * 0.80, facetDark * 0.22);
+            // Glowing internal gemstone fire in lower-right bevel
+            float pavGlow = saturate(facetPav * 0.56 + brCaustic * 0.60 + brBounce * inBevel * 0.36 + hoverAmt * 0.22);
+            col = lerp(col, fireGem, pavGlow * 0.48);
+            // Crisp miniature cut-crystal top-left diagonal facet catchlight
+            col = lerp(col, crownSpec, saturate(facetCrown * 0.10 + ridgeCrown * 0.065 + tlGlint * 0.16 + hoverSheen * 0.75));
+            col += crownSpec * (topBevel * (0.11 + 0.06 * hoverAmt));
             // Crisp jewel Fresnel bezel rim
-            float3 rimCol = lerp(tint * 0.72, fireGem, saturate(brBounce * 0.78));
-            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.82 + topLight * 0.38 + hoverAmt * 0.14));
-            float rimStr = saturate(0.50 + 0.50 * tlLight + 0.45 * brBounce + 0.22 * topLight);
+            float3 rimCol = lerp(richTint * 0.72, fireGem, saturate(brBounce * 0.82));
+            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.86 + topLight * 0.36 + hoverAmt * 0.14));
+            float rimStr = saturate(0.50 + 0.50 * tlLight + 0.46 * brBounce + 0.22 * topLight);
             col = lerp(col, rimCol, outerRim * rimStr);
             outAlpha = 0.96;
         }
     } else {
-        // Variant 3: RUBY_SESSION — restrained smoked obsidian-slate active session card kissed with ruby rim optics
+        // Variant 3: RUBY_SESSION — restrained smoked obsidian-slate active session / terminal tab kissed with ruby optics
         if (isLight > 0.5) {
-            float3 cardPale = lerp(float3(0.985, 0.984, 0.992), tint, 0.07 + 0.03 * hoverAmt);
-            col = lerp(cardPale, lerp(cardPale, fireGem, 0.16), brBounce * inBevel * 0.45);
-            col = lerp(col, float3(1.0, 1.0, 1.0), saturate(facetCrown * 0.16 + meniscus * 0.25));
-            float3 rimCol = lerp(lerp(float3(0.82, 0.82, 0.87), tint, 0.46), float3(1.0, 0.98, 0.99), saturate(tlLight * 0.65));
+            float3 cardPale = lerp(float3(0.985, 0.984, 0.992), richTint, 0.07 + 0.03 * hoverAmt);
+            col = lerp(cardPale, lerp(cardPale, fireGem, 0.16), brCaustic * 0.48);
+            col = lerp(col, float3(1.0, 1.0, 1.0), saturate(facetCrown * 0.14 + topBevel * 0.22));
+            float3 rimCol = lerp(lerp(float3(0.82, 0.82, 0.87), richTint, 0.46), float3(1.0, 0.98, 0.99), saturate(tlLight * 0.65));
             col = lerp(col, rimCol, outerRim * 0.80);
             outAlpha = 0.96;
         } else {
-            float3 slateBase = float3(0.104, 0.108, 0.144);
-            float leftKiss = exp(-uv.x * 4.2) * 0.24;
-            float rightBounce = brBounce * inBevel * 0.30;
+            float3 slateBase = float3(0.098, 0.102, 0.138);
+            float leftKiss = exp(-uv.x * 4.5) * 0.26;
+            float rightBounce = (brCaustic * 0.45 + brBounce * inBevel * 0.24);
             col = lerp(slateBase, deepCore * 1.15, saturate(leftKiss + rightBounce + 0.08 + hoverAmt * 0.08));
-            col = lerp(col, crownSpec, saturate(facetCrown * 0.035 + ridgeCrown * 0.020 + meniscus * 0.055));
-            // Subtle ruby-rose Fresnel top-left rim + ruby left-edge catchlight
-            float3 rimCol = lerp(float3(0.24, 0.22, 0.29), tint * 0.88, saturate(0.38 + leftKiss * 1.6 + brBounce * 0.55));
-            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.58 + topLight * 0.22));
-            float rimStr = saturate(0.45 + 0.45 * tlLight + 0.35 * brBounce);
+            col = lerp(col, crownSpec, saturate(facetCrown * 0.032 + ridgeCrown * 0.024 + topBevel * 0.048));
+            // Subtle ruby-rose Fresnel top-left rim + ruby edge catchlight
+            float3 rimCol = lerp(float3(0.24, 0.22, 0.29), richTint * 0.90, saturate(0.40 + leftKiss * 1.6 + brBounce * 0.58));
+            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.62 + topLight * 0.22));
+            float rimStr = saturate(0.46 + 0.46 * tlLight + 0.36 * brBounce);
             col = lerp(col, rimCol, outerRim * rimStr);
             outAlpha = 0.96;
         }

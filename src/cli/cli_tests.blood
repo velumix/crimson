@@ -1,5 +1,14 @@
 namespace crimson
 
+test "onboarding status snippet skips tool progress lines and clips prose" {
+    assert first_onboarding_line("").is_empty()
+    assert first_onboarding_line("\n  \n✱ Glob \"**/*\"\n$ Get-ChildItem -Force\n").is_empty()
+    assert first_onboarding_line("* step\nHello setup world\n") == "Hello setup world"
+    let long_line = first_onboarding_line("This is a very long streamed sentence that should be clipped for the wizard status line display.")
+    assert long_line.len() <= 68u64
+    assert long_line.contains("…")
+}
+
 test "cli provider aliases argv builders ansi strip and prompt formatting" {
     assert normalize_cli_id("OpenCode") == .Some("opencode")
     assert normalize_cli_id("agy") == .Some("antigravity")

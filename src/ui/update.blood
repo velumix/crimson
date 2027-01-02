@@ -515,6 +515,13 @@ pub fn handle_app_msg(
             s.notice = "Thinking level set to ${thinking_level_label(s.cfg.thinking_level)}."
             .Redraw
         }
+        .SetThinkingLevel { level } => {
+            s.show_palette = false
+            s.cfg.thinking_level = level
+            let _ = save_config_file(s.cfg)
+            s.notice = "Reasoning effort set to ${thinking_level_label(level)}."
+            .Redraw
+        }
         .ReloadHarness => {
             s.show_palette = false
             reload_harness(mut s)

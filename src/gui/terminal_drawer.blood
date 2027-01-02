@@ -215,20 +215,35 @@ pub fn draw_gui_terminal_drawer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColor
                 v.rect("fdot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: focus_dot_st })
                 for i in 0..s.term_tabs.len() {
                     let active = i == s.term_active_idx
-                    let tab_st = v.style(ui.Style {
-                        bg: .Some(if active { c.card_elev } else { c.bar }),
-                        hover_bg: .Some(c.hover),
-                        border: .Some(if active { c.accent.with_alpha(0.55) } else { c.border_soft }),
-                        border_w: if active { 1.0 } else { 0.0 },
-                        radius: 6.0,
-                        corners: .Squircle,
-                        pad: ui.Insets.xy(8.0, 3.0),
-                    })
+                    let tab_id = v.id_at("ttab", s.term_tabs[i].id)
+                    let tab_hov = v.hover_within(tab_id)
+                    let tab_st = if active {
+                        gui_ruby_capsule_style(s, mut v, c, RubyCapsuleStyleSpec {
+                            variant: .Session,
+                            tint: c.accent,
+                            radius: 6.5,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(8.5, 3.5),
+                        })
+                    } else {
+                        v.style(ui.Style {
+                            bg: .Some(c.bar),
+                            hover_bg: .Some(c.hover),
+                            border: .Some(c.border_soft),
+                            border_w: 0.0,
+                            radius: 6.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(8.0, 3.0),
+                        })
+                    }
                     let lbl_st = v.style(ui.Style {
                         color: .Some(if active { c.text } else { c.muted }),
                         font: ui.Font.sized(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
                     })
                     v.row_at("ttab", s.term_tabs[i].id, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: tab_st }) { mut v =>
+                        if active {
+                            draw_ruby_glass_layer(s, mut v, .Session, c.accent, if tab_hov { 0.60 } else { 0.0 })
+                        }
                         v.on_click(.SelectTermTab { idx: i })
                         v.text("lbl", gui_clip_str(s.term_tabs[i].title, 20u64), lbl_st)
                         v.button_styled("x", "×", x_btn_st, .CloseTermTab { idx: i })

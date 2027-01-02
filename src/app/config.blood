@@ -428,18 +428,84 @@ pub fn resolve_credentials(mut cfg: Config) needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-/// Detects the active Git branch in `workspace` (or `""` if not a Git repo).
-pub fn detect_git_branch(workspace: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
-    cmd.args = ["rev-parse", "--abbrev-ref", "HEAD"]
-    cmd.cwd = workspace.clone()
-    cmd.timeout_ns = 2_000_000_000
-    let out = try {
-        std.sys.Process.run(cmd)?
-    } catch {
-        std.sys.Nonzero { .. } | std.sys.IoError { .. } => return ""
+priv fn parse_git_head_branch(raw_head: str) -> str {
+    let line = raw_head.trim()
+    if (try line.find("\n")) is .Ok(nl) {
+        let head_v: view str = line[0u64..nl]
+        line = head_v.to_owned().trim()
     }
-    out.stdout.trim()
+    if line.is_empty() { return "" }
+    if line.starts_with("ref:") {
+        let rest_v: view str = line[4u64..]
+        let r = rest_v.to_owned().trim()
+        if r.starts_with("refs/heads/") {
+            let b_v: view str = r[11u64..]
+            return b_v.to_owned()
+        }
+        if r.starts_with("refs/") {
+            let b_v: view str = r[5u64..]
+            return b_v.to_owned()
+        }
+        return r
+    }
+    if line.len() >= 7u64 {
+        let short_v: view str = line[0u64..7u64]
+        return short_v.to_owned()
+    }
+    "HEAD"
+}
+
+/// Detects the active Git branch in `workspace` (or `""` if not a Git repo) by reading
+/// `.git/HEAD` directly via `std.sys.Fs` — spawning zero `git.exe` / console child processes.
+pub fn detect_git_branch(workspace: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let ws = workspace.trim()
+    let cur = if ws.is_empty() || ws == "." {
+        std.sys.Fs.resolve(".") ?? "."
+    } else {
+        std.sys.Fs.resolve(ws) ?? ws.clone()
+    }
+
+    for _ in 0..32 {
+        let dot_git = std.path.join_in(flavor, cur, ".git")
+        if (try std.sys.Fs.stat(dot_git)) is .Ok(st) {
+            let git_dir = if st.kind == .Dir {
+                dot_git
+            } else if st.kind == .File {
+                let ptr_txt = (std.sys.Fs.read_text(dot_git) ?? "").trim()
+                if (try ptr_txt.find("\n")) is .Ok(nl) {
+                    let first_v: view str = ptr_txt[0u64..nl]
+                    ptr_txt = first_v.to_owned().trim()
+                }
+                let low_ptr = std.text.ascii_lower_str(ptr_txt)
+                if low_ptr.starts_with("gitdir:") {
+                    let gd_v: view str = ptr_txt[7u64..]
+                    let gd = gd_v.to_owned().trim()
+                    if gd.is_empty() {
+                        ""
+                    } else if std.path.is_abs_in(flavor, gd) {
+                        std.path.normalize_in(flavor, gd)
+                    } else {
+                        std.path.normalize_in(flavor, std.path.join_in(flavor, cur, gd))
+                    }
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            if !git_dir.is_empty() {
+                let head_path = std.path.join_in(flavor, git_dir, "HEAD")
+                let head_txt = std.sys.Fs.read_text(head_path) ?? ""
+                return parse_git_head_branch(head_txt)
+            }
+            return ""
+        }
+        let parent = std.path.parent_in(flavor, cur) ?? ""
+        if parent.is_empty() || parent == cur { break }
+        cur = parent
+    }
+    ""
 }
 
 /// Collects project instruction files (`CRIMSON.md`, `AGENTS.md`, `CLAUDE.md`) and top-level layout.

@@ -327,6 +327,148 @@ priv fn filtered_file_indices(files: Vec<str>, query: str) -> Vec<u64> {
     out
 }
 
+/// High-level grouping for Crimson's categorized provider selector.
+@derive(Copy, Eq)
+pub enum ProviderCategoryGroup {
+    Cli
+    Cloud
+    Local
+}
+
+/// One provider entry in the categorized model picker rail.
+pub struct ProviderBucket {
+    pub id: str
+    pub label: str
+    pub group: ProviderCategoryGroup
+    pub count: u64
+    pub installed: bool = false
+}
+
+pub fn provider_display_name(id: str) -> str {
+    let low = std.text.ascii_lower_str(id.trim())
+    if low == "opencode" { return "OpenCode" }
+    if low == "antigravity" { return "Antigravity" }
+    if low == "muse" { return "Muse" }
+    if low == "chatgpt" { return "ChatGPT" }
+    if low == "anthropic" { return "Anthropic" }
+    if low == "openai" { return "OpenAI" }
+    if low == "gemini" { return "Gemini" }
+    if low == "openrouter" { return "OpenRouter" }
+    if low == "xai" { return "xAI" }
+    if low == "groq" { return "Groq" }
+    if low == "ollama" { return "Ollama" }
+    if low == "lmstudio" { return "LM Studio" }
+    if low == "llamacpp" { return "llama.cpp" }
+    if low.is_empty() { return "Other" }
+    let b0 = low.byte(0u64)
+    if b0 >= 'a' && b0 <= 'z' {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(b0 - 32u8)
+        if low.len() > 1u64 {
+            let rest: view str = low[1u64..]
+            out.push_str(rest)
+        }
+        return out.to_str() ?? low
+    }
+    low
+}
+
+pub fn provider_category_group(id: str, base_url: str) -> ProviderCategoryGroup {
+    let low = std.text.ascii_lower_str(id.trim())
+    if low == "opencode" || low == "antigravity" || low == "muse" || low == "chatgpt" || base_url.starts_with("cli://") {
+        return .Cli
+    }
+    if low == "ollama" || low == "lmstudio" || low == "llamacpp" || base_url.contains("localhost") || base_url.contains("127.0.0.1") {
+        return .Local
+    }
+    .Cloud
+}
+
+/// Builds deduplicated provider category buckets ordered cleanly by group (`Cli`, `Cloud`, `Local`).
+pub fn model_picker_provider_buckets(
+    oc_models: Vec<ModelEntry>,
+    catalog: Vec<ModelEntry>,
+    detected_clis: Vec<CliBackendInfo>,
+) -> Vec<ProviderBucket> {
+    let all_models = model_picker_filtered(oc_models, catalog, "")
+    let raw: Vec<ProviderBucket> = []
+    for m in all_models {
+        let pid = std.text.ascii_lower_str(m.provider.trim())
+        if pid.is_empty() { continue }
+        let found = for i in 0..raw.len() {
+            if raw[i].id == pid {
+                raw[i].count += 1u64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            let grp = provider_category_group(pid, m.base_url)
+            let cli_ok = if grp == .Cli {
+                for cli in detected_clis {
+                    if std.text.ascii_lower_str(cli.id) == pid && cli.installed {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            raw.push(ProviderBucket {
+                id: pid.clone(),
+                label: provider_display_name(pid),
+                group: grp,
+                count: 1u64,
+                installed: cli_ok,
+            })
+        }
+    }
+
+    // Group cleanly in CLI -> Cloud -> Local order while preserving relative discovery order within each group
+    let out: Vec<ProviderBucket> = []
+    for grp in [ProviderCategoryGroup.Cli, ProviderCategoryGroup.Cloud, ProviderCategoryGroup.Local] {
+        for b in raw {
+            if b.group == grp {
+                out.push(ProviderBucket {
+                    id: b.id.clone(),
+                    label: b.label.clone(),
+                    group: b.group,
+                    count: b.count,
+                    installed: b.installed,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Filters merged models by optional provider category (`""` = all providers).
+/// When `query` is non-empty, searches across ALL providers (provider, id, display, alias) so typing always finds matches immediately.
+pub fn model_picker_filtered_by_provider(
+    oc_models: Vec<ModelEntry>,
+    catalog: Vec<ModelEntry>,
+    provider_filter: str,
+    query: str,
+) -> Vec<ModelEntry> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let pf = std.text.ascii_lower_str(provider_filter.trim())
+    let all_models = model_picker_filtered(oc_models, catalog, "")
+    let out: Vec<ModelEntry> = []
+    for m in all_models {
+        let mp = std.text.ascii_lower_str(m.provider.trim())
+        if q.is_empty() {
+            if !pf.is_empty() && mp != pf { continue }
+        } else {
+            let hay = std.text.ascii_lower_str("${m.provider}/${m.id} ${m.display} ${m.alias}")
+            if !hay.contains(q) { continue }
+        }
+        out.push(m.clone())
+    }
+    out
+}
+
 /// Merges the live `opencode models` list with the bundled catalog (de-duplicated by
 /// `provider/id`), then filters by the picker query. Live OpenCode models rank first.
 pub fn model_picker_filtered(

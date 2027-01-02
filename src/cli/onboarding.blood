@@ -34,6 +34,26 @@ priv fn clean_cli_probe_summary(raw: str) -> str {
     out.to_str() ?? ""
 }
 
+/// First meaningful line of a streamed chunk, clipped for a status line.
+/// Skips tool-progress glyphs so the wizard shows prose, not `✱ Glob …`.
+priv fn first_onboarding_line(chunk: str) -> str {
+    for line in chunk.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let low = std.text.ascii_lower_str(t)
+        if low.starts_with("*") || low.starts_with("✱") || low.starts_with("$") || low.starts_with(">") {
+            continue
+        }
+        if t.len() > 64u64 {
+            let cut = t.floor_char_boundary(64u64)
+            let head: view str = t[0..cut]
+            return "${head}…"
+        }
+        return t.clone()
+    }
+    ""
+}
+
 /// Runs Crimson's refined OpenCode-first onboarding setup:
 /// 1) Detects OpenCode, Antigravity (`agy`), Muse, and ChatGPT (`codex`) on PATH.
 /// 2) Inspects OpenCode version, stored auth, and MCP config.
@@ -146,7 +166,11 @@ pub fn run_opencode_onboarding_setup(
         .Err(e) => log.push_str("Blood Code Mode SDK warning: $e\n")
     }
 
-    // Step 4: Optional OpenCode-assisted workspace bootstrap
+    // Step 4: Optional OpenCode-assisted workspace bootstrap.
+    // The prompt forbids tool use and workspace exploration on purpose: an
+    // exploring agent pass burned the whole 90s budget on real workspaces
+    // (58s+ even in an empty folder), leaving the wizard frozen on this
+    // step. The brief is answered from the context Crimson already has.
     let oc_notes = ""
     if opts.run_opencode_ai && has_opencode && !should_cancel() {
         on_progress("Step 4/4: Running OpenCode to analyze workspace & tailor multi-CLI setup...")
@@ -157,7 +181,7 @@ pub fn run_opencode_onboarding_setup(
         }
         let detected_list = cli_names.to_str() ?? "opencode"
         let ws_hint = discover_workspace_context(opts.workspace)
-        let setup_prompt = "You are Step 1 of Crimson's onboarding (a pure-Blood coding agent with Blood Code Mode & crsh shell). Do NOT edit any files. Workspace: ${opts.workspace}. Detected CLIs on this PC: ${detected_list}. Context:\n${ws_hint}\nGive a concise setup brief (max 6 short bullets): (1) workspace stack & check/test command, (2) how to pair OpenCode with Antigravity (agy), Muse, and ChatGPT (codex) here, and (3) one practical Blood Code Mode tip."
+        let setup_prompt = "You are Step 1 of Crimson's onboarding (a pure-Blood coding agent with Blood Code Mode & crsh shell). Do NOT use tools, do NOT explore, read files, or run commands, and do NOT edit any files — answer only from the context below. Workspace: ${opts.workspace}. Detected CLIs on this PC: ${detected_list}. Context:\n${ws_hint}\nGive a concise setup brief (max 6 short bullets): (1) workspace stack & check/test command, (2) how to pair OpenCode with Antigravity (agy), Muse, and ChatGPT (codex) here, and (3) one practical Blood Code Mode tip."
         let spec = CliRunSpec {
             cli_id: "opencode",
             model: chosen_model.clone(),
@@ -168,7 +192,32 @@ pub fn run_opencode_onboarding_setup(
             prompt: setup_prompt,
             archived: true,
         }
-        match stream_cli_turn(spec, base_env, opts.timeout_sec, { _ => () }, should_cancel) {
+        // Stream live progress (throttled to ~1 update / 2s with an elapsed
+        // clock) so a slow model pass never looks like a hung wizard.
+        let step4_t0 = std.sys.Clock.now()
+        let step4_last_emit = Shared.new_atomic<u64>(0u64)
+        defer Shared.release_atomic(move step4_last_emit)
+        match stream_cli_turn(spec, base_env, opts.timeout_sec, { delta =>
+            let now = std.sys.Clock.now()
+            let due = Shared.with(step4_last_emit, { a =>
+                let last = a.load(.SeqCst)
+                if last == 0u64 || now >= last + 2_000_000_000u64 {
+                    a.store(now, .SeqCst)
+                    true
+                } else {
+                    false
+                }
+            })
+            if due {
+                let secs = (now - step4_t0) / 1_000_000_000u64
+                let snippet = first_onboarding_line(delta)
+                if snippet.is_empty() {
+                    on_progress("Step 4/4: OpenCode is analyzing workspace… (${secs}s)")
+                } else {
+                    on_progress("Step 4/4: OpenCode: ${snippet} (${secs}s)")
+                }
+            }
+        }, should_cancel) {
             .Ok(turn) => {
                 if turn.cancelled {
                     log.push_str("\nOpenCode bootstrap pass was cancelled (local setup still completed).\n")

@@ -1,0 +1,252 @@
+namespace crimson
+
+/// Semantic visual variants for Crimson's faceted Ruby Glass GPU capsule shader (`0x57`).
+@derive(Copy, Eq)
+pub enum RubyGlassVariant {
+    /// Rich cut-ruby crystal CTA (`+ New Session`, Send, Save Name, Setup, Approve).
+    Hero
+    /// Smoked obsidian-ruby translucent glass bubble for user chat messages.
+    Bubble
+    /// Miniature cut-gemstone glass capsule for status/mode pills (`BUILD`, `AUTO`, `CODE`, `git`, `Terminal`).
+    Pill
+    /// Restrained smoked-slate active session card kissed with ruby rim optics.
+    Session
+}
+
+priv fn ruby_variant_f32(variant: RubyGlassVariant) -> f32 {
+    match variant {
+        .Hero => 0.10
+        .Bubble => 0.40
+        .Pill => 0.65
+        .Session => 0.90
+    }
+}
+
+/// Attaches our `0x57` faceted Ruby Glass HLSL shader to the enclosing open container.
+/// The enclosing container MUST declare `clip_children: true` and `border_w: 0.0` so `pkg/ui`
+/// supplies the exact runtime squircle/capsule `Clip { rect, radii }` in `scissors[t.meta.x]`.
+pub fn draw_ruby_glass_layer(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    variant: RubyGlassVariant,
+    tint: ui.Color,
+    hover_amt: f32,
+) {
+    if !s.shader_ready || s.fx == .Off { return }
+    let (ca0, cb0, cc0) = gui_pack_shader_params(s)
+    let ca = ui.Color { r: ca0.r, g: ca0.g, b: ruby_variant_f32(variant), a: 1.0 }
+    let cb = ui.Color { r: hover_amt, g: cb0.g, b: cb0.b, a: 1.0 }
+    let cc = ui.Color { r: tint.r, g: tint.g, b: tint.b, a: cc0.a }
+    // Triangle covers any capsule up to 2400x2400 pt; tri_vs locks strictly to scissors[t.meta.x].
+    let tri = ui.engine.tri_inst(
+        0.0, 0.0,
+        2400.0, 0.0,
+        0.0, 2400.0,
+        ca, cb, cc,
+        1.0,
+        ui.engine.NO_CLIP,
+        SHADER_TAG_RUBY_GLASS,
+    )
+    v.tri(tri)
+}
+
+/// Declarative spec for a Ruby Glass capsule container style.
+@derive(Copy)
+pub struct RubyCapsuleStyleSpec {
+    pub variant: RubyGlassVariant
+    pub tint: ui.Color
+    pub radius: f32 = 9.0
+    pub corners: ui.CornerShape = .Squircle
+    pub pad: ui.Insets = ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+    pub shadow: bool = false
+    pub fade_enter: bool = false
+    pub enter_dy: f32 = 0.0
+    pub animate: bool = true
+}
+
+/// Builds a `ui.StyleId` for a Ruby Glass capsule container.
+/// When D3D12 custom shaders are live, sets `clip_children: true` + `border_w: 0.0` so our `0x57`
+/// faceted Ruby Glass shader fills 100% of the rounded squircle/capsule (keeping optional Wallace
+/// shadow on hero CTAs). When shaders are off (`fx == .Off` / headless tests), falls back cleanly
+/// to `pkg/ui`'s native `ui.Glass.Pill` + `ui.GlassRim` optics so capsules still feel glassy.
+pub fn gui_ruby_capsule_style(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    c: GuiColors,
+    spec: RubyCapsuleStyleSpec,
+) -> ui.StyleId {
+    let shader_live = s.shader_ready && s.fx != .Off
+    if shader_live {
+        return v.style(ui.Style {
+            bg: if spec.shadow { .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) } else { .None },
+            border_w: 0.0,
+            radius: spec.radius,
+            corners: spec.corners,
+            pad: spec.pad,
+            clip_children: true,
+            shadow_blur: if spec.shadow { 14.0 } else { 0.0 },
+            shadow_dy: if spec.shadow { 4.0 } else { 0.0 },
+            shadow_alpha: if spec.shadow { if c.is_light { 0.16 } else { 0.36 } } else { 0.0 },
+            animate: spec.animate,
+            fade_enter: spec.fade_enter,
+            enter_dy: spec.enter_dy,
+        })
+    }
+
+    // Native pkg/ui Liquid Glass fallback (when shaders are off or running headless tests)
+    let fallback_bg = match spec.variant {
+        .Hero => ui.Color.mix_srgb(spec.tint, c.bg, if c.is_light { 0.06 } else { 0.18 })
+        .Bubble => if c.is_light {
+            ui.Color.over_srgb(c.card_elev, spec.tint, 0.12)
+        } else {
+            ui.Color.over_srgb(c.card_elev, spec.tint, 0.22)
+        }
+        .Pill => if c.is_light {
+            ui.Color.over_srgb(c.card, spec.tint, 0.14)
+        } else {
+            ui.Color.over_srgb(c.card, spec.tint, 0.24)
+        }
+        .Session => c.card_elev
+    }
+    let fallback_hover = match spec.variant {
+        .Hero => ui.Color.mix_srgb(spec.tint, c.on_accent, 0.16)
+        .Bubble => fallback_bg
+        .Pill => ui.Color.over_srgb(c.hover, spec.tint, 0.28)
+        .Session => c.hover
+    }
+    let rim_col = ui.Color.mix_srgb(spec.tint, c.on_accent, if c.is_light { 0.25 } else { 0.45 }).with_alpha(
+        match spec.variant {
+            .Hero => 0.62
+            .Bubble => 0.40
+            .Pill => 0.55
+            .Session => 0.38
+        },
+    )
+    let rim = ui.GlassRim {
+        width: 1.0,
+        glow_spread: 6.0,
+        glow: match spec.variant {
+            .Hero => 0.16
+            .Pill => 0.12
+            .Bubble => 0.08
+            .Session => 0.06
+        },
+        prism: 0.20,
+        sheen: 0.85,
+        corner: 0.72,
+        wash: match spec.variant {
+            .Hero => 0.16
+            .Pill => 0.12
+            .Bubble => 0.06
+            .Session => 0.05
+        },
+    }
+    v.style(ui.Style {
+        bg: .Some(fallback_bg),
+        hover_bg: .Some(fallback_hover),
+        border: .Some(rim_col),
+        border_w: 1.0,
+        radius: spec.radius,
+        corners: spec.corners,
+        pad: spec.pad,
+        glass: .Pill,
+        glass_rim: .Some(rim),
+        clip_children: true,
+        animate: spec.animate,
+        fade_enter: spec.fade_enter,
+        enter_dy: spec.enter_dy,
+    })
+}
+
+/// Spec for a clickable Ruby Glass capsule button.
+pub struct RubyCapsuleBtnSpec {
+    pub key: str
+    pub label: str
+    pub variant: RubyGlassVariant
+    pub tint: ui.Color
+    pub w: ui.Sizing = .Hug
+    pub h: ui.Sizing = .Hug
+    pub radius: f32 = 8.0
+    pub corners: ui.CornerShape = .Squircle
+    pub pad: ui.Insets = ui.Insets { left: 10.0, top: 4.5, right: 10.0, bottom: 4.5, specified: true }
+    pub font: ui.Font = ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+    pub text_col: ui.Color = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    pub shadow: bool = false
+}
+
+/// Renders an interactive clickable Ruby Glass capsule button with live hover fire response.
+pub fn draw_ruby_capsule_btn(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    c: GuiColors,
+    spec: RubyCapsuleBtnSpec,
+    move msg: GuiMsg,
+) {
+    let bid = v.scope_id().child(spec.key)
+    let hovered = v.hover_within(bid)
+    let box_st = gui_ruby_capsule_style(s, mut v, c, RubyCapsuleStyleSpec {
+        variant: spec.variant,
+        tint: spec.tint,
+        radius: spec.radius,
+        corners: spec.corners,
+        pad: spec.pad,
+        shadow: spec.shadow,
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(spec.text_col),
+        font: spec.font,
+    })
+    v.row(spec.key, ui.Box {
+        w: spec.w,
+        h: spec.h,
+        align: .Center,
+        justify: .Center,
+        style: box_st,
+    }) { mut v =>
+        v.on_click(move msg)
+        draw_ruby_glass_layer(s, mut v, spec.variant, spec.tint, if hovered { 0.80 } else { 0.0 })
+        v.text("t", spec.label, txt_st)
+    }
+}
+
+/// Spec for a display-only cut-gemstone glass pill (e.g. `git · main`, `v0.3.1`).
+pub struct RubyCapsulePillSpec {
+    pub key: str
+    pub label: str
+    pub tint: ui.Color
+    pub radius: f32 = 8.0
+    pub corners: ui.CornerShape = .Squircle
+    pub pad: ui.Insets = ui.Insets { left: 9.0, top: 3.0, right: 9.0, bottom: 3.0, specified: true }
+    pub font: ui.Font = ui.Font.sized(11.0, ui.FACE_BOLD)
+    pub text_col: ui.Color = ui.Color.from_rgb(0xFFFFFF, 1.0)
+}
+
+/// Renders a display-only cut-gemstone glass pill (e.g. `git · main`, `v0.3.1`).
+pub fn draw_ruby_capsule_pill(
+    s: GuiState,
+    mut v: ui.View<GuiMsg>,
+    c: GuiColors,
+    spec: RubyCapsulePillSpec,
+) {
+    let box_st = gui_ruby_capsule_style(s, mut v, c, RubyCapsuleStyleSpec {
+        variant: .Pill,
+        tint: spec.tint,
+        radius: spec.radius,
+        corners: spec.corners,
+        pad: spec.pad,
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(spec.text_col),
+        font: spec.font,
+    })
+    v.row(spec.key, ui.Box {
+        w: .Hug,
+        h: .Hug,
+        align: .Center,
+        justify: .Center,
+        style: box_st,
+    }) { mut v =>
+        draw_ruby_glass_layer(s, mut v, .Pill, spec.tint, 0.0)
+        v.text("t", spec.label, txt_st)
+    }
+}

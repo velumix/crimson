@@ -28,7 +28,20 @@ $subsysOff = $peOff + 24 + 68
 $subBytes = [BitConverter]::GetBytes($targetVal)
 $bytes[$subsysOff] = $subBytes[0]
 $bytes[$subsysOff + 1] = $subBytes[1]
-[System.IO.File]::WriteAllBytes($ExePath, $bytes)
+
+function Write-BytesWithRetry([string]$Path, [byte[]]$Data) {
+    for ($attempt = 1; $attempt -le 8; $attempt++) {
+        try {
+            [System.IO.File]::WriteAllBytes($Path, $Data)
+            return
+        } catch [System.IO.IOException] {
+            if ($attempt -eq 8) { throw }
+            Start-Sleep -Milliseconds (150 * $attempt)
+        }
+    }
+}
+
+Write-BytesWithRetry -Path $ExePath -Data $bytes
 
 # Recompute PE OptionalHeader.CheckSum cleanly
 Add-Type -TypeDefinition @"
@@ -47,7 +60,14 @@ if ($rc -eq 0) {
     $csumOff = $peOff + 24 + 64
     $csBytes = [BitConverter]::GetBytes($newSum)
     [Array]::Copy($csBytes, 0, $bytes, $csumOff, 4)
-    [System.IO.File]::WriteAllBytes($ExePath, $bytes)
+    Write-BytesWithRetry -Path $ExePath -Data $bytes
+}
+
+# Verify written PE Subsystem header so a silent failure can never leave a console binary behind
+$verifyBytes = [System.IO.File]::ReadAllBytes($ExePath)
+$actualVal = [BitConverter]::ToUInt16($verifyBytes, $subsysOff)
+if ($actualVal -ne $targetVal) {
+    throw "PE Subsystem verification failed on ${ExePath}: expected $targetVal ($Subsystem), got $actualVal"
 }
 
 Write-Host "Set PE Subsystem=$Subsystem ($targetVal) on $ExePath" -ForegroundColor Green

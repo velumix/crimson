@@ -30,20 +30,12 @@ priv fn gui_modal_card_style(mut v: ui.View<GuiMsg>, c: GuiColors, border_col: u
     })
 }
 
-priv fn draw_gui_approval_modal(pa: PendingApproval, mut v: ui.View<GuiMsg>, c: GuiColors) {
+priv fn draw_gui_approval_modal(s: GuiState, pa: PendingApproval, mut v: ui.View<GuiMsg>, c: GuiColors) {
     let backdrop_st = gui_modal_backdrop_style(mut v, c)
     let card_st = gui_modal_card_style(mut v, c, c.orange)
     let title_st = v.style(ui.Style {
         color: .Some(c.text),
         font: ui.Font.sized(16.0, ui.FACE_BOLD),
-    })
-    let tool_st = v.style(ui.Style {
-        bg: .Some(c.warn_soft),
-        color: .Some(c.orange),
-        font: ui.Font.sized(12.0, ui.FACE_BOLD),
-        pad: ui.Insets.xy(9.0, 4.0),
-        radius: 6.0,
-        corners: .Squircle,
     })
     let prev_st = v.style(ui.Style {
         bg: .Some(c.code_bg),
@@ -56,37 +48,62 @@ priv fn draw_gui_approval_modal(pa: PendingApproval, mut v: ui.View<GuiMsg>, c: 
         color: .Some(c.text),
         font: ui.Font { scale: 12.2 / 13.0, face: ui.FACE_MONO, size_pt: 12.2, explicit_face: true, line_height: 18.0 },
     })
-    let ok_btn_st = v.style(ui.Style {
-        bg: .Some(c.ok),
-        hover_bg: .Some(ui.Color.mix_srgb(c.ok, c.on_accent, 0.16)),
-        color: .Some(ui.Color.from_rgb(0x09110D, 1.0)),
-        font: ui.Font.sized(12.5, ui.FACE_BOLD),
-        pad: ui.Insets.xy(16.0, 8.0),
-        radius: 8.0,
-        corners: .Squircle,
-    })
-    let deny_btn_st = v.style(ui.Style {
-        bg: .Some(c.danger),
-        hover_bg: .Some(ui.Color.mix_srgb(c.danger, c.on_accent, 0.16)),
-        color: .Some(c.on_accent),
-        font: ui.Font.sized(12.5, ui.FACE_BOLD),
-        pad: ui.Insets.xy(16.0, 8.0),
-        radius: 8.0,
-        corners: .Squircle,
-    })
 
     v.col("modal_approval", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         v.col("card", ui.Box { w: .Fixed { pt: 620.0 }, max_w: 660.0, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
             v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
                 v.text("t", "Approve Mutating Tool?", title_st)
-                v.text("tool", "⚙ ${pa.name}", tool_st)
+                draw_ruby_capsule_pill(s, mut v, c, RubyCapsulePillSpec {
+                    key: "tool",
+                    label: "⚙ ${pa.name}",
+                    tint: c.orange,
+                    radius: 7.0,
+                    corners: .Squircle,
+                    pad: ui.Insets.xy(10.0, 4.0),
+                    font: ui.Font.sized(12.0, ui.FACE_BOLD),
+                    text_col: if c.is_light { c.orange } else { ui.Color.mix_srgb(c.orange, c.on_accent, 0.58) },
+                })
             }
             v.scroll("prev_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 240.0, style: prev_st }) { mut v =>
                 v.text_box("prev", pa.preview, .Fill, .Hug, code_st)
             }
             v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
-                v.button_styled("deny", "Deny  [N / Esc]", deny_btn_st, .ApproveTool { approved: false })
-                v.button_styled("allow", "Approve  [Y / Enter]", ok_btn_st, .ApproveTool { approved: true })
+                draw_ruby_capsule_btn(
+                    s,
+                    mut v,
+                    c,
+                    RubyCapsuleBtnSpec {
+                        key: "deny",
+                        label: "Deny  [N / Esc]",
+                        variant: .Hero,
+                        tint: c.accent,
+                        radius: 8.5,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(16.0, 8.0),
+                        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+                        text_col: c.on_accent,
+                        shadow: true,
+                    },
+                    .ApproveTool { approved: false },
+                )
+                draw_ruby_capsule_btn(
+                    s,
+                    mut v,
+                    c,
+                    RubyCapsuleBtnSpec {
+                        key: "allow",
+                        label: "Approve  [Y / Enter]",
+                        variant: .Hero,
+                        tint: ui.Color.mix_srgb(c.ok, ui.Color.from_rgb(0x059669, 1.0), 0.55),
+                        radius: 8.5,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(16.0, 8.0),
+                        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+                        text_col: c.on_accent,
+                        shadow: true,
+                    },
+                    .ApproveTool { approved: true },
+                )
             }
         }
     }
@@ -157,17 +174,6 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
         corners: .Squircle,
         pad: ui.Insets.xy(12.0, 10.0),
     })
-    let prim_btn_st = v.style(ui.Style {
-        bg: .Some(c.accent),
-        hover_bg: .Some(c.accent_hi),
-        pressed_bg: .Some(ui.Color.mix_srgb(c.accent, c.bg, 0.22)),
-        color: .Some(c.on_accent),
-        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
-        pad: ui.Insets.xy(14.0, 10.0),
-        radius: 9.0,
-        corners: .Squircle,
-        animate: true,
-    })
     let sec_btn_st = v.style(ui.Style {
         bg: .Some(c.card_elev),
         hover_bg: .Some(c.hover),
@@ -191,18 +197,6 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
         radius: 7.0,
         corners: .Squircle,
     })
-    let step_pill_st = v.style(ui.Style {
-        bg: .Some(c.accent_soft),
-        border: .Some(c.accent.with_alpha(0.35)),
-        border_w: 1.0,
-        pad: ui.Insets.xy(8.0, 2.5),
-        radius: 10.0,
-        corners: .Capsule,
-    })
-    let step_txt_st = v.style(ui.Style {
-        color: .Some(c.accent_hi),
-        font: ui.Font.sized(10.5, ui.FACE_BOLD),
-    })
     let sec_lbl_st = v.style(ui.Style {
         color: .Some(c.muted),
         font: ui.Font.sized(10.5, ui.FACE_BOLD),
@@ -215,15 +209,6 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
         color: .Some(c.muted),
         font: ui.Font.sized(11.5, ui.FACE_REGULAR),
     })
-    let ok_pill_st = v.style(ui.Style {
-        bg: .Some(c.ok_soft),
-        border: .Some(c.ok.with_alpha(0.4)),
-        border_w: 1.0,
-        pad: ui.Insets.xy(8.0, 2.5),
-        radius: 10.0,
-        corners: .Capsule,
-    })
-    let ok_pill_txt = v.style(ui.Style { color: .Some(c.ok), font: ui.Font.sized(10.2, ui.FACE_BOLD) })
     let off_pill_st = v.style(ui.Style {
         bg: .Some(c.card),
         border: .Some(c.border_soft),
@@ -233,7 +218,7 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
         corners: .Capsule,
     })
     let off_pill_txt = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(10.2, ui.FACE_MEDIUM) })
-    let ok_st = v.style(ui.Style { color: .Some(c.ok), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    let cur_ob_stage: u8 = if s.ob_step_idx > 0u8 { s.ob_step_idx } else { gui_parse_onboarding_stage(s.app.onboarding_status) }
 
     let title = if s.app.onboarding_step == 2u8 {
         "Setting Up Crimson…"
@@ -243,7 +228,7 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
         "Welcome to Crimson"
     }
     let step_lbl = if s.app.onboarding_step == 2u8 {
-        "Initializing"
+        "Step ${cur_ob_stage} of 4"
     } else if s.app.onboarding_step == 1u8 {
         "Step 2 of 2"
     } else {
@@ -254,33 +239,212 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
         v.col("card", ui.Box { w: .Fixed { pt: 660.0 }, h: .Hug, gap: 13.0, style: card_st }) { mut v =>
             v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
                 v.row("hleft", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    if !s.logo_img.is_none() {
+                    if !s.logo_img.is_none() && s.app.onboarding_step != 2u8 {
                         v.image("ob_logo", ui.Size { w: 28.0, h: 28.0 }, s.logo_img)
                     }
                     v.text("t", title, title_st)
-                    v.row("sp", ui.Box { w: .Hug, h: .Hug, style: step_pill_st }) { mut v =>
-                        v.text("st", step_lbl, step_txt_st)
-                    }
+                    draw_ruby_capsule_pill(s, mut v, c, RubyCapsulePillSpec {
+                        key: "sp",
+                        label: step_lbl,
+                        tint: c.accent,
+                        radius: 10.0,
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(9.0, 3.0),
+                        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+                        text_col: if c.is_light { c.accent } else { ui.Color.mix_srgb(c.accent, c.on_accent, 0.72) },
+                    })
                 }
                 if s.app.onboarding_step != 2u8 {
                     v.button_styled("close", "Skip  Esc", skip_btn_st, .CloseSetupWizard)
+                } else {
+                    let secs = s.ob_enter_s.to_u64()
+                    let mins = secs / 60u64
+                    let rem = secs % 60u64
+                    let time_s = if rem < 10u64 { "${mins}:0${rem}" } else { "${mins}:${rem}" }
+                    let pct = (std.num.max(0.05f32, s.ob_progress) * 100.0 + 0.5).to_u64()
+                    let clamped_pct = if pct > 99u64 { 99u64 } else { pct }
+                    let meta_mono_st = v.style(ui.Style {
+                        color: .Some(c.muted),
+                        font: ui.Font.sized(11.2, ui.FACE_MONO),
+                    })
+                    v.text("ob_timer", "${clamped_pct}%  ·  ${time_s}", meta_mono_st)
                 }
             }
 
             if s.app.onboarding_step == 2u8 {
                 let st_txt = if s.app.onboarding_status.is_empty() {
-                    "Initializing OpenCode setup & Blood Code Mode SDK…"
+                    "Detecting installed AI CLIs & preparing Blood Code Mode…"
                 } else {
                     s.app.onboarding_status.clone()
                 }
-                v.row("prog_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: list_box_st }) { mut v =>
-                    if (s.shader_ready && s.fx != .Off) || !s.logo_img.is_none() {
-                        draw_gui_dot_status(s, mut v, "ob_led", 24.0, 24.0, 0.92, c)
+                let prog = if s.ob_progress < 0.06 { 0.06 } else if s.ob_progress > 0.99 { 0.99 } else { s.ob_progress }
+                let shader_live = s.shader_ready && s.fx != .Off
+                let ent_raw = if s.fx != .Motion { 1.0f32 } else { std.num.min(1.0f32, s.ob_enter_s / 0.38) }
+                let ent_inv = 1.0f32 - ent_raw
+                let ent_ease = 1.0f32 - ent_inv * ent_inv * ent_inv
+                let stage_sz: f32 = 148.0
+                let gem_sz: f32 = 50.0 + 12.0 * ent_ease
+                let float_dy = if s.fx == .Motion { -std.f32.sin(s.anim_time_s * 2.3) * 2.0 } else { 0.0 }
+                let lift_dy = (1.0f32 - ent_ease) * 6.0 + float_dy
+                let pad_top = if lift_dy > 0.0 { lift_dy * 2.0 } else { 0.0 }
+                let pad_bot = if lift_dy < 0.0 { (-lift_dy) * 2.0 } else { 0.0 }
+                let gem_wrap_st = v.style(ui.Style {
+                    pad: ui.Insets { left: 0.0, top: pad_top, right: 0.0, bottom: pad_bot, specified: true },
+                })
+                let (ca0, cb0, cc) = gui_pack_shader_params(s)
+                let ca_ob = ui.Color { r: ca0.r, g: ca0.g, b: prog, a: ca0.a }
+                let cb_halo = ui.Color { r: 1.0, g: cb0.g, b: cb0.b, a: cb0.a }
+                let cb_glint = ui.Color { r: 1.0, g: gem_sz / stage_sz, b: cb0.b, a: cb0.a }
+
+                let live_lbl_st = v.style(ui.Style {
+                    color: .Some(c.text),
+                    font: ui.Font.aligned(12.6, ui.FACE_MEDIUM, .Center),
+                })
+                let step_done_ic = v.style(ui.Style {
+                    color: .Some(c.ok),
+                    font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center),
+                })
+                let step_pend_ic = v.style(ui.Style {
+                    color: .Some(c.muted.with_alpha(0.5)),
+                    font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Center),
+                })
+                let step_act_dot = v.style(ui.Style {
+                    bg: .Some(ui.Color.mix_srgb(c.accent, c.accent_hi, 0.35 + 0.35 * std.f32.sin(s.anim_time_s * 4.0))),
+                    corners: .Circle,
+                })
+                let step_done_txt = v.style(ui.Style {
+                    color: .Some(c.text_soft),
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                })
+                let step_act_txt = v.style(ui.Style {
+                    color: .Some(c.text),
+                    font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD),
+                })
+                let step_pend_txt = v.style(ui.Style {
+                    color: .Some(c.muted),
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                })
+                let rail_w: f32 = 622.0
+                let rail_h: f32 = 5.0
+
+                // 1. Centered Ruby Crystal Medallion Stage + Live Status Caption
+                v.col("ob_hero_stage", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    align: .Center,
+                    gap: 8.0,
+                    pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 4.0, specified: true },
+                }) { mut v =>
+                    v.stack("ob_medallion", ui.Box { w: .Fixed { pt: stage_sz }, h: .Fixed { pt: stage_sz } }) { mut v =>
+                        if shader_live {
+                            v.canvas_static("ob_halo", ui.Size { w: stage_sz, h: stage_sz }) { mut canvas =>
+                                canvas.tri(
+                                    ui.canvas.Pt.new(0.0, 0.0),
+                                    ui.canvas.Pt.new(stage_sz, 0.0),
+                                    ui.canvas.Pt.new(0.0, stage_sz),
+                                    ca_ob, cb_halo, cc,
+                                    SHADER_TAG_DOT_BOOT,
+                                )
+                            }
+                        }
+                        v.col("ob_gem_wrap", ui.Box {
+                            w: .Fixed { pt: stage_sz },
+                            h: .Fixed { pt: stage_sz },
+                            justify: .Center,
+                            align: .Center,
+                            style: gem_wrap_st,
+                        }) { mut v =>
+                            if !s.logo_img.is_none() {
+                                v.image("ob_gem", ui.Size { w: gem_sz, h: gem_sz }, s.logo_img)
+                            }
+                        }
+                        if shader_live {
+                            v.canvas_static("ob_glint", ui.Size { w: stage_sz, h: stage_sz }) { mut canvas =>
+                                canvas.tri(
+                                    ui.canvas.Pt.new(0.0, 0.0),
+                                    ui.canvas.Pt.new(stage_sz, 0.0),
+                                    ui.canvas.Pt.new(0.0, stage_sz),
+                                    ca_ob, cb_glint, cc,
+                                    SHADER_TAG_BOOT_GLINT,
+                                )
+                            }
+                        }
                     }
-                    v.text_box("prog", st_txt, .Fill, .Hug, ok_st)
+                    v.text_box("prog", gui_clip_str(st_txt, 82u64), .Fill, .Hug, live_lbl_st)
                 }
-                v.text_box("desc", "OpenCode is inspecting this workspace while Crimson prepares Blood Code Mode and multi-CLI routing.", .Fill, .Hug, body_st)
-                v.row("acts", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+
+                // 2. Full-Width Precision GPU Shimmer Progress Rail
+                if shader_live {
+                    v.canvas_static("ob_bar", ui.Size { w: rail_w, h: rail_h }) { mut canvas =>
+                        canvas.tri(
+                            ui.canvas.Pt.new(0.0, 0.0),
+                            ui.canvas.Pt.new(rail_w, 0.0),
+                            ui.canvas.Pt.new(0.0, rail_h),
+                            ca_ob, cb_halo, cc,
+                            SHADER_TAG_BOOT_BAR,
+                        )
+                    }
+                } else {
+                    let tr_st = v.style(ui.Style { bg: .Some(c.border_soft), radius: 2.5, corners: .Capsule, clip_children: true })
+                    let fl_st = v.style(ui.Style { bg: .Some(c.accent), radius: 2.5, corners: .Capsule })
+                    v.row("ob_track", ui.Box { w: .Fill, h: .Fixed { pt: rail_h }, style: tr_st }) { mut v =>
+                        v.rect("ob_fill", ui.Box { w: .Fixed { pt: std.num.max(12.0f32, rail_w * prog) }, h: .Fill, style: fl_st })
+                    }
+                }
+
+                // 3. Structured 4-Stage Live Milestone Checklist (matches run_opencode_onboarding_setup 1:1)
+                let stages: [(u8, str, str); 4] = [
+                    (1u8, "Detect installed AI CLIs", "OpenCode · Antigravity · Muse · ChatGPT"),
+                    (2u8, "Inspect OpenCode & MCP", "Version, stored auth, ready models & MCP servers"),
+                    (3u8, "Initialize Blood Code Mode", ".crimson/codemode/sdk.blood & mcp.json"),
+                    (4u8, "Tailor workspace setup", "Analyze stack & multi-CLI workflow"),
+                ]
+                v.col("ob_steps", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: list_box_st }) { mut v =>
+                    for si in 0u64..4u64 {
+                        let (snum, stitle, sdesc) = stages[si]
+                        let is_done = cur_ob_stage > snum
+                        let is_act = cur_ob_stage == snum
+                        let row_st = if is_act {
+                            gui_ruby_capsule_style(s, mut v, c, RubyCapsuleStyleSpec {
+                                variant: .Session,
+                                tint: c.accent,
+                                radius: 8.0,
+                                corners: .Squircle,
+                                pad: ui.Insets.xy(10.0, 6.5),
+                            })
+                        } else {
+                            v.style(ui.Style {
+                                bg: .Some(c.code_bg),
+                                radius: 8.0,
+                                corners: .Squircle,
+                                pad: ui.Insets.xy(10.0, 6.0),
+                            })
+                        }
+                        v.row_ix(si, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                            if is_act {
+                                draw_ruby_glass_layer(s, mut v, .Session, c.accent, 0.25)
+                            }
+                            v.row("sl", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                if is_done {
+                                    v.text_box("ic", "✓", .Fixed { pt: 14.0 }, .Hug, step_done_ic)
+                                } else if is_act {
+                                    v.row("dw", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
+                                        v.rect("ad", ui.Box { w: .Fixed { pt: 6.5 }, h: .Fixed { pt: 6.5 }, style: step_act_dot })
+                                    }
+                                } else {
+                                    v.text_box("ic", "○", .Fixed { pt: 14.0 }, .Hug, step_pend_ic)
+                                }
+                                v.text("nm", stitle, if is_act { step_act_txt } else if is_done { step_done_txt } else { step_pend_txt })
+                            }
+                            let right_txt = if is_done { "Done" } else if is_act { "Running…" } else { sdesc }
+                            v.text("ds", gui_clip_str(right_txt, 42u64), if is_done { step_done_ic } else { cli_hint_st })
+                        }
+                    }
+                }
+
+                // 4. Clean footer bar
+                v.row("acts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("hint", "Preparing Blood Code Mode & multi-CLI routing · Cancel anytime", cli_hint_st)
                     v.button_styled("cancel", "Cancel  Esc", sec_btn_st, .CancelRequest)
                 }
             } else if s.app.onboarding_step == 1u8 {
@@ -312,8 +476,21 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
                                 v.text("n", cname, cli_name_st)
                                 v.text("d", cdesc, cli_hint_st)
                             }
-                            v.row("b", ui.Box { w: .Hug, h: .Hug, style: if inst { ok_pill_st } else { off_pill_st } }) { mut v =>
-                                v.text("bt", if inst { "READY" } else { "NOT FOUND" }, if inst { ok_pill_txt } else { off_pill_txt })
+                            if inst {
+                                draw_ruby_capsule_pill(s, mut v, c, RubyCapsulePillSpec {
+                                    key: "b",
+                                    label: "READY",
+                                    tint: c.ok,
+                                    radius: 10.0,
+                                    corners: .Capsule,
+                                    pad: ui.Insets.xy(9.0, 2.5),
+                                    font: ui.Font.sized(10.0, ui.FACE_BOLD),
+                                    text_col: if c.is_light { c.ok } else { ui.Color.mix_srgb(c.ok, c.on_accent, 0.58) },
+                                })
+                            } else {
+                                v.row("b", ui.Box { w: .Hug, h: .Hug, style: off_pill_st }) { mut v =>
+                                    v.text("bt", "NOT FOUND", off_pill_txt)
+                                }
                             }
                         }
                     }
@@ -343,148 +520,49 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
                                 v.text("nm", cli.label, cli_name_st)
                                 v.text("bin", "(${cli.binary}) · ${cli.role_hint}", cli_hint_st)
                             }
-                            v.row("st", ui.Box { w: .Hug, h: .Hug, style: if cli.installed { ok_pill_st } else { off_pill_st } }) { mut v =>
-                                v.text("t", if cli.installed { "READY" } else { "NOT ON PATH" }, if cli.installed { ok_pill_txt } else { off_pill_txt })
+                            if cli.installed {
+                                draw_ruby_capsule_pill(s, mut v, c, RubyCapsulePillSpec {
+                                    key: "st",
+                                    label: "READY",
+                                    tint: c.ok,
+                                    radius: 10.0,
+                                    corners: .Capsule,
+                                    pad: ui.Insets.xy(9.0, 2.5),
+                                    font: ui.Font.sized(10.0, ui.FACE_BOLD),
+                                    text_col: if c.is_light { c.ok } else { ui.Color.mix_srgb(c.ok, c.on_accent, 0.58) },
+                                })
+                            } else {
+                                v.row("st", ui.Box { w: .Hug, h: .Hug, style: off_pill_st }) { mut v =>
+                                    v.text("t", "NOT ON PATH", off_pill_txt)
+                                }
                             }
                         }
                     }
                 }
-                v.button_box("oc_full", "Setup with OpenCode  (Recommended · Workspace + Blood Code Mode)", .Fill, .Hug, prim_btn_st, .StartOpenCodeSetup { with_ai: true })
+                draw_ruby_capsule_btn(
+                    s,
+                    mut v,
+                    c,
+                    RubyCapsuleBtnSpec {
+                        key: "oc_full",
+                        label: "Setup with OpenCode  (Recommended · Workspace + Blood Code Mode)",
+                        variant: .Hero,
+                        tint: c.accent,
+                        w: .Fill,
+                        radius: 9.5,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(14.0, 10.0),
+                        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
+                        text_col: c.on_accent,
+                        shadow: true,
+                    },
+                    .StartOpenCodeSetup { with_ai: true },
+                )
                 v.row("more_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     v.button_box("oc_quick", "Quick-Start OpenCode", .Fill, .Hug, sec_btn_st, .StartOpenCodeSetup { with_ai: false })
                     v.button_box("other_cli", "Other CLIs…", .Hug, .Hug, sec_btn_st, .SetupSelectStep { step: 1u8 })
                     v.button_box("pick_model", "Cloud / Local Models…", .Hug, .Hug, sec_btn_st, .OpenModelPicker)
                     v.button_box("api_pal", "OAuth / Commands…", .Hug, .Hug, sec_btn_st, .OpenPalette)
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_gui_model_picker(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
-    let rows = model_picker_filtered(s.app.opencode_models, s.app.model_catalog, s.app.model_query)
-    let total = rows.len()
-    let max_rows: u64 = 12
-    let sel = if s.app.model_selected < total { s.app.model_selected } else { 0u64 }
-    let win_start = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
-    let win_end = if win_start + max_rows < total { win_start + max_rows } else { total }
-
-    let backdrop_st = gui_modal_backdrop_style(mut v, c)
-    let card_st = gui_modal_card_style(mut v, c, c.accent)
-    let title_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(15.5, ui.FACE_BOLD) })
-    let sub_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
-    let info_st = v.style(ui.Style { color: .Some(c.info), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
-    let field_st = v.style(ui.Style {
-        bg: .Some(c.input_bg),
-        border: .Some(c.border),
-        pressed_border: .Some(c.accent),
-        border_w: 1.25,
-        color: .Some(c.text),
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
-        pad: ui.Insets.xy(12.0, 7.0),
-        radius: 9.0,
-        corners: .Squircle,
-    })
-    let close_st = v.style(ui.Style {
-        bg: .Some(c.card_elev),
-        hover_bg: .Some(c.hover),
-        color: .Some(c.muted),
-        hover_color: .Some(c.text),
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
-        pad: ui.Insets.xy(9.0, 4.0),
-        radius: 6.0,
-    })
-
-    v.col("modal_models", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, style: backdrop_st }) { mut v =>
-        v.col("card", ui.Box { w: .Fixed { pt: 740.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
-            v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                v.text("t", "Select Model & Provider", title_st)
-                v.button_styled("esc", "Esc", close_st, .CloseModelPicker)
-            }
-            v.field(
-                "model_filter",
-                "Filter models…  e.g. claude, gemini, gpt, opencode, ollama",
-                s.app.model_query,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
-                { move q => .SetModelQuery { query: q } },
-            )
-            v.on_key(.Up, ui.Mods {}, .ModelMove { delta: -1 })
-            v.on_key(.Down, ui.Mods {}, .ModelMove { delta: 1 })
-            v.on_key(.Enter, ui.Mods {}, .ModelConfirm)
-            v.on_key(.Escape, ui.Mods {}, .CloseModelPicker)
-
-            if s.app.models_loading {
-                v.text("loading", "Discovering live models from installed CLIs & HTTP endpoints…", info_st)
-            }
-            if s.app.cfg.provider == .CliMuse {
-                v.text("quota", format_muse_quota(s.app.muse_quota, s.now_unix_s), info_st)
-            }
-            v.text("meta", "${total} model(s) · ↑/↓ navigate · Enter or click to activate", sub_st)
-
-            v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                if total == 0u64 {
-                    v.text("none", "No models match your filter.", sub_st)
-                } else {
-                    let current_key = "${provider_label(s.app.cfg.provider)}/${s.app.cfg.model}"
-                    for vi in win_start..win_end {
-                        let e = rows[vi]
-                        let is_sel = vi == sel
-                        let row_key = "${e.provider}/${e.id}"
-                        let same_prov = provider_label(s.app.cfg.provider) == e.provider || (!e.base_url.is_empty() && e.base_url == s.app.cfg.base_url)
-                        let is_cur = row_key == current_key || (s.app.cfg.model == e.id && same_prov)
-                        let row_st = v.style(ui.Style {
-                            bg: .Some(if is_sel { c.accent_soft } else if is_cur { c.card_elev } else { c.card }),
-                            hover_bg: .Some(if is_sel { c.accent_soft } else { c.hover }),
-                            border: .Some(if is_sel { c.accent } else if is_cur { c.border } else { c.card }),
-                            border_w: if is_sel || is_cur { 1.0 } else { 0.0 },
-                            radius: 8.0,
-                            corners: .Squircle,
-                            pad: ui.Insets.xy(11.0, 7.0),
-                        })
-                        let prov_pill_st = v.style(ui.Style {
-                            bg: .Some(c.code_bg),
-                            border: .Some(c.border_soft),
-                            border_w: 1.0,
-                            pad: ui.Insets.xy(7.0, 2.5),
-                            radius: 5.0,
-                            corners: .Squircle,
-                        })
-                        let prov_txt_st = v.style(ui.Style {
-                            color: .Some(if is_sel { c.accent_hi } else { c.info }),
-                            font: ui.Font.sized(11.0, ui.FACE_MONO),
-                        })
-                        let id_st = v.style(ui.Style {
-                            color: .Some(c.text),
-                            font: ui.Font.sized(12.5, if is_sel || is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
-                        })
-                        let disp_st = v.style(ui.Style {
-                            color: .Some(c.muted),
-                            font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-                        })
-                        v.row_ix(vi, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: row_st }) { mut v =>
-                            v.on_click(.SelectModelEntry {
-                                provider: e.provider.clone(),
-                                model: e.id.clone(),
-                                base_url: e.base_url.clone(),
-                            })
-                            v.row("left", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                let mark = if is_cur { "●" } else if is_sel { "▸" } else { " " }
-                                v.text_box("mk", mark, .Fixed { pt: 14.0 }, .Hug, id_st)
-                                v.row("pv", ui.Box { w: .Fixed { pt: 94.0 }, h: .Hug, style: prov_pill_st }) { mut v =>
-                                    v.text("t", e.provider, prov_txt_st)
-                                }
-                                v.text("id", gui_clip_str(e.id, 42u64), id_st)
-                            }
-                            v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                if !e.display.is_empty() {
-                                    v.text("dp", gui_clip_str(e.display, 24u64), disp_st)
-                                }
-                                if e.reasoning {
-                                    v.text("th", "✦", prov_txt_st)
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -698,15 +776,6 @@ priv fn draw_gui_rename_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors)
         radius: 8.0,
         corners: .Squircle,
     })
-    let pri_btn_st = v.style(ui.Style {
-        bg: .Some(c.accent),
-        hover_bg: .Some(c.accent_hi),
-        color: .Some(c.on_accent),
-        font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD),
-        pad: ui.Insets.xy(16.0, 7.0),
-        radius: 8.0,
-        corners: .Squircle,
-    })
 
     v.col("modal_rename", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
         v.col("card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 11.0, style: card_st }) { mut v =>
@@ -723,7 +792,24 @@ priv fn draw_gui_rename_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors)
             v.on_key(.Escape, ui.Mods {}, .CancelRenameSession)
             v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
                 v.button_styled("cancel", "Cancel", sec_btn_st, .CancelRenameSession)
-                v.button_styled("save", "Save Name", pri_btn_st, .ConfirmRenameSession)
+                draw_ruby_capsule_btn(
+                    s,
+                    mut v,
+                    c,
+                    RubyCapsuleBtnSpec {
+                        key: "save",
+                        label: "Save Name",
+                        variant: .Hero,
+                        tint: c.accent,
+                        radius: 8.5,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(16.0, 7.5),
+                        font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD),
+                        text_col: c.on_accent,
+                        shadow: true,
+                    },
+                    .ConfirmRenameSession,
+                )
             }
         }
     }
@@ -944,15 +1030,13 @@ pub fn draw_gui_context_menu(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) 
 /// Renders whichever native GPU modal overlay is active (in priority order).
 pub fn draw_gui_modals(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
     if s.app.pending_approval is .Some(pa) {
-        draw_gui_approval_modal(pa, mut v, c)
+        draw_gui_approval_modal(s, pa, mut v, c)
     } else if s.app.oauth_prompt is .Some(info) {
         draw_gui_oauth_modal(info, mut v, c)
     } else if s.app.show_onboarding {
         draw_gui_onboarding_modal(s, mut v, c)
     } else if s.rename_session_id > 0i64 {
         draw_gui_rename_modal(s, mut v, c)
-    } else if s.app.show_model_picker {
-        draw_gui_model_picker(s, mut v, c)
     } else if s.app.show_file_picker {
         draw_gui_file_picker(s, mut v, c)
     } else if s.app.show_palette {

@@ -330,18 +330,6 @@ priv fn draw_gui_welcome(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
         color: .Some(c.text),
         font: ui.Font.sized(24.0, ui.FACE_BOLD),
     })
-    let ver_pill_st = v.style(ui.Style {
-        bg: .Some(c.accent_soft),
-        border: .Some(c.accent.with_alpha(0.45)),
-        border_w: 1.0,
-        pad: ui.Insets.xy(9.0, 3.0),
-        radius: 12.0,
-        corners: .Capsule,
-    })
-    let ver_txt_st = v.style(ui.Style {
-        color: .Some(c.accent_hi),
-        font: ui.Font.sized(11.0, ui.FACE_BOLD),
-    })
     let sub_st = v.style(ui.Style {
         color: .Some(c.text_soft),
         font: ui.Font { scale: 13.5 / 13.0, face: ui.FACE_REGULAR, size_pt: 13.5, explicit_face: true, line_height: 20.0 },
@@ -354,17 +342,6 @@ priv fn draw_gui_welcome(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
         border_w: 1.0,
         color: .Some(c.text),
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-        pad: ui.Insets.xy(11.0, 6.0),
-        radius: 8.0,
-        corners: .Squircle,
-    })
-    let primary_chip_st = v.style(ui.Style {
-        bg: .Some(c.accent_soft),
-        hover_bg: .Some(c.pressed),
-        border: .Some(c.accent.with_alpha(0.5)),
-        border_w: 1.0,
-        color: .Some(c.accent_hi),
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
         pad: ui.Insets.xy(11.0, 6.0),
         radius: 8.0,
         corners: .Squircle,
@@ -410,9 +387,16 @@ priv fn draw_gui_welcome(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
                     v.image("hero_logo", ui.Size { w: 34.0, h: 34.0 }, s.logo_img)
                 }
                 v.text("hero_title", "Crimson Studio", title_st)
-                v.row("hero_ver", ui.Box { w: .Hug, h: .Hug, style: ver_pill_st }) { mut v =>
-                    v.text("t", "v0.3.1", ver_txt_st)
-                }
+                draw_ruby_capsule_pill(s, mut v, c, RubyCapsulePillSpec {
+                    key: "hero_ver",
+                    label: "v${CRIMSON_VERSION}",
+                    tint: c.accent,
+                    radius: 12.0,
+                    corners: .Capsule,
+                    pad: ui.Insets.xy(10.0, 3.0),
+                    font: ui.Font.sized(11.0, ui.FACE_BOLD),
+                    text_col: if c.is_light { c.accent } else { ui.Color.mix_srgb(c.accent, c.on_accent, 0.72) },
+                })
             }
             v.text_box(
                 "hero_sub",
@@ -423,7 +407,23 @@ priv fn draw_gui_welcome(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
             )
             v.row("hero_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 let model_lbl = "${gui_clip_str(gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model), 28u64)} ▾"
-                v.button_styled("w_model", model_lbl, primary_chip_st, .OpenModelPicker)
+                draw_ruby_capsule_btn(
+                    s,
+                    mut v,
+                    c,
+                    RubyCapsuleBtnSpec {
+                        key: "w_model",
+                        label: model_lbl,
+                        variant: .Pill,
+                        tint: c.accent,
+                        radius: 8.5,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(11.0, 6.0),
+                        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                        text_col: if c.is_light { c.accent } else { ui.Color.mix_srgb(c.accent, c.on_accent, 0.72) },
+                    },
+                    .OpenModelPicker,
+                )
                 v.button_styled("w_files", "@ Attach File", chip_btn_st, .OpenFilePicker)
                 v.button_styled("w_term", "❯ Open crsh Terminal", chip_btn_st, .ToggleTerminal)
                 v.button_styled("w_setup", "⚙ Setup & CLIs", chip_btn_st, .OpenSetupWizard)
@@ -810,20 +810,13 @@ priv fn draw_gui_message_card(
 
     match m.role {
         .User => {
-            // Sleek right-aligned warm-accent pill bubble (zero heavy chrome or "YOU" label)
-            let pill_bg = if c.is_light {
-                ui.Color.over_srgb(c.card_elev, c.accent, 0.13)
-            } else {
-                ui.Color.over_srgb(c.card_elev, c.accent, 0.24)
-            }
-            let user_pill_st = v.style(ui.Style {
-                bg: .Some(pill_bg),
-                border: .Some(c.accent.with_alpha(if c.is_light { 0.24 } else { 0.30 })),
-                border_w: 1.0,
+            // Smoked Ruby Glass user prompt capsule (deep wine-ruby translucency, Fresnel rim, AAA text contrast)
+            let user_pill_st = gui_ruby_capsule_style(s, mut v, c, RubyCapsuleStyleSpec {
+                variant: .Bubble,
+                tint: c.accent,
                 radius: 18.0,
                 corners: .Squircle,
-                pad: ui.Insets.xy(16.0, 10.0),
-                animate: true,
+                pad: ui.Insets.xy(16.0, 10.5),
                 fade_enter: true,
                 enter_dy: 4.0,
             })
@@ -832,7 +825,10 @@ priv fn draw_gui_message_card(
                 font: gui_scaled_font(14.0, 21.5, ui.FACE_REGULAR, s.chat_zoom),
             })
             v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, align: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                let uid = v.scope_id().child("user_card")
+                let u_hov = v.hover_within(uid)
                 v.col("user_card", ui.Box { w: .Hug, h: .Hug, max_w: 620.0, style: user_pill_st }) { mut v =>
+                    draw_ruby_glass_layer(s, mut v, .Bubble, c.accent, if u_hov { 0.45 } else { 0.0 })
                     v.on_right_click(.OpenMessageMenu { idx })
                     v.text_box("utxt", m.content, .Hug, .Hug, body_st)
                 }

@@ -125,13 +125,30 @@ test "gui modals render model picker, command palette, file picker, and approval
     scene.prefer(.Instant)
     let sh = ui.FakeShell {}
 
-    // Model picker modal
-    s.app.show_model_picker = true
+    // Seamless inline capsule Provider/Model picker & Reasoning picker
+    let comp_card = ui.key("gui_stack").child("gui_root").child("gui_body").child("agent_col").child("composer_wrap").child("composer_card")
+    let _ = gui_apply_msg(mut s, .ToggleModelPicker)
+    assert s.app.show_model_picker
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
-    let model_row0 = ui.key("gui_stack").child("modal_models").child("card").child("list").index(0)
+    let cap_models = comp_card.child("capsule_models")
+    let model_row0 = cap_models.child("cm_body").child("cm_right").child("list").index(0)
+    assert scene.rect_of(cap_models.child("cm_body").child("cm_providers").child("prov_all")) is .Some(_)
     assert scene.rect_of(model_row0) is .Some(_)
     scene.input_with(mut s, .Activate { id: model_row0 }, draw_gui, on_gui_msg)
     assert !s.app.show_model_picker
+    assert !s.pending_app_msgs.is_empty()
+
+    // Inline Reasoning picker opens directly in composer capsule and selects level cleanly
+    s.pending_app_msgs = []
+    let _ = gui_apply_msg(mut s, .ToggleReasoningPicker)
+    assert s.show_reasoning_picker
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let lv_med = comp_card.child("capsule_reasoning").child("cr_pills").child("rl_3")
+    assert scene.rect_of(lv_med) is .Some(_)
+    scene.input_with(mut s, .Activate { id: lv_med }, draw_gui, on_gui_msg)
+    assert !s.show_reasoning_picker
+    assert s.app.cfg.thinking_level == .Medium
     assert !s.pending_app_msgs.is_empty()
 
     // File picker modal inserts @file into PromptEditor
@@ -490,4 +507,154 @@ test "session rename, duplicate, and delete by id persist cleanly in sqlite" {
             assert it.id != s2
         }
     }
+}
+
+test "gui ruby glass capsules render across shader-live and fallback modes without breaking click targets" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.fx = .Motion
+    s.shader_ready = true
+    s.app.active_session_id = 1
+    s.app.git_branch = "main"
+    s.app.sessions = [
+        SessionSummary { id: 1, title: "Ruby Glass Pass", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 100, completion_tokens: 50, updated_at: 1_700_000_000 },
+    ]
+    s.app.messages = [
+        ChatMessage { id: 1, session_id: 1, role: .User, content: "Test smoked ruby glass bubble" },
+    ]
+    s.app.editor.insert_text("Ready to send")
+
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    // Live shader mode: all ruby glass capsules mount and respond to activation
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let root = ui.key("gui_stack").child("gui_root")
+    let new_btn = root.child("gui_body").child("gui_sidebar").child("sidebar_inner").child("new_session")
+    let mode_btn = root.child("title_bar").child("tb_right").child("btn_mode")
+    let user_card = root.child("gui_body").child("agent_col").child("transcript_pane").child("tr_stack").child("gui_transcript").child("center_wrap").child("msg_stream").index(0).child("user_card")
+    let send_btn = root.child("gui_body").child("agent_col").child("composer_wrap").child("composer_card").child("comp_body").child("comp_bot").child("cb_right").child("btn_send")
+    assert scene.rect_of(new_btn) is .Some(_)
+    assert scene.rect_of(mode_btn) is .Some(_)
+    assert scene.rect_of(user_card) is .Some(_)
+    assert scene.rect_of(send_btn) is .Some(_)
+
+    scene.input_with(mut s, .Activate { id: mode_btn }, draw_gui, on_gui_msg)
+    assert !s.pending_app_msgs.is_empty()
+
+    // Fallback mode (shaders off): same capsules mount cleanly with native ui.Glass.Pill fallback
+    s.shader_ready = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    assert scene.rect_of(new_btn) is .Some(_)
+    assert scene.rect_of(user_card) is .Some(_)
+}
+
+test "gui categorized provider buckets filter by provider, search across all, and cycle categories" {
+    let s = GuiState.new(Config {})
+    s.app.cfg.provider = .Anthropic
+    s.app.cfg.model = "claude-sonnet-4-6"
+    s.app.detected_clis = [
+        CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", role_hint: "CLI", installed: true, resolved_path: "opencode" },
+    ]
+
+    let buckets = model_picker_provider_buckets(s.app.opencode_models, s.app.model_catalog, s.app.detected_clis)
+    assert buckets.len() >= 10u64
+    // CLI group appears first, with opencode marked installed
+    assert buckets[0].group == .Cli
+    assert buckets[0].id == "opencode" && buckets[0].installed
+
+    // Filtering strictly to anthropic returns only anthropic models
+    let anth = model_picker_filtered_by_provider(s.app.opencode_models, s.app.model_catalog, "anthropic", "")
+    assert anth.len() >= 3u64
+    for m in anth {
+        assert m.provider == "anthropic"
+    }
+
+    // Typing a query searches across ALL providers even when a specific provider tab is selected
+    let cross = model_picker_filtered_by_provider(s.app.opencode_models, s.app.model_catalog, "anthropic", "gemini")
+    assert !cross.is_empty()
+    assert cross[0].provider == "gemini"
+
+    // Opening picker pre-selects current active provider; Tab cycles smoothly across categories
+    let _ = gui_apply_msg(mut s, .ToggleModelPicker)
+    assert s.app.show_model_picker
+    assert s.model_provider_filter == "anthropic"
+    let _ = gui_apply_msg(mut s, .CycleModelProvider { delta: 1i64 })
+    assert s.model_provider_filter != "anthropic"
+    let _ = gui_apply_msg(mut s, .SelectModelProvider { provider: "" })
+    assert s.model_provider_filter.is_empty()
+
+    // Keyboard Left/Right inside inline Reasoning picker steps thinking effort cleanly
+    let _ = gui_apply_msg(mut s, .ToggleReasoningPicker)
+    assert !s.app.show_model_picker && s.show_reasoning_picker
+    s.app.cfg.thinking_level = .Medium
+    let right_key = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_RIGHT, b: 0i32, t_ns: 0u64 }
+    assert gui_try_global_shortcut(mut s, right_key)
+    assert s.app.cfg.thinking_level == .High
+    let esc_key = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ESCAPE, b: 0i32, t_ns: 0u64 }
+    assert gui_try_global_shortcut(mut s, esc_key)
+    assert !s.show_reasoning_picker
+}
+
+test "gui onboarding start animates at 60fps even with existing messages and tracks live 4-stage progress" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.fx = .Motion
+    s.shader_ready = true
+    s.app.show_onboarding = true
+    s.app.onboarding_step = 0u8
+    // Existing chat messages + active modal previously froze gui_needs_ambient_motion at 0 FPS
+    s.app.messages = [
+        ChatMessage { id: 1, session_id: 1, role: .User, content: "existing session" },
+    ]
+    let t: u64 = 1_000_000_000u64
+    s.last_anim_ns = t
+
+    // Clicking StartOpenCodeSetup flips immediately to running stage 1/4 with live flash
+    let _ = gui_apply_msg(mut s, .StartOpenCodeSetup { with_ai: true })
+    assert s.app.onboarding_step == 2u8
+    assert s.ob_step_idx == 1u8
+    assert s.ob_progress > 0.0
+
+    // Step 20 frames (~333ms): clock & progress must actively advance at 60 FPS
+    let start_anim_t = s.anim_time_s
+    let start_p = s.ob_progress
+    for _ in 0..20 {
+        t += 16_666_667u64
+        assert gui_step_animations(mut s, t)
+    }
+    assert s.anim_time_s > start_anim_t + 0.25
+    assert s.ob_enter_s > 0.25
+    assert s.ob_progress > start_p
+
+    // Advance worker progress to Step 3/4 and verify live stage parsing & smooth climb
+    s.app.onboarding_status = "Step 3/4: Initializing Blood Code Mode SDK (with multi-CLI cli_run)..."
+    for _ in 0..32 {
+        t += 16_666_667u64
+        let _ = gui_step_animations(mut s, t)
+    }
+    assert s.ob_step_idx == 3u8
+    assert s.ob_progress > 0.55
+
+    // Verify Ruby Medallion, Shimmer Progress Rail & 4-Step Checklist mount cleanly
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let ob_card = ui.key("gui_stack").child("modal_onboarding").child("card")
+    assert scene.rect_of(ob_card.child("ob_hero_stage").child("ob_medallion")) is .Some(_)
+    assert scene.rect_of(ob_card.child("ob_bar")) is .Some(_)
+    assert scene.rect_of(ob_card.child("ob_steps").index(2)) is .Some(_)
+
+    // Exiting onboarding resets progress cleanly
+    s.app.show_onboarding = false
+    t += 16_666_667u64
+    let _ = gui_step_animations(mut s, t)
+    assert s.ob_step_idx == 0u8 && s.ob_progress == 0.0
 }

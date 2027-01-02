@@ -10,17 +10,6 @@ pub fn draw_gui_sidebar(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors, width
         bg: .Some(c.sidebar),
         pad: ui.Insets.xy(12.0, 12.0),
     })
-    let new_btn_st = v.style(ui.Style {
-        bg: .Some(c.accent),
-        hover_bg: .Some(c.accent_hi),
-        pressed_bg: .Some(ui.Color.mix_srgb(c.accent, c.bg, 0.25)),
-        color: .Some(c.on_accent),
-        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
-        pad: ui.Insets.xy(12.0, 8.0),
-        radius: 9.0,
-        corners: .Squircle,
-        animate: true,
-    })
     let filter_st = v.style(ui.Style {
         bg: .Some(c.input_bg),
         border: .Some(c.border_soft),
@@ -76,11 +65,22 @@ pub fn draw_gui_sidebar(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors, width
     })
 
     let pulse = gui_active_pulse(s)
-    let halo_col = ui.Color.mix_srgb(c.accent_soft, c.accent.with_alpha(0.28), pulse)
-    let dot_col = ui.Color.mix_srgb(c.accent, c.accent_hi, pulse * 0.45)
-    let halo_st = v.style(ui.Style { bg: .Some(halo_col), corners: .Circle })
-    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
-    let active_border = ui.Color.mix_srgb(c.border, c.accent, 0.30 + pulse * 0.16)
+    let halo_col = ui.Color.mix_srgb(c.accent_soft, c.accent.with_alpha(0.32), pulse)
+    let dot_col = ui.Color.mix_srgb(c.accent, c.accent_hi, 0.25 + pulse * 0.45)
+    let halo_st = v.style(ui.Style {
+        bg: .Some(halo_col),
+        border: .Some(c.accent.with_alpha(0.42)),
+        border_w: 0.75,
+        corners: .Circle,
+        glass: .Pill,
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(dot_col),
+        border: .Some(c.on_accent.with_alpha(0.55)),
+        border_w: 0.5,
+        corners: .Circle,
+        glass: .Pill,
+    })
     let age_st = v.style(ui.Style {
         color: .Some(c.muted),
         font: ui.Font.sized(11.0, ui.FACE_REGULAR),
@@ -101,8 +101,27 @@ pub fn draw_gui_sidebar(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors, width
             gap: 10.0,
             style: side_st,
         }) { mut v =>
-        // 1. Primary + New Session CTA
-        v.button_box("new_session", "+ New Session", .Fill, .Fixed { pt: 34.0 }, new_btn_st, .NewSession)
+        // 1. Primary + New Session CTA (Cut Ruby Glass Capsule)
+        draw_ruby_capsule_btn(
+            s,
+            mut v,
+            c,
+            RubyCapsuleBtnSpec {
+                key: "new_session",
+                label: "+ New Session",
+                variant: .Hero,
+                tint: c.accent,
+                w: .Fill,
+                h: .Fixed { pt: 35.0 },
+                radius: 10.0,
+                corners: .Squircle,
+                pad: ui.Insets.xy(12.0, 0.0),
+                font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
+                text_col: c.on_accent,
+                shadow: true,
+            },
+            .NewSession,
+        )
 
         // 2. Live fuzzy session filter
         v.field(
@@ -129,15 +148,25 @@ pub fn draw_gui_sidebar(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors, width
                     let active = item.id == s.app.active_session_id
                     let row_id = v.id_at("sess_pill", item.id.to_u64())
                     let hovered = v.hover_within(row_id)
-                    let pill_st = v.style(ui.Style {
-                        bg: .Some(if active { c.card_elev } else if hovered { c.hover } else { c.sidebar }),
-                        border: .Some(if active { active_border } else { c.border_soft }),
-                        border_w: if active { 1.0 } else { 0.0 },
-                        radius: 9.0,
-                        corners: .Squircle,
-                        pad: ui.Insets.xy(10.0, 6.0),
-                        animate: true,
-                    })
+                    let pill_st = if active {
+                        gui_ruby_capsule_style(s, mut v, c, RubyCapsuleStyleSpec {
+                            variant: .Session,
+                            tint: c.accent,
+                            radius: 10.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(10.0, 6.5),
+                        })
+                    } else {
+                        v.style(ui.Style {
+                            bg: .Some(if hovered { c.hover } else { c.sidebar }),
+                            border: .Some(c.border_soft),
+                            border_w: 0.0,
+                            radius: 9.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(10.0, 6.0),
+                            animate: true,
+                        })
+                    }
                     let title_st = v.style(ui.Style {
                         color: .Some(if active { c.text } else if hovered { c.text } else { c.text_soft }),
                         font: ui.Font.sized(12.2, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
@@ -153,6 +182,9 @@ pub fn draw_gui_sidebar(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors, width
                         align: .Center,
                         style: pill_st,
                     }) { mut v =>
+                        if active {
+                            draw_ruby_glass_layer(s, mut v, .Session, c.accent, if hovered { 0.65 } else { 0.0 })
+                        }
                         v.on_click(.SelectSession { id: item.id })
                         v.on_right_click(.OpenSessionMenu { id: item.id })
                         v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>

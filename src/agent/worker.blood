@@ -104,6 +104,7 @@ pub enum AppMsg {
     ShowTasks
     CycleTheme
     CycleThinking
+    SetThinkingLevel { level: ThinkingLevel }
     ReloadHarness
     ToggleThinking
     ToggleExpandTools

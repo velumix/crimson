@@ -382,6 +382,33 @@ priv fn gui_try_global_shortcut(mut s: GuiState, ev: ui.engine.HostEvent) -> boo
         return false
     }
 
+    // Inline Reasoning Effort picker fast keys (Esc/Enter close, Left/Right step levels)
+    if s.show_reasoning_picker && !is_ctrl && !is_alt {
+        if ev.a == ui.engine.HOST_KEY_ESCAPE || ev.a == ui.engine.HOST_KEY_ENTER {
+            s.show_reasoning_picker = false
+            s.focus_target = .Composer
+            return true
+        }
+        if ev.a == ui.engine.HOST_KEY_LEFT || ev.a == ui.engine.HOST_KEY_RIGHT {
+            let levels: [ThinkingLevel; 6] = [.Off, .Minimal, .Low, .Medium, .High, .XHigh]
+            let idx: u64 = 0u64
+            for i in 0u64..6u64 {
+                if levels[i] == s.app.cfg.thinking_level { idx = i; break }
+            }
+            let next_i = if ev.a == ui.engine.HOST_KEY_RIGHT {
+                if idx + 1u64 < 6u64 { idx + 1u64 } else { 5u64 }
+            } else if idx > 0u64 {
+                idx - 1u64
+            } else {
+                0u64
+            }
+            let next_lv = levels[next_i]
+            s.app.cfg.thinking_level = next_lv
+            s.pending_app_msgs.push(.SetThinkingLevel { level: next_lv })
+            return true
+        }
+    }
+
     // Modal-level fast keys for Approval / OAuth / Onboarding
     if s.app.pending_approval is .Some(_) {
         if !is_ctrl && (ev.a == 121i32 || ev.a == 89i32 || ev.a == ui.engine.HOST_KEY_ENTER) {
@@ -518,13 +545,9 @@ priv fn gui_try_global_shortcut(mut s: GuiState, ev: ui.engine.HostEvent) -> boo
         }
         return true
     }
-    // Ctrl+M -> Model Picker
+    // Ctrl+M -> Toggle Seamless Capsule Provider & Model Picker
     if ev.a == 109i32 || ev.a == 77i32 {
-        if s.app.show_model_picker {
-            s.app.show_model_picker = false
-        } else {
-            s.pending_app_msgs.push(.OpenModelPicker)
-        }
+        let _ = gui_apply_msg(mut s, .ToggleModelPicker)
         return true
     }
     // Ctrl+P -> File Picker (@file)
@@ -1217,6 +1240,23 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                         continue
                     }
 
+                    // Seamless inline capsule Provider & Model picker owns typing & Tab/Up/Down/Enter/Esc while open
+                    if state.app.show_model_picker {
+                        if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE {
+                            let _ = gui_apply_msg(mut state, .CloseModelPicker)
+                            scene.input_with(mut state, .Focus { id: ui.Id.none() }, draw_gui, on_gui_msg)
+                            any_dirty = true
+                            continue
+                        }
+                        let mf_id = gui_model_filter_id(state)
+                        if scene.focused() != mf_id {
+                            scene.input_with(mut state, .Focus { id: mf_id }, draw_gui, on_gui_msg)
+                        }
+                        let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                        any_dirty = true
+                        continue
+                    }
+
                     // Focused sidebar session search field
                     let focused_id = scene.focused()
                     if focused_id == gui_sidebar_filter_id() {
@@ -1497,7 +1537,7 @@ priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
         SessionSummary { id: 4, title: "Fix WinChrome Maximized Hit Test", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 2100, completion_tokens: 980, updated_at: 1_699_913_600 },
     ]
 
-    if low == "light" || low == "boot-light" {
+    if low == "light" || low == "boot-light" || low == "models-light" || low == "reasoning-light" || low == "onboarding-running-light" {
         state.app.cfg.theme_name = "light"
         state.app.palette = builtin_theme_palette("light")
     } else if low == "midnight" {
@@ -1508,7 +1548,7 @@ priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
         state.app.palette = builtin_theme_palette("amber")
     }
 
-    if low == "welcome" || low == "boot" || low == "boot-light" || low == "onboarding" {
+    if low == "welcome" || low == "boot" || low == "boot-light" || low == "onboarding" || low == "onboarding-running" || low == "onboarding-running-light" {
         state.app.active_title = "New Session"
         state.app.messages = []
         if low == "boot" || low == "boot-light" {
@@ -1518,15 +1558,24 @@ priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
             state.boot_shader_fade = 1.0
             state.boot_elapsed_s = 0.72
             state.boot_label = "Indexing workspace"
-        } else if low == "onboarding" {
+        } else if low == "onboarding" || low == "onboarding-running" || low == "onboarding-running-light" {
             state.app.show_onboarding = true
-            state.app.onboarding_step = 0u8
             state.app.detected_clis = [
                 CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", role_hint: "Primary workspace setup", installed: true, resolved_path: "opencode" },
                 CliBackendInfo { id: "antigravity", label: "Antigravity", binary: "agy", role_hint: "Google Antigravity CLI", installed: true, resolved_path: "agy" },
                 CliBackendInfo { id: "muse", label: "Muse", binary: "muse", role_hint: "Meta Muse coding CLI", installed: false, resolved_path: "" },
                 CliBackendInfo { id: "chatgpt", label: "ChatGPT", binary: "codex", role_hint: "OpenAI Codex CLI", installed: false, resolved_path: "" },
             ]
+            if low == "onboarding-running" || low == "onboarding-running-light" {
+                state.app.onboarding_step = 2u8
+                state.app.onboarding_status = "Step 3/4: Initializing Blood Code Mode SDK (with multi-CLI cli_run)..."
+                state.ob_step_idx = 3u8
+                state.ob_progress = 0.68
+                state.ob_enter_s = 4.2
+                state.ob_step_elapsed_s = 1.4
+            } else {
+                state.app.onboarding_step = 0u8
+            }
         }
         return
     }
@@ -1649,8 +1698,19 @@ priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
     } else if low == "zoomed" {
         state.chat_zoom = 1.25
         state.app.notice = "Chat zoom: 125%"
-    } else if low == "modal" || low == "models" {
+    } else if low == "modal" || low == "models" || low == "models-light" || low == "models-all" {
+        state.app.detected_clis = [
+            CliBackendInfo { id: "opencode", label: "OpenCode", binary: "opencode", role_hint: "Primary workspace setup", installed: true, resolved_path: "opencode" },
+            CliBackendInfo { id: "antigravity", label: "Antigravity", binary: "agy", role_hint: "Google Antigravity CLI", installed: true, resolved_path: "agy" },
+            CliBackendInfo { id: "muse", label: "Muse", binary: "muse", role_hint: "Meta Muse coding CLI", installed: true, resolved_path: "muse" },
+            CliBackendInfo { id: "chatgpt", label: "ChatGPT", binary: "codex", role_hint: "OpenAI Codex CLI", installed: false, resolved_path: "" },
+        ]
         state.app.show_model_picker = true
+        state.model_provider_filter = if low == "models-all" { "" } else { "anthropic" }
+        state.app.model_selected = if low == "models-all" { 5u64 } else { 1u64 }
+    } else if low == "reasoning" || low == "reasoning-light" {
+        state.show_reasoning_picker = true
+        state.app.cfg.thinking_level = .High
     } else if low == "palette" {
         state.app.show_palette = true
     } else if low == "files" {
@@ -1814,15 +1874,40 @@ pub fn run_crimson_gui_screenshot(cfg: Config, out_path: str, scene_name: str, f
         let low_scene = std.text.ascii_lower_str(scene_name)
         let is_motion = low_scene == "motion"
         let is_boot = low_scene == "boot" || low_scene == "boot-light"
+        let is_ob_run = low_scene == "onboarding-running" || low_scene == "onboarding-running-light"
         let sim_ns: u64 = 1_000_000_000u64
         state.last_anim_ns = sim_ns
         if is_boot {
             gui_begin_boot(mut state, sim_ns)
             state.boot_shader_fade = if shader_ready { 1.0 } else { 0.0 }
+        } else if is_ob_run {
+            state.ob_progress = 0.06
+            state.ob_enter_s = 0.0
+            state.ob_step_idx = 1u8
+            state.ob_step_elapsed_s = 0.0
         }
         for fi in 0..frames {
             let frac = fi.to_f32() / frames.to_f32()
-            if is_boot {
+            if is_ob_run {
+                let p_frac = fi.to_f32() / std.num.max(1.0f32, (frames - 1u64).to_f32())
+                state.anim_time_s = 0.15 + fi.to_f32() * 0.22
+                state.ob_enter_s = 0.08 + p_frac * 5.4
+                state.ob_progress = 0.12 + p_frac * 0.82
+                state.now_ns = sim_ns + fi * 220_000_000u64
+                if p_frac < 0.25 {
+                    state.ob_step_idx = 1u8
+                    state.app.onboarding_status = "Step 1/4: Detecting installed AI CLIs (OpenCode, Antigravity, Muse, ChatGPT)..."
+                } else if p_frac < 0.55 {
+                    state.ob_step_idx = 2u8
+                    state.app.onboarding_status = "Step 2/4: Checking OpenCode version, auth, models, and MCP servers..."
+                } else if p_frac < 0.80 {
+                    state.ob_step_idx = 3u8
+                    state.app.onboarding_status = "Step 3/4: Initializing Blood Code Mode SDK (with multi-CLI cli_run)..."
+                } else {
+                    state.ob_step_idx = 4u8
+                    state.app.onboarding_status = "Step 4/4: OpenCode: Tailoring Blood workspace & multi-CLI workflow… (4s)"
+                }
+            } else if is_boot {
                 let p_frac = fi.to_f32() / std.num.max(1.0f32, (frames - 1u64).to_f32())
                 state.anim_time_s = 0.12 + fi.to_f32() * 0.14
                 state.boot_elapsed_s = 0.05 + p_frac * 1.15

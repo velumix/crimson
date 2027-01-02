@@ -19,11 +19,14 @@ pub fn draw_gui_composer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
         pad: ui.Insets { left: 24.0, top: 6.0, right: 24.0, bottom: 14.0 },
     })
     let is_focused = s.focus_target == .Composer && !gui_has_modal(s)
+    let has_capsule_shelf = s.app.show_model_picker || s.show_reasoning_picker
     let pulse = gui_active_pulse(s)
     let comp_bg = if c.is_light { c.card } else { c.card_elev }
     let cap_bg = ui.Color.mix_srgb(comp_bg, c.bg, if c.is_light { 0.30 } else { 0.28 })
     let card_border = if s.app.streaming {
         ui.Color.mix_srgb(c.border_soft, c.accent, 0.22 + pulse * 0.20)
+    } else if has_capsule_shelf {
+        ui.Color.mix_srgb(c.border, c.accent, 0.38)
     } else if is_focused {
         ui.Color.mix_srgb(c.border_soft, c.border, 0.85)
     } else {
@@ -78,23 +81,40 @@ pub fn draw_gui_composer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
         corners: .Squircle,
     })
     let model_chip_st = v.style(ui.Style {
-        bg: .Some(comp_bg),
+        bg: .Some(if s.app.show_model_picker { c.hover } else { comp_bg }),
         hover_bg: .Some(c.hover),
         pressed_bg: .Some(c.pressed),
-        color: .Some(c.text_soft),
-        hover_color: .Some(c.text),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-        pad: ui.Insets.xy(7.0, 4.0),
+        border: .Some(if s.app.show_model_picker { c.accent.with_alpha(0.50) } else { comp_bg }),
+        border_w: if s.app.show_model_picker { 1.0 } else { 0.0 },
+        pad: ui.Insets.xy(8.0, 4.0),
         radius: 8.0,
         corners: .Squircle,
     })
+    let model_prov_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.6, ui.FACE_REGULAR),
+    })
+    let model_name_st = v.style(ui.Style {
+        color: .Some(if s.app.show_model_picker { c.text } else { c.text_soft }),
+        font: ui.Font.sized(11.8, ui.FACE_MEDIUM),
+    })
+    let think_active = s.app.cfg.thinking_level != .Off
+    let think_tint = if s.app.cfg.thinking_level == .High || s.app.cfg.thinking_level == .XHigh {
+        c.accent_hi
+    } else if think_active {
+        c.purple
+    } else {
+        c.muted
+    }
     let think_chip_st = v.style(ui.Style {
-        bg: .Some(comp_bg),
+        bg: .Some(if s.show_reasoning_picker { c.hover } else { comp_bg }),
         hover_bg: .Some(c.hover),
         pressed_bg: .Some(c.pressed),
-        color: .Some(c.purple),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-        pad: ui.Insets.xy(6.0, 4.0),
+        border: .Some(if s.show_reasoning_picker { think_tint.with_alpha(0.50) } else { comp_bg }),
+        border_w: if s.show_reasoning_picker { 1.0 } else { 0.0 },
+        color: .Some(think_tint),
+        font: ui.Font.sized(11.8, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(8.0, 4.0),
         radius: 8.0,
         corners: .Squircle,
     })
@@ -108,11 +128,10 @@ pub fn draw_gui_composer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
         corners: .Squircle,
     })
     let has_text = !s.app.editor.text.trim().is_empty()
-    let send_circle_st = v.style(ui.Style {
-        bg: .Some(if has_text { c.accent } else { c.hover }),
-        hover_bg: .Some(if has_text { c.accent_hi } else { c.pressed }),
-        pressed_bg: .Some(ui.Color.mix_srgb(c.accent, c.bg, 0.22)),
-        color: .Some(if has_text { c.on_accent } else { c.muted }),
+    let send_idle_st = v.style(ui.Style {
+        bg: .Some(c.hover),
+        hover_bg: .Some(c.pressed),
+        color: .Some(c.muted),
         font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center),
         corners: .Circle,
         animate: true,
@@ -163,8 +182,15 @@ pub fn draw_gui_composer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
         // Single unified sculptural composer capsule
         v.col("composer_card", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 0.0, style: card_st }) { mut v =>
             v.on_right_click(.OpenComposerMenu)
-            // Optional integrated top status strip (homogeneous part of the same rounded container)
-            if !s.app.notice.is_empty() {
+            // Seamless integrated Provider/Model or Reasoning shelf directly inside the chat capsule
+            if s.app.show_model_picker {
+                draw_capsule_model_picker(s, mut v, c)
+                v.rect("cap_pick_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            } else if s.show_reasoning_picker {
+                draw_capsule_reasoning_picker(s, mut v, c)
+                v.rect("cap_pick_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            } else if !s.app.notice.is_empty() {
+                // Optional integrated top status strip (homogeneous part of the same rounded container)
                 v.row("notice_bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0, style: cap_st }) { mut v =>
                     v.row("nl", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                         v.rect("ndot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: notice_dot_st })
@@ -274,16 +300,54 @@ pub fn draw_gui_composer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
                     }
 
                     v.row("cb_right", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                        let model_short = gui_clip_str(gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model), 24u64)
-                        v.button_styled("c_model", model_short, model_chip_st, .OpenModelPicker)
-                        v.button_styled("c_think", thinking_level_label(s.app.cfg.thinking_level), think_chip_st, .CycleThinking)
+                        let cur_prov = provider_label(s.app.cfg.provider)
+                        let prov_col = gui_provider_accent_color(cur_prov, c)
+                        let prov_dot_st = v.style(ui.Style { bg: .Some(prov_col), corners: .Circle })
+                        let clean_m = gui_clip_str(gui_format_model_label("", s.app.cfg.model), 22u64)
+                        let chev_m = if s.app.show_model_picker { "▴" } else { "▾" }
+                        v.row("c_model", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: model_chip_st }) { mut v =>
+                            v.on_click(.ToggleModelPicker)
+                            v.rect("mdot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: prov_dot_st })
+                            v.text("mp", provider_display_name(cur_prov), model_prov_st)
+                            if !clean_m.is_empty() && clean_m != cur_prov {
+                                v.text("mm", clean_m, model_name_st)
+                            }
+                            v.text("mc", chev_m, model_prov_st)
+                        }
+                        let think_lbl = if think_active {
+                            "✦ ${thinking_level_label(s.app.cfg.thinking_level)} ${if s.show_reasoning_picker { "▴" } else { "▾" }}"
+                        } else {
+                            "○ off ${if s.show_reasoning_picker { "▴" } else { "▾" }}"
+                        }
+                        v.button_styled("c_think", think_lbl, think_chip_st, .ToggleReasoningPicker)
                         if s.app.streaming {
                             if has_text {
                                 v.button_styled("btn_steer", "Steer", steer_chip_st, .SteerPrompt)
                             }
                             v.button_box("btn_stop", "■", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, stop_circle_st, .CancelRequest)
+                        } else if has_text {
+                            draw_ruby_capsule_btn(
+                                s,
+                                mut v,
+                                c,
+                                RubyCapsuleBtnSpec {
+                                    key: "btn_send",
+                                    label: "↑",
+                                    variant: .Hero,
+                                    tint: c.accent,
+                                    w: .Fixed { pt: 30.0 },
+                                    h: .Fixed { pt: 30.0 },
+                                    radius: 15.0,
+                                    corners: .Circle,
+                                    pad: ui.Insets.all(0.0),
+                                    font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center),
+                                    text_col: c.on_accent,
+                                    shadow: true,
+                                },
+                                .SubmitPrompt,
+                            )
                         } else {
-                            v.button_box("btn_send", "↑", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, send_circle_st, .SubmitPrompt)
+                            v.button_box("btn_send", "↑", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, send_idle_st, .SubmitPrompt)
                         }
                     }
                 }

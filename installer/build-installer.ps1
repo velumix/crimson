@@ -46,18 +46,27 @@ Write-Host "Generating icons and embedded RGBA logo header..." -ForegroundColor 
 & (Join-Path $scriptDir "generate-assets.ps1") -OutDir (Join-Path $scriptDir "assets") -NativeDir (Join-Path $repoRoot "native")
 
 if (-not $SkipBloodBuild) {
-    Write-Host "Building crimson-cli.exe, crimson.exe, crsh.exe, and Pure-Blood crimson-setup.exe (release)..." -ForegroundColor Cyan
+    Write-Host "Building crimson-cli.exe, crimson.exe (WINDOWS_GUI), crsh.exe, and Pure-Blood crimson-setup.exe (release)..." -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
         blood build --release -o crimson-cli.exe
         if ($LASTEXITCODE -ne 0) { throw "blood build crimson-cli.exe failed ($LASTEXITCODE)" }
-        Copy-Item -Path (Join-Path $repoRoot "crimson-cli.exe") -Destination (Join-Path $repoRoot "crimson.exe") -Force
+
+        # Patch staged copy to WINDOWS_GUI BEFORE replacing crimson.exe so crimson.exe
+        # can never exist on disk with a console subsystem (subsys=3).
+        $stagedGui = Join-Path $repoRoot "crimson.gui.tmp.exe"
+        Copy-Item -Path (Join-Path $repoRoot "crimson-cli.exe") -Destination $stagedGui -Force
+        & (Join-Path $scriptDir "set-subsystem.ps1") -ExePath $stagedGui -Subsystem Gui
+        Move-Item -Path $stagedGui -Destination (Join-Path $repoRoot "crimson.exe") -Force
 
         blood build crimson.sh.main --release -o crsh.exe
         if ($LASTEXITCODE -ne 0) { throw "blood build crsh.exe failed ($LASTEXITCODE)" }
 
-        blood build crimson.setup.main --release -o crimson-setup.exe
+        $stagedSetup = Join-Path $repoRoot "crimson-setup.gui.tmp.exe"
+        blood build crimson.setup.main --release -o $stagedSetup
         if ($LASTEXITCODE -ne 0) { throw "blood build crimson-setup.exe failed ($LASTEXITCODE)" }
+        & (Join-Path $scriptDir "set-subsystem.ps1") -ExePath $stagedSetup -Subsystem Gui
+        Move-Item -Path $stagedSetup -Destination (Join-Path $repoRoot "crimson-setup.exe") -Force
     } finally {
         Pop-Location
     }
@@ -70,7 +79,7 @@ foreach ($bin in @("crimson.exe", "crimson-cli.exe", "crsh.exe", "crimson-setup.
     }
 }
 
-Write-Host "Setting crimson.exe and crimson-setup.exe to WINDOWS_GUI subsystem (zero background console)..." -ForegroundColor Cyan
+Write-Host "Ensuring crimson.exe and crimson-setup.exe use WINDOWS_GUI subsystem (zero background console)..." -ForegroundColor Cyan
 & (Join-Path $scriptDir "set-subsystem.ps1") -ExePath (Join-Path $repoRoot "crimson.exe") -Subsystem Gui
 & (Join-Path $scriptDir "set-subsystem.ps1") -ExePath (Join-Path $repoRoot "crimson-setup.exe") -Subsystem Gui
 

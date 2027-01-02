@@ -55,7 +55,7 @@ priv fn read_stdin_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std
     }
 }
 
-priv fn format_repl_prompt(s: ShellState, is_tty: bool) -> str needs { std.sys.Process } {
+priv fn format_repl_prompt(s: ShellState, is_tty: bool) -> str needs { std.sys.Fs } {
     let cwd = s.display_cwd()
     let branch = detect_git_branch(s.host_cwd())
     if !is_tty {

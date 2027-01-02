@@ -253,18 +253,6 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
         color: .Some(c.text_soft),
         font: ui.Font.sized(12.2, ui.FACE_MEDIUM),
     })
-    let branch_pill_st = v.style(ui.Style {
-        bg: .Some(c.purple_soft),
-        border: .Some(c.purple.with_alpha(0.35)),
-        border_w: 1.0,
-        pad: ui.Insets.xy(8.0, 2.5),
-        radius: 7.0,
-        corners: .Squircle,
-    })
-    let branch_txt_st = v.style(ui.Style {
-        color: .Some(c.purple),
-        font: ui.Font.sized(11.0, ui.FACE_MONO),
-    })
     let icon_btn_st = v.style(ui.Style {
         bg: .Some(c.bar),
         hover_bg: .Some(c.hover),
@@ -288,75 +276,15 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
         radius: 7.0,
         corners: .Squircle,
     })
-    let chip_active_st = v.style(ui.Style {
-        bg: .Some(c.accent_soft),
-        hover_bg: .Some(c.pressed),
-        border: .Some(c.accent.with_alpha(0.6)),
-        border_w: 1.0,
-        color: .Some(c.accent_hi),
-        font: ui.Font.sized(11.3, ui.FACE_SEMIBOLD),
-        pad: ui.Insets.xy(9.0, 4.0),
-        radius: 7.0,
-        corners: .Squircle,
-    })
-    let mode_st = match s.app.cfg.mode {
-        .Build => v.style(ui.Style {
-            bg: .Some(c.accent_soft),
-            hover_bg: .Some(c.pressed),
-            border: .Some(c.accent.with_alpha(0.55)),
-            border_w: 1.0,
-            color: .Some(c.accent_hi),
-            font: ui.Font.sized(10.8, ui.FACE_BOLD),
-            pad: ui.Insets.xy(8.0, 4.0),
-            radius: 6.0,
-            corners: .Squircle,
-        })
-        .Plan => v.style(ui.Style {
-            bg: .Some(c.warn_soft),
-            hover_bg: .Some(c.hover),
-            border: .Some(c.warn.with_alpha(0.55)),
-            border_w: 1.0,
-            color: .Some(c.warn),
-            font: ui.Font.sized(10.8, ui.FACE_BOLD),
-            pad: ui.Insets.xy(8.0, 4.0),
-            radius: 6.0,
-            corners: .Squircle,
-        })
-    }
-    let appr_st = if s.app.cfg.auto_approve {
-        v.style(ui.Style {
-            bg: .Some(c.ok_soft),
-            hover_bg: .Some(c.hover),
-            border: .Some(c.ok.with_alpha(0.45)),
-            border_w: 1.0,
-            color: .Some(c.ok),
-            font: ui.Font.sized(10.8, ui.FACE_BOLD),
-            pad: ui.Insets.xy(8.0, 4.0),
-            radius: 6.0,
-            corners: .Squircle,
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .Some(c.warn_soft),
-            hover_bg: .Some(c.hover),
-            border: .Some(c.orange.with_alpha(0.55)),
-            border_w: 1.0,
-            color: .Some(c.orange),
-            font: ui.Font.sized(10.8, ui.FACE_BOLD),
-            pad: ui.Insets.xy(8.0, 4.0),
-            radius: 6.0,
-            corners: .Squircle,
-        })
-    }
-    let code_st = v.style(ui.Style {
-        bg: .Some(if s.app.cfg.code_mode { c.purple_soft } else { c.card }),
+    let code_off_st = v.style(ui.Style {
+        bg: .Some(c.card),
         hover_bg: .Some(c.hover),
-        border: .Some(if s.app.cfg.code_mode { c.purple.with_alpha(0.45) } else { c.border_soft }),
+        border: .Some(c.border_soft),
         border_w: 1.0,
-        color: .Some(if s.app.cfg.code_mode { c.purple } else { c.muted }),
+        color: .Some(c.muted),
         font: ui.Font.sized(10.8, ui.FACE_BOLD),
-        pad: ui.Insets.xy(8.0, 4.0),
-        radius: 6.0,
+        pad: ui.Insets.xy(8.5, 4.0),
+        radius: 7.0,
         corners: .Squircle,
     })
     let win_btn_st = v.style(ui.Style {
@@ -441,27 +369,103 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
                     v.rect("bsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
                     v.text("sess_title", gui_clip_str(s.app.active_title, 26u64), title_st)
                     if !s.app.git_branch.is_empty() && s.win_w >= 960.0 {
-                        v.row("git_branch", ui.Box { w: .Hug, h: .Hug, style: branch_pill_st }) { mut v =>
-                            v.text("t", "git · ${gui_clip_str(s.app.git_branch, 18u64)}", branch_txt_st)
-                        }
+                        draw_ruby_capsule_pill(s, mut v, c, RubyCapsulePillSpec {
+                            key: "git_branch",
+                            label: "git · ${gui_clip_str(s.app.git_branch, 18u64)}",
+                            tint: c.purple,
+                            radius: 8.0,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(9.0, 3.0),
+                            font: ui.Font.sized(11.0, ui.FACE_MONO),
+                            text_col: if c.is_light { c.purple } else { ui.Color.mix_srgb(c.purple, c.on_accent, 0.50) },
+                        })
                     }
                 }
 
-                // Right: Model picker + Mode/Approval/Code pills + Terminal + Palette + Theme + Win controls
+                // Right: Model picker + Cut-Gemstone Mode/Approval/Code capsules + Terminal + Palette + Theme + Win controls
                 v.row("tb_right", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                    let model_chip = "${gui_clip_str(gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model), 26u64)} ▾"
-                    v.button_styled("btn_model", model_chip, chip_st, .OpenModelPicker)
-                    v.button_styled("btn_mode", mode_label(s.app.cfg.mode), mode_st, .ToggleMode)
-                    if s.win_w >= 1120.0 {
-                        v.button_styled("btn_appr", approval_label(s.app.cfg.auto_approve), appr_st, .ToggleApproval)
-                        v.button_styled("btn_cm", code_mode_label(s.app.cfg.code_mode), code_st, .ToggleCodeMode)
-                    }
-                    v.button_styled(
-                        "btn_term",
-                        if s.show_terminal { "❯ Terminal ●" } else { "❯ Terminal" },
-                        if s.show_terminal { chip_active_st } else { chip_st },
-                        .ToggleTerminal,
+                    let model_chip = "${gui_clip_str(gui_format_model_label(provider_label(s.app.cfg.provider), s.app.cfg.model), 26u64)} ${if s.app.show_model_picker { "▴" } else { "▾" }}"
+                    v.button_styled("btn_model", model_chip, chip_st, .ToggleModelPicker)
+                    let mode_tint = if s.app.cfg.mode == .Build { c.accent } else { c.warn }
+                    draw_ruby_capsule_btn(
+                        s,
+                        mut v,
+                        c,
+                        RubyCapsuleBtnSpec {
+                            key: "btn_mode",
+                            label: mode_label(s.app.cfg.mode),
+                            variant: .Pill,
+                            tint: mode_tint,
+                            radius: 7.5,
+                            corners: .Squircle,
+                            pad: ui.Insets.xy(9.0, 4.0),
+                            font: ui.Font.sized(10.8, ui.FACE_BOLD),
+                            text_col: if c.is_light { mode_tint } else { ui.Color.mix_srgb(mode_tint, c.on_accent, 0.68) },
+                        },
+                        .ToggleMode,
                     )
+                    if s.win_w >= 1120.0 {
+                        let appr_tint = if s.app.cfg.auto_approve { c.ok } else { c.orange }
+                        draw_ruby_capsule_btn(
+                            s,
+                            mut v,
+                            c,
+                            RubyCapsuleBtnSpec {
+                                key: "btn_appr",
+                                label: approval_label(s.app.cfg.auto_approve),
+                                variant: .Pill,
+                                tint: appr_tint,
+                                radius: 7.5,
+                                corners: .Squircle,
+                                pad: ui.Insets.xy(9.0, 4.0),
+                                font: ui.Font.sized(10.8, ui.FACE_BOLD),
+                                text_col: if c.is_light { appr_tint } else { ui.Color.mix_srgb(appr_tint, c.on_accent, 0.58) },
+                            },
+                            .ToggleApproval,
+                        )
+                        if s.app.cfg.code_mode {
+                            draw_ruby_capsule_btn(
+                                s,
+                                mut v,
+                                c,
+                                RubyCapsuleBtnSpec {
+                                    key: "btn_cm",
+                                    label: code_mode_label(true),
+                                    variant: .Pill,
+                                    tint: c.purple,
+                                    radius: 7.5,
+                                    corners: .Squircle,
+                                    pad: ui.Insets.xy(9.0, 4.0),
+                                    font: ui.Font.sized(10.8, ui.FACE_BOLD),
+                                    text_col: if c.is_light { c.purple } else { ui.Color.mix_srgb(c.purple, c.on_accent, 0.55) },
+                                },
+                                .ToggleCodeMode,
+                            )
+                        } else {
+                            v.button_styled("btn_cm", code_mode_label(false), code_off_st, .ToggleCodeMode)
+                        }
+                    }
+                    if s.show_terminal {
+                        draw_ruby_capsule_btn(
+                            s,
+                            mut v,
+                            c,
+                            RubyCapsuleBtnSpec {
+                                key: "btn_term",
+                                label: "❯ Terminal ●",
+                                variant: .Pill,
+                                tint: c.accent,
+                                radius: 8.0,
+                                corners: .Squircle,
+                                pad: ui.Insets.xy(10.0, 4.5),
+                                font: ui.Font.sized(11.3, ui.FACE_SEMIBOLD),
+                                text_col: if c.is_light { c.accent } else { ui.Color.mix_srgb(c.accent, c.on_accent, 0.72) },
+                            },
+                            .ToggleTerminal,
+                        )
+                    } else {
+                        v.button_styled("btn_term", "❯ Terminal", chip_st, .ToggleTerminal)
+                    }
                     v.button_styled("btn_pal", "⌘ Cmds", chip_st, .OpenPalette)
                     if s.win_w >= 1040.0 {
                         v.button_styled("btn_theme", "◐ ${s.app.cfg.theme_name}", chip_st, .CycleTheme)
@@ -610,6 +614,8 @@ pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
         }
         .FocusComposer => {
             s.focus_target = .Composer
+            s.app.show_model_picker = false
+            s.show_reasoning_picker = false
             s.chrome_dirty = true
         }
         .FocusTerminal => {
@@ -825,6 +831,25 @@ pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
             s.pending_app_msgs.push(.CycleTheme)
         }
         .CycleThinking => { s.pending_app_msgs.push(.CycleThinking) }
+        .ToggleReasoningPicker => {
+            let next = !s.show_reasoning_picker
+            s.show_reasoning_picker = next
+            if next {
+                s.app.show_model_picker = false
+                s.app.show_onboarding = false
+                s.focus_target = .Composer
+            }
+        }
+        .CloseReasoningPicker => {
+            s.show_reasoning_picker = false
+            s.focus_target = .Composer
+        }
+        .SetThinkingLevel { level } => {
+            s.app.cfg.thinking_level = level
+            s.show_reasoning_picker = false
+            s.pending_app_msgs.push(.SetThinkingLevel { level })
+            s.focus_target = .Composer
+        }
         .ToggleThinking => { s.pending_app_msgs.push(.ToggleThinking) }
         .ToggleExpandTools => { s.pending_app_msgs.push(.ToggleExpandTools) }
         .ReloadHarness => { s.pending_app_msgs.push(.ReloadHarness) }
@@ -841,24 +866,119 @@ pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
         .OpenSetupWizard => { s.pending_app_msgs.push(.OpenSetupWizard) }
         .CloseSetupWizard => { s.pending_app_msgs.push(.CloseSetupWizard) }
         .SetupSelectStep { step } => { s.pending_app_msgs.push(.SetupSelectStep { step }) }
-        .StartOpenCodeSetup { with_ai } => { s.pending_app_msgs.push(.StartOpenCodeSetup { with_ai }) }
+        .StartOpenCodeSetup { with_ai } => {
+            s.app.onboarding_step = 2u8
+            s.app.onboarding_status = "Step 1/4: Detecting installed AI CLIs (OpenCode, Antigravity, Muse, ChatGPT)..."
+            s.ob_progress = 0.06
+            s.ob_enter_s = 0.0
+            s.ob_step_idx = 1u8
+            s.ob_step_elapsed_s = 0.0
+            s.accent_flash = 0.65
+            s.pending_app_msgs.push(.StartOpenCodeSetup { with_ai })
+        }
         .SelectCliBackend { preset } => { s.pending_app_msgs.push(.SelectCliBackend { preset }) }
 
         .OpenModelPicker => {
             s.app.show_onboarding = false
+            s.show_reasoning_picker = false
+            s.app.show_model_picker = true
+            s.app.model_query = ""
+            let cur_p = std.text.ascii_lower_str(provider_label(s.app.cfg.provider))
+            let buckets = model_picker_provider_buckets(s.app.opencode_models, s.app.model_catalog, s.app.detected_clis)
+            let has_cur = for b in buckets {
+                if b.id == cur_p { break true }
+            } else {
+                false
+            }
+            s.model_provider_filter = if has_cur { cur_p.clone() } else { "" }
+            let rows = model_picker_filtered_by_provider(s.app.opencode_models, s.app.model_catalog, s.model_provider_filter, "")
+            s.app.model_selected = for ri in 0..rows.len() {
+                if std.text.ascii_lower_str(rows[ri].provider) == cur_p && rows[ri].id == s.app.cfg.model {
+                    break ri
+                }
+            } else {
+                0u64
+            }
             s.pending_app_msgs.push(.OpenModelPicker)
-            focus_id = .Some(ui.key("gui_stack").child("modal_models").child("card").child("model_filter"))
+            focus_id = .Some(gui_model_filter_id(s))
+        }
+        .ToggleModelPicker => {
+            if s.app.show_model_picker {
+                s.app.show_model_picker = false
+                s.pending_app_msgs.push(.CloseModelPicker)
+                s.focus_target = .Composer
+            } else {
+                s.app.show_onboarding = false
+                s.show_reasoning_picker = false
+                s.app.show_model_picker = true
+                s.app.model_query = ""
+                let cur_p = std.text.ascii_lower_str(provider_label(s.app.cfg.provider))
+                let buckets = model_picker_provider_buckets(s.app.opencode_models, s.app.model_catalog, s.app.detected_clis)
+                let has_cur = for b in buckets {
+                    if b.id == cur_p { break true }
+                } else {
+                    false
+                }
+                s.model_provider_filter = if has_cur { cur_p.clone() } else { "" }
+                let rows = model_picker_filtered_by_provider(s.app.opencode_models, s.app.model_catalog, s.model_provider_filter, "")
+                s.app.model_selected = for ri in 0..rows.len() {
+                    if std.text.ascii_lower_str(rows[ri].provider) == cur_p && rows[ri].id == s.app.cfg.model {
+                        break ri
+                    }
+                } else {
+                    0u64
+                }
+                s.pending_app_msgs.push(.OpenModelPicker)
+                focus_id = .Some(gui_model_filter_id(s))
+            }
         }
         .CloseModelPicker => {
             s.app.show_model_picker = false
             s.pending_app_msgs.push(.CloseModelPicker)
+            s.focus_target = .Composer
+        }
+        .SelectModelProvider { provider } => {
+            s.model_provider_filter = provider
+            s.app.model_query = ""
+            s.app.model_selected = 0
+            focus_id = .Some(gui_model_filter_id(s))
+        }
+        .CycleModelProvider { delta } => {
+            let buckets = model_picker_provider_buckets(s.app.opencode_models, s.app.model_catalog, s.app.detected_clis)
+            let total_tabs = buckets.len() + 1u64
+            let cur_idx: u64 = 0u64
+            let pf = std.text.ascii_lower_str(s.model_provider_filter.trim())
+            if !pf.is_empty() {
+                for bi in 0..buckets.len() {
+                    if buckets[bi].id == pf {
+                        cur_idx = bi + 1u64
+                        break
+                    }
+                }
+            }
+            let next_idx = if delta > 0i64 {
+                (cur_idx + 1u64) % total_tabs
+            } else if cur_idx == 0u64 {
+                total_tabs - 1u64
+            } else {
+                cur_idx - 1u64
+            }
+            s.model_provider_filter = if next_idx == 0u64 { "" } else { buckets[next_idx - 1u64].id.clone() }
+            s.app.model_query = ""
+            s.app.model_selected = 0
+            focus_id = .Some(gui_model_filter_id(s))
         }
         .SetModelQuery { query } => {
             s.app.model_query = query
             s.app.model_selected = 0
         }
         .ModelMove { delta } => {
-            let rows = model_picker_filtered(s.app.opencode_models, s.app.model_catalog, s.app.model_query)
+            let rows = model_picker_filtered_by_provider(
+                s.app.opencode_models,
+                s.app.model_catalog,
+                s.model_provider_filter,
+                s.app.model_query,
+            )
             if !rows.is_empty() {
                 if delta < 0i64 && s.app.model_selected > 0u64 {
                     s.app.model_selected -= 1u64
@@ -868,7 +988,12 @@ pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
             }
         }
         .ModelConfirm => {
-            let rows = model_picker_filtered(s.app.opencode_models, s.app.model_catalog, s.app.model_query)
+            let rows = model_picker_filtered_by_provider(
+                s.app.opencode_models,
+                s.app.model_catalog,
+                s.model_provider_filter,
+                s.app.model_query,
+            )
             if s.app.model_selected < rows.len() {
                 let chosen = rows[s.app.model_selected]
                 s.app.show_model_picker = false
@@ -877,11 +1002,13 @@ pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
                     model: chosen.id.clone(),
                     base_url: chosen.base_url.clone(),
                 })
+                s.focus_target = .Composer
             }
         }
         .SelectModelEntry { provider, model, base_url } => {
             s.app.show_model_picker = false
             s.pending_app_msgs.push(.SelectModelEntry { provider, model, base_url })
+            s.focus_target = .Composer
         }
 
         .OpenPalette => {
