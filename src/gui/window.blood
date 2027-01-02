@@ -44,7 +44,8 @@ priv fn gui_scroll_transcript_by(
         s.transcript_scroll_most = range.most
         if dy < 0.0 && range.most > 0.0 {
             s.app.follow_tail = false
-        } else if (range.most - cur) < 16.0 {
+            s.need_scroll_bottom = false
+        } else if dy > 0.0 && (range.most - cur) <= 4.0 {
             s.app.follow_tail = true
         }
         return moved
@@ -210,11 +211,176 @@ priv fn gui_handle_composer_key(
     false
 }
 
+/// Handles Windows Precision Touchpad pinch-to-zoom & Ctrl+Wheel zooming for chat or terminal.
+priv fn gui_apply_pinch_scroll(mut s: GuiState, cur_ev: ui.engine.HostEvent, over_term: bool) -> bool {
+    let dy_pt = cur_ev.b.to_f32() / 16.0
+    if dy_pt == 0.0 { return false }
+    let steps: i32 = 0i32
+    if (cur_ev.mods & ui.engine.WHEEL_NOTCH) != 0u32 {
+        s.pinch_accum = 0.0
+        steps = if dy_pt > 0.0 { 1i32 } else { -1i32 }
+    } else {
+        if (s.pinch_accum > 0.0 && dy_pt < 0.0) || (s.pinch_accum < 0.0 && dy_pt > 0.0) {
+            s.pinch_accum = 0.0
+        }
+        s.pinch_accum += dy_pt
+        while s.pinch_accum >= 24.0 {
+            s.pinch_accum -= 24.0
+            steps += 1i32
+        }
+        while s.pinch_accum <= -24.0 {
+            s.pinch_accum += 24.0
+            steps -= 1i32
+        }
+    }
+    if steps == 0i32 { return false }
+    if over_term && !gui_has_modal(s) {
+        s.pending_term_zoom += steps.to_f32()
+    } else {
+        let _ = gui_apply_msg(mut s, .ZoomChat { delta: steps.to_f32() * 0.05 })
+    }
+    true
+}
+
+/// Handles touchpad / mouse-wheel scrolling inside picker modals (Model Picker, Command Palette, File Picker).
+priv fn gui_apply_modal_scroll(mut s: GuiState, cur_ev: ui.engine.HostEvent) -> bool {
+    let dy_pt = cur_ev.b.to_f32() / 16.0
+    if dy_pt == 0.0 { return false }
+    let steps: i64 = 0i64
+    if (cur_ev.mods & ui.engine.WHEEL_NOTCH) != 0u32 {
+        s.modal_scroll_accum = 0.0
+        steps = if dy_pt > 0.0 { -1i64 } else { 1i64 }
+    } else {
+        let down_pt = -dy_pt
+        if (s.modal_scroll_accum > 0.0 && down_pt < 0.0) || (s.modal_scroll_accum < 0.0 && down_pt > 0.0) {
+            s.modal_scroll_accum = 0.0
+        }
+        s.modal_scroll_accum += down_pt
+        while s.modal_scroll_accum >= 22.0 {
+            s.modal_scroll_accum -= 22.0
+            steps += 1i64
+        }
+        while s.modal_scroll_accum <= -22.0 {
+            s.modal_scroll_accum += 22.0
+            steps -= 1i64
+        }
+    }
+    if steps == 0i64 { return false }
+    let count = if steps < 0i64 { (-steps).to_u64() } else { steps.to_u64() }
+    let dir: i64 = if steps < 0i64 { -1i64 } else { 1i64 }
+    for _ in 0..count {
+        if s.app.show_model_picker {
+            let _ = gui_apply_msg(mut s, .ModelMove { delta: dir })
+        } else if s.app.show_palette {
+            let _ = gui_apply_msg(mut s, .PaletteMove { delta: dir })
+        } else if s.app.show_file_picker {
+            let _ = gui_apply_msg(mut s, .FileMove { delta: dir })
+        }
+    }
+    true
+}
+
+/// Handles two-finger horizontal swipe (`WM_MOUSEHWHEEL`) for sidebar toggle and terminal tab switching.
+priv fn gui_apply_hswipe_scroll(mut s: GuiState, cur_ev: ui.engine.HostEvent, over_term: bool, now_ns: u64) -> bool {
+    if cur_ev.a == 0i32 { return false }
+    let dx_pt = cur_ev.a.to_f32() / 16.0
+    if now_ns > s.hswipe_last_ns + 220_000_000u64 {
+        s.hswipe_accum = 0.0
+    } else if (s.hswipe_accum > 0.0 && dx_pt < 0.0) || (s.hswipe_accum < 0.0 && dx_pt > 0.0) {
+        s.hswipe_accum = 0.0
+    }
+    s.hswipe_last_ns = now_ns
+    s.hswipe_accum += dx_pt
+
+    if now_ns < s.hswipe_cooldown_until_ns {
+        return false
+    }
+    if s.hswipe_accum < 68.0 && s.hswipe_accum > -68.0 {
+        return false
+    }
+
+    let swipe_right = s.hswipe_accum > 0.0
+    s.hswipe_accum = 0.0
+    s.hswipe_cooldown_until_ns = now_ns + 420_000_000u64
+
+    if over_term && s.term_tabs.len() >= 2u64 {
+        let n = s.term_tabs.len()
+        if swipe_right {
+            s.term_active_idx = if s.term_active_idx == 0u64 { n - 1u64 } else { s.term_active_idx - 1u64 }
+        } else {
+            s.term_active_idx = (s.term_active_idx + 1u64) % n
+        }
+        s.focus_target = .Terminal
+        s.chrome_dirty = true
+        return true
+    }
+
+    if s.win_w >= 860.0 {
+        if swipe_right && !s.app.show_sidebar {
+            s.app.show_sidebar = true
+            if s.show_terminal { s.pending_term_actions.push(.ResizeAll) }
+            s.chrome_dirty = true
+            return true
+        }
+        if !swipe_right && s.app.show_sidebar {
+            s.app.show_sidebar = false
+            if s.show_terminal { s.pending_term_actions.push(.ResizeAll) }
+            s.chrome_dirty = true
+            return true
+        }
+    }
+    false
+}
+
+/// Applies Win32 `WM_APPCOMMAND` / `WM_XBUTTONUP` / `WM_GESTURE` (`GID_ZOOM`) laptop gestures.
+priv fn gui_handle_win_gesture(mut s: GuiState, gcmd: u32) -> bool {
+    if gcmd == 0u32 { return false }
+    if gcmd == 1u32 && !gui_has_modal(s) {
+        let _ = gui_apply_msg(mut s, .CycleSession { delta: 1i64 })
+        return true
+    }
+    if gcmd == 2u32 && !gui_has_modal(s) {
+        let _ = gui_apply_msg(mut s, .CycleSession { delta: -1i64 })
+        return true
+    }
+    if gcmd == 3u32 {
+        if s.show_terminal && s.focus_target == .Terminal {
+            s.pending_term_zoom += 1.0
+        } else {
+            let _ = gui_apply_msg(mut s, .ZoomChat { delta: 0.05 })
+        }
+        return true
+    }
+    if gcmd == 4u32 {
+        if s.show_terminal && s.focus_target == .Terminal {
+            s.pending_term_zoom -= 1.0
+        } else {
+            let _ = gui_apply_msg(mut s, .ZoomChat { delta: -0.05 })
+        }
+        return true
+    }
+    false
+}
+
 /// Handles global GUI keyboard shortcuts before modal/pane routing.
 priv fn gui_try_global_shortcut(mut s: GuiState, ev: ui.engine.HostEvent) -> bool {
     if ev.kind != ui.engine.EV_KEY { return false }
     let is_ctrl = (ev.mods & 8u32) != 0u32 || (ev.mods & 1u32) != 0u32
     let is_shift = (ev.mods & 2u32) != 0u32
+    let is_alt = (ev.mods & 4u32) != 0u32
+
+    // Dismiss active right-click context menu on Escape (or clear before handling another key)
+    if s.context_menu is .Some(_) {
+        s.context_menu = .None
+        if ev.a == ui.engine.HOST_KEY_ESCAPE {
+            return true
+        }
+    }
+
+    // Rename dialog owns all keystrokes while open
+    if s.rename_session_id > 0i64 {
+        return false
+    }
 
     // Modal-level fast keys for Approval / OAuth / Onboarding
     if s.app.pending_approval is .Some(_) {
@@ -248,11 +414,51 @@ priv fn gui_try_global_shortcut(mut s: GuiState, ev: ui.engine.HostEvent) -> boo
     }
 
     if !is_ctrl {
+        if is_alt && !is_shift && !gui_has_modal(s) && s.focus_target != .Terminal {
+            if ev.a == ui.engine.HOST_KEY_LEFT {
+                let _ = gui_apply_msg(mut s, .CycleSession { delta: 1i64 })
+                return true
+            }
+            if ev.a == ui.engine.HOST_KEY_RIGHT {
+                let _ = gui_apply_msg(mut s, .CycleSession { delta: -1i64 })
+                return true
+            }
+        }
         if ev.a == ui.engine.HOST_KEY_F1 && s.focus_target != .Terminal && !gui_has_modal(s) {
             s.pending_app_msgs.push(.OpenPalette)
             return true
         }
         return false
+    }
+
+    // Ctrl+= / Ctrl++ -> Zoom in chat or focused terminal
+    if !is_alt && (ev.a == 61i32 || ev.a == 43i32) {
+        if s.show_terminal && s.focus_target == .Terminal {
+            s.pending_term_zoom += 1.0
+        } else {
+            let _ = gui_apply_msg(mut s, .ZoomChat { delta: 0.05 })
+        }
+        return true
+    }
+
+    // Ctrl+- -> Zoom out chat or focused terminal
+    if !is_alt && (ev.a == 45i32 || ev.a == 95i32) {
+        if s.show_terminal && s.focus_target == .Terminal {
+            s.pending_term_zoom -= 1.0
+        } else {
+            let _ = gui_apply_msg(mut s, .ZoomChat { delta: -0.05 })
+        }
+        return true
+    }
+
+    // Ctrl+0 -> Reset chat or terminal zoom
+    if !is_alt && !is_shift && ev.a == 48i32 {
+        if s.show_terminal && s.focus_target == .Terminal {
+            s.pending_term_zoom = 13.0 - s.term_font_size
+        } else {
+            let _ = gui_apply_msg(mut s, .ResetChatZoom)
+        }
+        return true
     }
 
     // Ctrl+` or Ctrl+J -> Toggle integrated crsh terminal drawer
@@ -368,11 +574,20 @@ priv fn drain_gui_side_effects(
 } {
     let dirty = false
 
-    // 1. Native clipboard copies
+    // 1. Native clipboard copies & context-menu composer paste
     let clip_opt = std.mem.replace(mut state.pending_copy, .None)
     if move clip_opt is .Some(clip_txt) {
         let _ = sh.clipboard_write(clip_txt)
         dirty = true
+    }
+    if state.pending_paste_composer {
+        state.pending_paste_composer = false
+        if sh.clipboard_read() is .Some(clip) {
+            if !clip.is_empty() {
+                state.app.editor.insert_text(clip.replace("\r\n", "\n").replace("\r", "\n"))
+                dirty = true
+            }
+        }
     }
 
     // 2. Native window caption actions (minimize / maximize / hide-to-tray)
@@ -664,6 +879,15 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                     workspace: state.app.cfg.workspace.clone(),
                     base_env: state.app.shell.base_env.clone(),
                 })
+            } else if state.app.cfg.provider == .CliMuse {
+                state.app.muse_quota_loading = true
+                state.app.muse_quota_request_id = state.app.next_request_id
+                state.app.next_request_id += 1
+                let _ = job_ch.send(.RefreshMuseQuota {
+                    request_id: state.app.muse_quota_request_id,
+                    workspace: state.app.cfg.workspace.clone(),
+                    base_env: state.app.shell.base_env.clone(),
+                })
             }
         }
 
@@ -678,7 +902,15 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
         let _ = sh.present(mut scene, init_kind, true)
 
         while !state.should_quit && sh.is_open() {
-            let ev_n = sh.poll(GUI_POLL_WAIT_MS, mut std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64))
+            // Backgrounded and idle: poll at a fraction of the interactive
+            // rate. Host events still wake `poll` immediately; worker and
+            // terminal pickup latency only grows while nothing is focused.
+            let poll_wait_ms = if state.focused || state.app.streaming || state.boot_stage < 4u8 {
+                GUI_POLL_WAIT_MS
+            } else {
+                33u64
+            }
+            let ev_n = sh.poll(poll_wait_ms, mut std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64))
             let now_ns = ui.WindowHost.now_ns()
             state.now_ns = now_ns
             state.now_unix_s = now_unix_s()
@@ -694,28 +926,28 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                 }
             }
 
-            // Phased startup hydration (1 step per frame so the GPU dot-matrix loader stays 60 FPS smooth)
+            // Phased startup hydration (1 step per frame so the Ruby Gem GPU loader stays 60 FPS smooth)
             if state.boot_stage < 4u8 {
                 let boot_ms = if now_ns > state.boot_start_ns { (now_ns - state.boot_start_ns) / 1_000_000u64 } else { 0u64 }
                 if state.boot_stage == 0u8 {
                     if !state.shader_pending || boot_ms >= 260u64 {
                         state.boot_stage = 1u8
-                        state.boot_label = "loading harness"
+                        state.boot_label = "Loading harness"
                         any_dirty = true
                     }
-                } else if state.boot_stage == 1u8 && state.boot_progress >= 0.22 {
+                } else if state.boot_stage == 1u8 && state.boot_progress >= 0.20 {
                     state.app.git_branch = detect_git_branch(state.app.cfg.workspace)
                     reload_harness(mut state.app)
                     state.boot_stage = 2u8
-                    state.boot_label = "indexing workspace"
+                    state.boot_label = "Indexing workspace"
                     any_dirty = true
                 } else if state.boot_stage == 2u8 && state.boot_progress >= 0.45 {
                     state.app.workspace_files = collect_workspace_files(state.app.cfg.workspace, 500)
                     state.app.detected_clis = detect_installed_clis(state.app.shell.base_env)
                     state.boot_stage = 3u8
-                    state.boot_label = "restoring sessions"
+                    state.boot_label = "Restoring sessions"
                     any_dirty = true
-                } else if state.boot_stage == 3u8 && state.boot_progress >= 0.70 {
+                } else if state.boot_stage == 3u8 && state.boot_progress >= 0.72 {
                     init_app_sessions(mut state.app)
                     if should_show_onboarding(state.app.cfg) {
                         state.app.show_onboarding = true
@@ -727,9 +959,18 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                             workspace: state.app.cfg.workspace.clone(),
                             base_env: state.app.shell.base_env.clone(),
                         })
+                    } else if state.app.cfg.provider == .CliMuse {
+                        state.app.muse_quota_loading = true
+                        state.app.muse_quota_request_id = state.app.next_request_id
+                        state.app.next_request_id += 1
+                        let _ = job_ch.send(.RefreshMuseQuota {
+                            request_id: state.app.muse_quota_request_id,
+                            workspace: state.app.cfg.workspace.clone(),
+                            base_env: state.app.shell.base_env.clone(),
+                        })
                     }
                     state.boot_stage = 4u8
-                    state.boot_label = "ready"
+                    state.boot_label = "Ready"
                     any_dirty = true
                 }
             }
@@ -753,9 +994,12 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                 }
             }
 
-            // 2. Process native window & input events
-            for ei in 0..ev_n {
+            // 2. Process native window & input events (with 120 Hz precision touchpad coalescing)
+            let user_scroll_dir: i8 = 0i8
+            let ei: u64 = 0u64
+            while ei < ev_n {
                 let ev = std.buf.get<ui.engine.HostEvent>(ev_buf, ei)
+                ei += 1u64
                 if ev.kind == ui.engine.EV_QUIT {
                     state.should_quit = true
                     break
@@ -764,12 +1008,14 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                     state.focused = ev.kind == ui.engine.EV_FOCUS
                     state.term_pointer_down = false
                     if ev.kind == ui.engine.EV_BLUR {
+                        state.context_menu = .None
                         let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
                     }
                     any_dirty = true
                     continue
                 }
                 if ev.kind == ui.engine.EV_RESIZE {
+                    state.context_menu = .None
                     let nw = ev.a.to_f32() / 16.0
                     let nh = ev.b.to_f32() / 16.0
                     if nw >= 100.0 && nh >= 100.0 {
@@ -796,14 +1042,14 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                     state.pointer_x = px
                     state.pointer_y = py
 
-                    let in_term = !gui_has_modal(state) && gui_point_in_rect(px, py, term_rect)
+                    let in_term = !gui_has_modal(state) && (state.context_menu is .None) && gui_point_in_rect(px, py, term_rect)
                     if ev.kind == ui.engine.EV_DOWN {
                         if in_term {
                             state.term_pointer_down = true
                             state.focus_target = .Terminal
                         } else {
                             state.term_pointer_down = false
-                            if state.focus_target == .Terminal {
+                            if state.focus_target == .Terminal && (state.context_menu is .None) {
                                 state.focus_target = .Composer
                             }
                         }
@@ -852,7 +1098,70 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                 }
 
                 if ev.kind == ui.engine.EV_SCROLL {
-                    if !gui_has_modal(state) && gui_point_in_rect(state.pointer_x, state.pointer_y, term_rect) && state.term_active_idx < state.term_tabs.len() {
+                    // Coalesce burst 120 Hz precision touchpad scroll events sharing modifier flags
+                    let sum_a: i64 = ev.a.to_i64()
+                    let sum_b: i64 = ev.b.to_i64()
+                    let merged_mods = ev.mods
+                    let last_t = ev.t_ns
+                    while ei < ev_n {
+                        let nxt = std.buf.get<ui.engine.HostEvent>(ev_buf, ei)
+                        if nxt.kind != ui.engine.EV_SCROLL { break }
+                        if (nxt.mods & 0x0000_000Fu32) != (ev.mods & 0x0000_000Fu32) { break }
+                        sum_a += nxt.a.to_i64()
+                        sum_b += nxt.b.to_i64()
+                        merged_mods |= nxt.mods & (ui.engine.WHEEL_PRECISE | ui.engine.WHEEL_NOTCH)
+                        last_t = nxt.t_ns
+                        ei += 1u64
+                    }
+                    let clamp_a = if sum_a > 320_000i64 { 320_000i32 } else if sum_a < -320_000i64 { -320_000i32 } else { sum_a.to_i32() }
+                    let clamp_b = if sum_b > 320_000i64 { 320_000i32 } else if sum_b < -320_000i64 { -320_000i32 } else { sum_b.to_i32() }
+                    let cur_ev = ui.engine.HostEvent {
+                        kind: ui.engine.EV_SCROLL,
+                        mods: merged_mods,
+                        a: clamp_a,
+                        b: clamp_b,
+                        t_ns: last_t,
+                    }
+
+                    // Dismiss open context menu cleanly whenever user scrolls
+                    if state.context_menu is .Some(_) {
+                        state.context_menu = .None
+                        any_dirty = true
+                    }
+
+                    let over_term = gui_point_in_rect(state.pointer_x, state.pointer_y, term_rect)
+
+                    // 1. Precision touchpad pinch-to-zoom & Ctrl+Wheel zoom
+                    if ((cur_ev.mods & 8u32) != 0u32 || (cur_ev.mods & 1u32) != 0u32) && cur_ev.b != 0i32 {
+                        if gui_apply_pinch_scroll(mut state, cur_ev, over_term) {
+                            any_dirty = true
+                        }
+                        continue
+                    }
+
+                    // 2. Modal picker touchpad / mouse wheel scrolling
+                    if gui_has_modal(state) {
+                        if gui_apply_modal_scroll(mut state, cur_ev) {
+                            any_dirty = true
+                        }
+                        continue
+                    }
+
+                    // 3. Two-finger horizontal swipe (sidebar toggle / terminal tab switch)
+                    let abs_a = if cur_ev.a < 0i32 { -cur_ev.a } else { cur_ev.a }
+                    let abs_b = if cur_ev.b < 0i32 { -cur_ev.b } else { cur_ev.b }
+                    if abs_a > abs_b && abs_a >= 8i32 {
+                        if gui_apply_hswipe_scroll(mut state, cur_ev, over_term, now_ns) {
+                            any_dirty = true
+                        }
+                        continue
+                    }
+                    if cur_ev.b == 0i32 {
+                        continue
+                    }
+
+                    // 4. Embedded terminal drawer scroll (with built-in sub-line precision accumulator)
+                    if over_term && state.term_active_idx < state.term_tabs.len() {
                         let ti = state.term_active_idx
                         let ctx = ui.terminal.InputContext {
                             overlay_open: !(state.term_tabs[ti].pane.overlay is ui.terminal.Overlay.None),
@@ -861,7 +1170,7 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                         }
                         let pane_size = state.term_tabs[ti].pane.snap.size
                         if ui.terminal.translate_host_event(
-                            ev,
+                            cur_ev,
                             state.term_metrics,
                             pane_size,
                             state.pointer_x - term_rect.x,
@@ -877,11 +1186,19 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                         any_dirty = true
                         continue
                     }
-                    // Track user upward scroll to pause follow_tail
-                    if ev.b > 0i32 && !gui_has_modal(state) {
-                        state.app.follow_tail = false
+
+                    // 5. Transcript / sidebar vertical scroll — pause follow_tail immediately on upward scroll over chat
+                    let side_w_now = if state.win_w < 860.0 || !state.app.show_sidebar { 0.0 } else { GUI_SIDEBAR_W }
+                    if state.pointer_x >= side_w_now {
+                        if cur_ev.b > 0i32 {
+                            user_scroll_dir = 1i8
+                            state.app.follow_tail = false
+                            state.need_scroll_bottom = false
+                        } else if cur_ev.b < 0i32 {
+                            user_scroll_dir = -1i8
+                        }
                     }
-                    let _ = sh.route_event_with(ev, mut scene, mut state, draw_gui, on_gui_msg)
+                    let _ = sh.route_event_with(cur_ev, mut scene, mut state, draw_gui, on_gui_msg)
                     any_dirty = true
                     continue
                 }
@@ -949,7 +1266,7 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                 }
             }
 
-            // 3. Windows system tray context menu
+            // 3. Windows system tray context menu & native laptop gestures (WM_APPCOMMAND / WM_XBUTTONUP / WM_GESTURE)
             if state.native_chrome {
                 let tcmd = WinChrome.poll_tray_cmd()
                 if tcmd == 1u32 {
@@ -963,6 +1280,10 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                 } else if tcmd == 3u32 {
                     state.should_quit = true
                     break
+                }
+                let gcmd = WinChrome.poll_gesture()
+                if gui_handle_win_gesture(mut state, gcmd) {
+                    any_dirty = true
                 }
             }
 
@@ -1068,13 +1389,13 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                     let cur_y = scene.scroll_of(tid)
                     state.transcript_scroll_y = cur_y
                     state.transcript_scroll_most = range.most
-                    if (state.need_scroll_bottom || state.app.follow_tail) && range.most > cur_y + 0.5 {
+                    if (state.need_scroll_bottom || (state.app.follow_tail && state.app.streaming)) && range.most > cur_y + 0.5 {
                         let _ = scene.eph.scroll_by(tid, range.most - cur_y, range.most, now_ns)
                         state.transcript_scroll_y = range.most
                         let kind2 = scene.step_host_with(state, mut sh, draw_gui)
                         let _ = sh.present(mut scene, kind2, scene.wants_frame())
                     } else {
-                        if !state.app.follow_tail && range.most > 0.0 && (range.most - cur_y) < 16.0 {
+                        if user_scroll_dir < 0i8 && !state.app.follow_tail && range.most > 0.0 && (range.most - cur_y) <= 4.0 {
                             state.app.follow_tail = true
                         }
                         let _ = sh.present(mut scene, kind, scene.wants_frame())
@@ -1176,7 +1497,7 @@ priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
         SessionSummary { id: 4, title: "Fix WinChrome Maximized Hit Test", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 2100, completion_tokens: 980, updated_at: 1_699_913_600 },
     ]
 
-    if low == "light" {
+    if low == "light" || low == "boot-light" {
         state.app.cfg.theme_name = "light"
         state.app.palette = builtin_theme_palette("light")
     } else if low == "midnight" {
@@ -1187,14 +1508,16 @@ priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
         state.app.palette = builtin_theme_palette("amber")
     }
 
-    if low == "welcome" || low == "boot" || low == "onboarding" {
+    if low == "welcome" || low == "boot" || low == "boot-light" || low == "onboarding" {
         state.app.active_title = "New Session"
         state.app.messages = []
-        if low == "boot" {
+        if low == "boot" || low == "boot-light" {
             state.boot_stage = 2u8
             state.boot_progress = 0.68
             state.boot_fade = 1.0
-            state.boot_label = "indexing workspace"
+            state.boot_shader_fade = 1.0
+            state.boot_elapsed_s = 0.72
+            state.boot_label = "Indexing workspace"
         } else if low == "onboarding" {
             state.app.show_onboarding = true
             state.app.onboarding_step = 0u8
@@ -1308,7 +1631,25 @@ priv fn populate_gui_demo_scene(mut state: GuiState, scene_name: str) {
         state.toggled_tool_items = [3u64]
     }
 
-    if low == "modal" || low == "models" {
+    if low == "context-menu" {
+        state.context_menu = .Some(GuiContextMenu {
+            kind: .Message { idx: 5u64 },
+            x: 520.0,
+            y: 280.0,
+        })
+    } else if low == "session-menu" {
+        state.context_menu = .Some(GuiContextMenu {
+            kind: .Session { id: 2i64 },
+            x: 148.0,
+            y: 175.0,
+        })
+    } else if low == "rename-modal" {
+        state.rename_session_id = 1i64
+        state.rename_draft = "Native GPU GUI Architecture"
+    } else if low == "zoomed" {
+        state.chat_zoom = 1.25
+        state.app.notice = "Chat zoom: 125%"
+    } else if low == "modal" || low == "models" {
         state.app.show_model_picker = true
     } else if low == "palette" {
         state.app.show_palette = true
@@ -1472,38 +1813,47 @@ pub fn run_crimson_gui_screenshot(cfg: Config, out_path: str, scene_name: str, f
         let ok_all = true
         let low_scene = std.text.ascii_lower_str(scene_name)
         let is_motion = low_scene == "motion"
-        let is_boot = low_scene == "boot"
+        let is_boot = low_scene == "boot" || low_scene == "boot-light"
         let sim_ns: u64 = 1_000_000_000u64
         state.last_anim_ns = sim_ns
         if is_boot {
             gui_begin_boot(mut state, sim_ns)
+            state.boot_shader_fade = if shader_ready { 1.0 } else { 0.0 }
         }
         for fi in 0..frames {
             let frac = fi.to_f32() / frames.to_f32()
             if is_boot {
                 let p_frac = fi.to_f32() / std.num.max(1.0f32, (frames - 1u64).to_f32())
-                state.anim_time_s = 0.15 + fi.to_f32() * 0.06
-                state.now_ns = sim_ns + fi * 60_000_000u64
-                if p_frac < 0.72 {
-                    let norm = p_frac / 0.72
-                    state.boot_progress = 0.04 + norm * 0.96
+                state.anim_time_s = 0.12 + fi.to_f32() * 0.14
+                state.boot_elapsed_s = 0.05 + p_frac * 1.15
+                state.boot_shader_fade = if shader_ready { std.num.min(1.0f32, 0.35 + p_frac * 3.0) } else { 0.0 }
+                state.now_ns = sim_ns + fi * 120_000_000u64
+                if p_frac < 0.74 {
+                    let norm = p_frac / 0.74
+                    state.boot_progress = 0.05 + norm * 0.95
                     state.boot_fade = 1.0
-                    state.boot_label = if norm < 0.24 {
-                        "initializing gpu"
+                    if norm < 0.24 {
+                        state.boot_stage = 0u8
+                        state.boot_label = "Initializing GPU"
                     } else if norm < 0.50 {
-                        "loading harness"
+                        state.boot_stage = 1u8
+                        state.boot_label = "Loading harness"
                     } else if norm < 0.76 {
-                        "indexing workspace"
+                        state.boot_stage = 2u8
+                        state.boot_label = "Indexing workspace"
                     } else if norm < 0.94 {
-                        "restoring sessions"
+                        state.boot_stage = 3u8
+                        state.boot_label = "Restoring sessions"
                     } else {
-                        "ready"
+                        state.boot_stage = 4u8
+                        state.boot_label = "Ready"
                     }
-                } else if p_frac < 0.88 {
-                    let f_norm = (p_frac - 0.72) / 0.16
+                } else if p_frac < 0.90 {
+                    let f_norm = (p_frac - 0.74) / 0.16
+                    state.boot_stage = 4u8
                     state.boot_progress = 1.0
                     state.boot_fade = 1.0 - f_norm
-                    state.boot_label = "ready"
+                    state.boot_label = "Ready"
                 } else {
                     state.boot_progress = 1.0
                     state.boot_fade = 0.0

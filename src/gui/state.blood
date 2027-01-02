@@ -13,6 +13,10 @@ priv const SHADER_TAG_DOT_HERO: u32 = 0x50000000u32
 priv const SHADER_TAG_DOT_STATUS: u32 = 0x51000000u32
 priv const SHADER_TAG_DOT_BOOT: u32 = 0x52000000u32
 priv const SHADER_TAG_DOT_BG: u32 = 0x53000000u32
+priv const SHADER_TAG_BOOT_GLINT: u32 = 0x54000000u32
+priv const SHADER_TAG_BOOT_BAR: u32 = 0x55000000u32
+priv const SHADER_TAG_BOOT_BG: u32 = 0x56000000u32
+priv const SHADER_TAG_RUBY_GLASS: u32 = 0x57000000u32
 
 @derive(Copy, Eq)
 pub enum GuiFocusTarget {
@@ -34,6 +38,21 @@ pub enum GuiTermAction {
     ResizeAll
 }
 
+@derive(Copy, Eq)
+pub enum GuiContextMenuKind {
+    Session { id: i64 }
+    Message { idx: u64 }
+    ChatCanvas
+    Composer
+}
+
+@derive(Copy, Eq)
+pub struct GuiContextMenu {
+    pub kind: GuiContextMenuKind
+    pub x: f32
+    pub y: f32
+}
+
 /// Pure UI messages dispatched by Crimson's native GPU Agent GUI (`pkg/ui`).
 @derive(Eq)
 pub enum GuiMsg {
@@ -50,7 +69,29 @@ pub enum GuiMsg {
     SetSidebarFilter { query: str }
     NewSession
     SelectSession { id: i64 }
+    CycleSession { delta: i64 }
     DeleteActiveSession
+    DeleteSession { id: i64 }
+    DuplicateSession { id: i64 }
+    ExportSessionById { id: i64 }
+    ForkActiveSession
+    StartRenameSession { id: i64 }
+    SetRenameDraft { title: str }
+    ConfirmRenameSession
+    CancelRenameSession
+
+    // Right-click context menus & chat zoom
+    OpenSessionMenu { id: i64 }
+    OpenMessageMenu { idx: u64 }
+    OpenChatMenu
+    OpenComposerMenu
+    CloseContextMenu
+    CopyChatMarkdown
+    QuoteMessage { idx: u64 }
+    ReuseMessage { idx: u64 }
+    PasteComposer
+    ZoomChat { delta: f32 }
+    ResetChatZoom
 
     // Agent controls & actions
     ToggleMode
@@ -105,6 +146,7 @@ pub enum GuiMsg {
     ToggleThinkCard { idx: u64 }
     ToggleSysCard { idx: u64 }
     CopyText { text: str, label: str }
+    CopyMessageAt { idx: u64, label: str }
     UseStarterPrompt { prompt: str }
 
     // Composer
@@ -324,11 +366,22 @@ pub struct GuiState {
     pub boot_stage: u8 = 5u8
     pub boot_progress: f32 = 1.0
     pub boot_fade: f32 = 0.0
+    pub boot_shader_fade: f32 = 0.0
+    pub boot_elapsed_s: f32 = 0.0
     pub boot_label: str = ""
     pub boot_start_ns: u64 = 0u64
 
-    // Sidebar filter & transcript per-card toggles
+    // Sidebar filter, context menus, rename dialog & transcript per-card toggles
     pub sidebar_filter: str = ""
+    pub context_menu: Option<GuiContextMenu> = .None
+    pub rename_session_id: i64 = 0
+    pub rename_draft: str = ""
+    pub chat_zoom: f32 = 1.0
+    pub pinch_accum: f32 = 0.0
+    pub hswipe_accum: f32 = 0.0
+    pub hswipe_last_ns: u64 = 0u64
+    pub hswipe_cooldown_until_ns: u64 = 0u64
+    pub modal_scroll_accum: f32 = 0.0
     pub toggled_tool_cards: Vec<u64> = []
     pub toggled_tool_items: Vec<u64> = []
     pub toggled_think_cards: Vec<u64> = []
@@ -356,6 +409,7 @@ pub struct GuiState {
     // Side-effect queues drained in the native window loop (keeps `on_gui_msg` 100% pure)
     pub pending_app_msgs: Vec<AppMsg> = []
     pub pending_submit: bool = false
+    pub pending_paste_composer: bool = false
     pub pending_steer: Option<str> = .None
     pub pending_copy: Option<str> = .None
     pub pending_win_action: u8 = 0u8
@@ -373,9 +427,30 @@ pub fn gui_has_modal(s: GuiState) -> bool {
     s.app.pending_approval is .Some(_)
         || s.app.oauth_prompt is .Some(_)
         || s.app.show_onboarding
+        || s.rename_session_id > 0i64
         || s.app.show_model_picker
         || s.app.show_file_picker
         || s.app.show_palette
+}
+
+pub fn gui_clamp_chat_zoom(z: f32) -> f32 {
+    if z < 0.80 { 0.80 } else if z > 1.45 { 1.45 } else { z }
+}
+
+pub fn gui_scaled_font(base_pt: f32, line_h: f32, face: u8, zoom: f32) -> ui.Font {
+    let z = gui_clamp_chat_zoom(zoom)
+    let sz = base_pt * z
+    ui.Font {
+        scale: sz / 13.0,
+        face,
+        size_pt: sz,
+        explicit_face: true,
+        line_height: line_h * z,
+    }
+}
+
+pub fn gui_scaled_sized(base_pt: f32, face: u8, zoom: f32) -> ui.Font {
+    ui.Font.sized(base_pt * gui_clamp_chat_zoom(zoom), face)
 }
 
 pub fn gui_toggle_u64(mut list: Vec<u64>, val: u64) {
@@ -528,6 +603,19 @@ priv fn gui_spring_step(mut val: f32, mut vel: f32, target: f32, stiffness: f32,
     true
 }
 
+/// True when a continuous (non-event-driven) animation is actually visible:
+/// streaming shaders, the boot overlay, the welcome hero, the breathing
+/// composer caret, or a still-decaying reactive shader value. Everything
+/// else in the studio — the static dot-grid backdrop, idle LED rings, a
+/// settled transcript — changes only on events, so the ambient 60 FPS
+/// clock must stop there instead of repainting the whole scene forever.
+priv fn gui_needs_ambient_motion(s: GuiState) -> bool {
+    if s.app.streaming || s.boot_stage < 5u8 { return true }
+    if s.stream_energy > 0.004 || s.accent_flash > 0.0 { return true }
+    if s.app.messages.is_empty() { return true }
+    s.focus_target == .Composer && !gui_has_modal(s)
+}
+
 pub fn gui_step_animations(mut s: GuiState, now_ns: u64) -> bool {
     let dt_ns = if s.last_anim_ns > 0 && now_ns > s.last_anim_ns {
         let raw = now_ns - s.last_anim_ns
@@ -539,15 +627,23 @@ pub fn gui_step_animations(mut s: GuiState, now_ns: u64) -> bool {
     let dt_s = dt_ns.to_f32() / 1_000_000_000.0
     let instant = s.fx != .Motion
     let changed = false
+    let frame_advanced = false
 
-    if s.focused && s.fx == .Motion && (s.shader_ready || s.app.streaming) {
+    if gui_needs_ambient_motion(s) && s.focused && s.fx == .Motion && (s.shader_ready || s.app.streaming || s.boot_stage < 5u8) {
         s.anim_time_s += dt_s
         if s.anim_time_s >= 512.0 {
             s.anim_time_s -= 512.0
         }
-        let next_frame = ((s.anim_time_s * 60.0).to_u64() % 65536u64).to_u32()
+        // When the breathing caret is the only live animation, 30 FPS is
+        // visually indistinguishable and halves idle-chat repaints; every
+        // richer motion (streaming, hero, boot, shader decay) stays at 60.
+        let caret_only = !s.app.streaming && s.boot_stage >= 5u8
+            && s.stream_energy <= 0.004 && s.accent_flash <= 0.0 && !s.app.messages.is_empty()
+        let fps: f32 = if caret_only { 30.0 } else { 60.0 }
+        let next_frame = ((s.anim_time_s * fps).to_u64() % 65536u64).to_u32()
         if next_frame != s.frame {
             s.frame = next_frame
+            frame_advanced = true
             changed = true
         }
     }
@@ -570,7 +666,10 @@ pub fn gui_step_animations(mut s: GuiState, now_ns: u64) -> bool {
         changed = true
     }
 
-    // Smoothly ramp reactive energy while agent is streaming, decay smoothly when idle
+    // Smoothly ramp reactive energy while agent is streaming, decay smoothly when idle.
+    // Values integrate every poll, but a repaint is only owed when the 60 FPS
+    // ambient clock advanced — otherwise a decaying tail would present at the
+    // full 125 Hz poll rate for seconds after each stream.
     let target_energy: f32 = if s.app.streaming { 0.90 } else { 0.0 }
     let diff = target_energy - s.stream_energy
     let abs_diff = if diff < 0.0 { -diff } else { diff }
@@ -578,36 +677,43 @@ pub fn gui_step_animations(mut s: GuiState, now_ns: u64) -> bool {
         let rate = if s.app.streaming { dt_s * 4.5 } else { dt_s * 1.4 }
         let step = if rate > 1.0 { 1.0 } else { rate }
         s.stream_energy = s.stream_energy + diff * step
-        if s.shader_ready && s.fx != .Off { changed = true }
+        if frame_advanced && s.shader_ready && s.fx != .Off { changed = true }
     } else if s.stream_energy != target_energy {
         s.stream_energy = target_energy
-        if s.shader_ready && s.fx != .Off { changed = true }
+        if frame_advanced && s.shader_ready && s.fx != .Off { changed = true }
     }
 
     if s.accent_flash > 0.0 {
         let next_fl = s.accent_flash - dt_s * 2.5
         s.accent_flash = if next_fl <= 0.002 { 0.0 } else { next_fl }
-        if s.shader_ready && s.fx != .Off { changed = true }
+        if frame_advanced && s.shader_ready && s.fx != .Off { changed = true }
     }
 
-    // Subtle startup boot loader progression & smooth dissolve
+    // Ruby crystal startup boot loader progression, smooth shader arrival & silky dissolve
     if s.boot_stage < 5u8 {
         if instant {
             s.boot_progress = 1.0
             s.boot_fade = 0.0
+            s.boot_shader_fade = 1.0
             s.boot_stage = 5u8
             changed = true
         } else {
+            s.boot_elapsed_s += dt_s
+            if s.shader_ready && s.boot_shader_fade < 1.0 {
+                let next_sf = s.boot_shader_fade + dt_s * 5.8
+                s.boot_shader_fade = if next_sf >= 1.0 { 1.0 } else { next_sf }
+                changed = true
+            }
             let target_p: f32 = match s.boot_stage {
-                0u8 => 0.24
+                0u8 => 0.22
                 1u8 => 0.48
-                2u8 => 0.74
-                3u8 => 0.92
+                2u8 => 0.76
+                3u8 => 0.94
                 _ => 1.00
             }
             let dp = target_p - s.boot_progress
-            if dp > 0.003 {
-                let step = std.num.min(1.0f32, dt_s * 5.2)
+            if dp > 0.002 {
+                let step = std.num.min(1.0f32, dt_s * 4.6)
                 s.boot_progress = s.boot_progress + dp * step
                 if s.boot_progress > 1.0 { s.boot_progress = 1.0 }
                 changed = true
@@ -617,8 +723,8 @@ pub fn gui_step_animations(mut s: GuiState, now_ns: u64) -> bool {
             }
             if s.boot_stage == 4u8 {
                 let elapsed_ms = if now_ns > s.boot_start_ns { (now_ns - s.boot_start_ns) / 1_000_000u64 } else { 0u64 }
-                if s.boot_progress >= 0.985 && elapsed_ms >= 680u64 {
-                    s.boot_fade = s.boot_fade - dt_s * 3.8
+                if s.boot_progress >= 0.985 && elapsed_ms >= 900u64 {
+                    s.boot_fade = s.boot_fade - dt_s * 3.2
                     if s.boot_fade <= 0.004 {
                         s.boot_fade = 0.0
                         s.boot_stage = 5u8
@@ -638,13 +744,17 @@ pub fn gui_begin_boot(mut s: GuiState, now_ns: u64) {
         s.boot_stage = 5u8
         s.boot_progress = 1.0
         s.boot_fade = 0.0
+        s.boot_shader_fade = 0.0
+        s.boot_elapsed_s = 0.0
         s.boot_label = ""
         return
     }
     s.boot_stage = 0u8
-    s.boot_progress = 0.06
+    s.boot_progress = 0.04
     s.boot_fade = 1.0
-    s.boot_label = "initializing gpu"
+    s.boot_shader_fade = if s.shader_ready { 1.0 } else { 0.0 }
+    s.boot_elapsed_s = 0.0
+    s.boot_label = "Initializing GPU"
     s.boot_start_ns = now_ns
 }
 

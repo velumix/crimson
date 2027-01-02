@@ -1,5 +1,19 @@
 namespace crimson
 
+/// Queues a `muse usage --json` refresh when Muse is the active provider.
+/// De-duped while a fetch is in flight; stale replies are dropped by request id.
+priv fn dispatch_muse_quota_refresh(mut s: AppState, dispatch: (move WorkerJob) -> ()) {
+    if s.cfg.provider != .CliMuse || s.muse_quota_loading { return }
+    s.muse_quota_loading = true
+    s.muse_quota_request_id = s.next_request_id
+    s.next_request_id += 1
+    dispatch(.RefreshMuseQuota {
+        request_id: s.muse_quota_request_id,
+        workspace: s.cfg.workspace.clone(),
+        base_env: s.shell.base_env.clone(),
+    })
+}
+
 /// Handles background worker callbacks (streaming deltas, tool results, OAuth, onboarding, and Code Mode sync).
 priv fn handle_worker_msg(
     mut s: AppState,
@@ -47,6 +61,13 @@ priv fn handle_worker_msg(
                 s.opencode_models = entries
                 s.models_loading = false
                 s.model_selected = 0
+            }
+            .Redraw
+        }
+        .MuseQuotaLoaded { request_id, quota } => {
+            if request_id == s.muse_quota_request_id {
+                s.muse_quota = quota
+                s.muse_quota_loading = false
             }
             .Redraw
         }
@@ -229,6 +250,8 @@ priv fn handle_worker_msg(
                     thinking: think_to_save,
                 })
             }
+            // The finished turn consumed Muse allowance; refresh quota left.
+            dispatch_muse_quota_refresh(mut s, dispatch)
             .Redraw
         }
         .TurnCancelled { request_id, session_id: _ } => {

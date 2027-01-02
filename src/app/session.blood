@@ -200,6 +200,14 @@ pub fn update_session_meta(session_id: i64, title: str, provider: str, model: st
     )?
 }
 
+/// Renames a session's title in SQLite.
+pub fn rename_session(session_id: i64, title: str, now_s: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+        [sql.text(title), sql.int(now_s), sql.int(session_id)],
+    )?
+}
+
 /// Accumulates token usage into `sessions`.
 pub fn record_session_usage(session_id: i64, usage: TokenUsage, now_s: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(

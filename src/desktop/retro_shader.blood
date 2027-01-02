@@ -1,17 +1,19 @@
 namespace crimson
 
 // Embedded so the desktop & GUI never look for executable shader source in the workspace.
-// Dispatches 8 tagged GPU pixel shaders through ui's premultiplied-alpha triangle PSO:
+// Dispatches 12 tagged GPU pixel shaders through ui's premultiplied-alpha triangle PSO:
 //   0x4C: Crimson Dusk synthwave skyline (bottom toolbar, 60 FPS smooth)
-//   0x4D: Crimson Plasma Horizon Bar (2px reactive accent divider below title/tab bar)
+//   0x4D: Crimson Plasma Horizon Bar (1px reactive accent divider below title/tab bar)
 //   0x4E: TUI Atmospheric Shader Overlay (Band 1 premultiplied overlay over terminal viewport)
 //   0x4F: Split-Pane Energy Beam (glowing vertical divider in split mode)
-//   0x50: Welcome Hero Dot-Matrix Pixel Art Display (LED crystal gem, 5x7 dot-matrix CRIMSON
-//         wordmark with diagonal shimmer, equalizer baseline, sliced dot sun & pixel mountains)
-//   0x51: Compact Animated Dot-Matrix Activity LED Matrix (idle breathing gem / thinking orbit /
-//         streaming neural wave equalizer)
-//   0x52: Sidebar Mini Dot-Matrix Telemetry & Pixel Horizon Display
-//   0x53: Architectural Background Dot Grid + Ambient Pointer/Streaming Aura
+//   0x50: Welcome Hero Dot-Matrix Pixel Art Display (LED crystal gem, 5x7 dot-matrix CRIMSON)
+//   0x51: Ruby Gem Micro-Orbital Halo (inline thinking / streaming / onboarding / status-bar ring)
+//   0x52: Startup Boot Ruby Gem Precision Optical Halo (subsurface ruby glow, caustics, progress arc)
+//   0x53: Architectural Background Dot Grid
+//   0x54: Startup Boot Crystal Specular Sweep & 4-Point Facet Micro-Glints (over the real Ruby Gem)
+//   0x55: Startup Boot Precision Shimmer Capsule Progress Rail
+//   0x56: Startup Boot Studio Ambient Radial Backdrop & Unveiling Micro-Dot Veil
+//   0x57: Faceted Ruby Glass Capsule Shader (Hero CTAs, Smoked Ruby Bubbles, Cut Gemstone Pills)
 priv const RETRO_HLSL: str = r#"
 cbuffer Frame : register(b0) { float2 viewport; float scale; uint frameIndex; };
 cbuffer Draw : register(b1) { uint base; uint clipCount; uint imageFlags; uint pad; };
@@ -298,129 +300,368 @@ float4 dotMatrixHero(float2 px, float2 size, float time, float activity, float p
     return float4(srgbToLinear(saturate(outCol)), 1.0);
 }
 
-// 0x51: Borderless Inline 6x3 Micro Dot-Matrix Activity Indicator (transparent premultiplied over card/bar)
+// 0x51: Precision Micro-Orbital Halo behind the inline Ruby Crystal Gem (streaming / thinking / onboarding)
 float4 dotMatrixStatus(float2 px, float2 size, float time, float activity, float motion, float3 accent, float isLight) {
     float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float2 p = (uv - 0.5) * 2.0;
+    float r = length(p);
+    float pxUnit = 2.0 / min(dim.x, dim.y);
     float t = time * motion;
-    float pitch = 4.0;
-    float2 gridDim = max(floor(dim / pitch), float2(3.0, 2.0));
-    float2 cell = floor(px / pitch);
-    float2 f = frac(px / pitch) - float2(0.5, 0.5);
-    float rDist = length(f);
-    float dotCore = 1.0 - smoothstep(0.24, 0.39, rDist);
-    if (dotCore < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
 
-    float2 guv = (cell + 0.5) / gridDim;
-    float3 socketRgb = isLight > 0.5 ? float3(0.45, 0.48, 0.56) : float3(0.55, 0.58, 0.68);
-    float3 hiAccent  = isLight > 0.5 ? accent : lerp(accent, float3(1.0, 0.85, 0.88), 0.38);
-    float3 softThink = isLight > 0.5 ? float3(0.46, 0.28, 0.78) : float3(0.72, 0.56, 0.98);
+    float3 hiAccent  = isLight > 0.5 ? lerp(accent, float3(1.0, 0.52, 0.62), 0.35) : lerp(accent, float3(1.0, 0.88, 0.91), 0.52);
+    float3 softThink = isLight > 0.5 ? float3(0.46, 0.28, 0.78) : float3(0.74, 0.58, 0.99);
+    float3 trackCol  = isLight > 0.5 ? float3(0.55, 0.58, 0.66) : float3(0.42, 0.45, 0.56);
 
-    float lit = 0.0;
-    float3 col = accent;
+    float angRaw = atan2(p.x, -p.y);
+    float aNorm = frac(angRaw / 6.2831853 + 1.0);
+
+    float ringR = 0.84;
+    float ringW = max(pxUnit * 1.15, 0.085);
+    float ringMask = 1.0 - smoothstep(ringW * 0.45, ringW * 1.25, abs(r - ringR));
+
+    float3 col = trackCol;
+    float alpha = 0.0;
 
     if (activity > 0.65) {
-        // Streaming: calm, single silky Gaussian wave gliding left-to-right across the 6x3 micro-matrix
-        float phase = frac(t * 0.48);
-        float dx = min(abs(guv.x - phase), 1.0 - abs(guv.x - phase));
-        float waveY = 0.5 + 0.34 * sin(guv.x * 6.28318 - t * 3.0);
-        float dy = abs(guv.y - waveY);
-        float ridgeHit = exp(-dy * 3.8) * (0.45 + 0.55 * exp(-dx * 4.5));
-        lit = saturate(ridgeHit);
-        col = lerp(accent, hiAccent, saturate(lit * 0.6));
+        // Streaming: silky clockwise crimson-to-rose comet arc + soft breathing ruby core glow
+        float head = frac(t * 0.82);
+        float behind = frac(head - aNorm + 1.0);
+        float arcTail = smoothstep(0.56, 0.0, behind);
+        float arcHead = exp(-behind * 10.0);
+        float breath = 0.78 + 0.22 * sin(t * 3.2);
+        float coreAura = exp(-r * r * 3.2) * (isLight > 0.5 ? 0.16 : 0.28) * breath;
+
+        float trackA = ringMask * (isLight > 0.5 ? 0.16 : 0.14);
+        float arcA = ringMask * saturate(arcTail * 0.88 + arcHead * 0.35);
+        float3 arcRgb = lerp(accent, hiAccent, saturate(arcHead * 0.85));
+
+        alpha = saturate(coreAura + trackA + arcA);
+        col = (accent * coreAura + trackCol * trackA + arcRgb * arcA) / max(alpha, 0.001);
     } else if (activity > 0.25) {
-        // Thinking: unhurried, quiet alternating dot constellation
-        float p1 = 0.5 + 0.34 * cos(t * 2.0);
-        float p2 = 0.5 + 0.30 * sin(t * 2.0);
-        float d1 = length((guv - float2(p1, p2)) * float2(1.4, 1.0));
-        float d2 = length((guv - float2(1.0 - p1, 1.0 - p2)) * float2(1.4, 1.0));
-        lit = saturate(exp(-d1 * 4.8) + exp(-d2 * 4.8) * 0.75);
-        col = lerp(softThink, hiAccent, saturate(exp(-d2 * 4.8) * 0.5));
+        // Thinking: calm opposing dual-arc amethyst & ruby orbit + serene halo
+        float headA = frac(t * 0.52);
+        float headB = frac(headA + 0.5);
+        float tailA = smoothstep(0.36, 0.0, frac(headA - aNorm + 1.0));
+        float tailB = smoothstep(0.36, 0.0, frac(headB - aNorm + 1.0));
+        float breath = 0.75 + 0.25 * sin(t * 2.2);
+        float coreAura = exp(-r * r * 3.4) * (isLight > 0.5 ? 0.14 : 0.24) * breath;
+
+        float trackA = ringMask * (isLight > 0.5 ? 0.15 : 0.13);
+        float arcA = ringMask * saturate(tailA * 0.85);
+        float arcB = ringMask * saturate(tailB * 0.72);
+        float3 auraCol = lerp(softThink, accent, 0.45);
+
+        alpha = saturate(coreAura + trackA + arcA + arcB);
+        col = (auraCol * coreAura + trackCol * trackA + softThink * arcA + hiAccent * arcB) / max(alpha, 0.001);
     } else {
-        // Idle fallback: static calm dim diamond
-        float2 c = gridDim * 0.5 - float2(0.5, 0.5);
-        float m = abs(cell.x - c.x) + abs(cell.y - c.y);
-        lit = saturate(1.2 - m * 0.55) * 0.55;
-        col = accent;
+        // Idle: calm static framing ring + whisper core glow
+        float coreAura = exp(-r * r * 3.8) * (isLight > 0.5 ? 0.10 : 0.16);
+        float ringA = ringMask * 0.28;
+        alpha = saturate(coreAura + ringA);
+        col = lerp(trackCol, accent, 0.65);
     }
 
-    float baseA = 0.16;
-    float alpha = dotCore * lerp(baseA, 0.96, lit);
-    float3 rgb = lerp(socketRgb, col, lit);
-    return float4(srgbToLinear(saturate(rgb)) * alpha, alpha);
+    if (alpha < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    return float4(srgbToLinear(saturate(col)) * alpha, alpha);
 }
 
-// 0x52: Minimalist Startup Boot Dot-Matrix Loader (emblem bloom + CRIMSON wordmark + precision dot rail)
-// Uniform slots: activity = boot_progress (0..1), tabFlash = boot_fade (0..1)
+// Analytical teardrop silhouette mask matching installer/assets/master/crimson-master.png
+// guv is in [0..1]x[0..1] over the gem image box. Returns 0..1 smooth interior mask.
+float rubyTeardropMask(float2 guv) {
+    if (guv.y < 0.045 || guv.y > 0.955) return 0.0;
+    float hw = 0.0;
+    if (guv.y <= 0.66) {
+        float u = saturate((guv.y - 0.035) / 0.625);
+        hw = 0.292 * sin(u * 1.5707963) * (0.48 + 0.52 * u);
+    } else {
+        float v = saturate((guv.y - 0.66) / 0.305);
+        hw = 0.292 * sqrt(max(0.0, 1.0 - v * v));
+    }
+    float insetHw = hw * 0.93;
+    float dx = abs(guv.x - 0.5);
+    float edgeMask = 1.0 - smoothstep(insetHw - 0.025, insetHw + 0.010, dx);
+    float topMask = smoothstep(0.045, 0.095, guv.y);
+    float botMask = 1.0 - smoothstep(0.915, 0.955, guv.y);
+    return edgeMask * topMask * botMask;
+}
+
+// 0x52: Startup Boot Ruby Gem Precision Optical Halo (drawn directly behind the 128x128 Ruby Crystal Gem)
+// Uniform slots: activity = boot_progress (0..1), tabFlash = boot_fade * shader_fade (0..1)
 float4 dotMatrixBoot(float2 px, float2 size, float time, float progress, float fade, float motion, float3 accent, float isLight) {
     if (fade <= 0.002) return float4(0.0, 0.0, 0.0, 0.0);
     float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float2 p = (uv - 0.5) * 2.0;
+    float r = length(p);
+    float pxUnit = 2.0 / min(dim.x, dim.y);
     float t = time * motion;
-    float pitch = 4.5;
-    float2 gridDim = max(floor(dim / pitch), float2(46.0, 26.0));
-    float2 cell = floor(px / pitch);
-    float2 f = frac(px / pitch) - float2(0.5, 0.5);
-    float rDist = length(f);
-    float dotCore = 1.0 - smoothstep(0.24, 0.37, rDist);
-    if (dotCore < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    float prog = saturate(progress);
 
-    float3 socketRgb = isLight > 0.5 ? float3(0.52, 0.55, 0.64) : float3(0.42, 0.45, 0.56);
-    float3 inkMain   = isLight > 0.5 ? float3(0.145, 0.155, 0.210) : float3(0.935, 0.945, 0.975);
-    float3 accentHi  = isLight > 0.5 ? accent : lerp(accent, float3(1.0, 0.84, 0.88), 0.42);
+    // Sync subtle subsurface bloom vertical drift with the floating gem image
+    float floatDy = -sin(t * 2.3) * 0.022 * motion;
+    float2 pGem = p - float2(0.0, 0.05 + floatDy);
+    float rGem = length(pGem);
 
-    float3 col = socketRgb;
-    float alpha = 0.0;
+    float3 roseHi    = isLight > 0.5 ? lerp(accent, float3(1.0, 0.55, 0.65), 0.35) : lerp(accent, float3(1.0, 0.88, 0.92), 0.62);
+    float3 deepRuby  = isLight > 0.5 ? lerp(accent, float3(0.75, 0.12, 0.24), 0.40) : lerp(accent, float3(0.45, 0.03, 0.11), 0.52);
+    float3 bezelCol  = isLight > 0.5 ? float3(0.48, 0.51, 0.60) : float3(0.55, 0.58, 0.70);
+    float3 grooveCol = isLight > 0.5 ? float3(0.62, 0.65, 0.73) : float3(0.28, 0.30, 0.39);
 
-    int cx = int(floor(gridDim.x * 0.5));
-    int gemOx = cx - 4;
-    int gemOy = 2;
-    int wordOx = cx - 21;
-    int wordOy = 13;
-    int railOx = cx - 17;
-    int railLen = 34;
-    int railOy = 23;
+    float3 accumRgb = float3(0.0, 0.0, 0.0);
+    float accumA = 0.0;
 
-    // 1. Top-center: 9x9 Faceted Crimson Pixel Emblem blooming smoothly outward from center
-    float gemCore = 0.0;
-    int gx = int(cell.x) - gemOx;
-    int gy = int(cell.y) - gemOy;
-    float inGem = crimsonGemBit(gx, gy, gemCore);
-    if (inGem > 0.5) {
-        float radial = (abs(float(gx) - 4.0) + abs(float(gy) - 4.0)) / 7.5;
-        float reveal = smoothstep(radial - 0.14, radial + 0.08, progress * 1.45);
-        float sheen = exp(-abs(frac(t * 0.42) * 20.0 - 4.0 - float(gx + gy)) * 0.48) * smoothstep(0.35, 0.75, progress);
-        col = lerp(socketRgb, lerp(accent, accentHi, saturate(gemCore * 0.62 + sheen * 0.52)), reveal);
-        alpha = max(alpha, lerp(0.12, 0.98, reveal));
+    // 1. Soft breathing subsurface ruby studio aura behind the crystal belly
+    float breath = 0.86 + 0.14 * sin(t * 2.3);
+    float energy = 0.58 + 0.42 * prog;
+    float outerBloom = exp(-rGem * rGem * 3.1) * (isLight > 0.5 ? 0.11 : 0.26) * breath * energy;
+    float innerBloom = exp(-rGem * rGem * 10.5) * (isLight > 0.5 ? 0.14 : 0.28) * breath * energy;
+    accumRgb += deepRuby * outerBloom + accent * innerBloom;
+    accumA += outerBloom + innerBloom * 0.75;
+
+    // 2. Subtle 6-facet refracted prism caustics radiating softly from behind the crystal
+    float angRaw = atan2(p.x, -p.y);
+    float aNorm = frac(angRaw / 6.2831853 + 1.0);
+    float rays6 = pow(0.5 + 0.5 * cos(angRaw * 6.0 - t * 0.45), 3.0);
+    float rays3 = pow(0.5 + 0.5 * cos(angRaw * 3.0 + t * 0.28 + 1.1), 2.0);
+    float rayEnv = smoothstep(0.18, 0.46, r) * (1.0 - smoothstep(0.56, 0.94, r));
+    float causticA = (rays6 * 0.65 + rays3 * 0.35) * rayEnv * (isLight > 0.5 ? 0.038 : 0.068) * energy;
+    accumRgb += lerp(accent, roseHi, 0.35) * causticA;
+    accumA += causticA;
+
+    // 3. Inner architectural framing ring (r = 0.60, hairline)
+    float innerRing = 1.0 - smoothstep(pxUnit * 0.45, pxUnit * 1.35, abs(r - 0.60));
+    float innerRingA = innerRing * (isLight > 0.5 ? 0.14 : 0.13);
+    accumRgb += bezelCol * innerRingA;
+    accumA += innerRingA;
+
+    // 4. Active Precision Progress Ring (r = 0.73, crisp 2.2px AA stroke)
+    float progR = 0.73;
+    float progW = pxUnit * 2.15;
+    float progRingMask = 1.0 - smoothstep(progW * 0.42, progW * 0.95, abs(r - progR));
+    float progGlowMask = exp(-abs(r - progR) * 18.0);
+
+    // Subtle recessed groove track
+    float trackA = progRingMask * (isLight > 0.5 ? 0.18 : 0.16);
+    accumRgb += grooveCol * trackA;
+    accumA += trackA;
+
+    // Filled clockwise sweep [0 .. prog] starting cleanly at 12 o'clock
+    float angAA = pxUnit * 0.45;
+    float startMask = smoothstep(-angAA, angAA, aNorm);
+    float endMask = 1.0 - smoothstep(prog - angAA, prog + angAA, aNorm);
+    float filled = (prog > 0.005) ? saturate(startMask * endMask) : 0.0;
+    if (prog > 0.995) filled = 1.0;
+
+    float distBehindTip = max(0.0, prog - aNorm);
+    float tipHighlight = exp(-distBehindTip * 6.5) * smoothstep(0.01, 0.08, prog);
+    float3 arcCol = lerp(deepRuby, accent, saturate(aNorm / max(prog, 0.01) * 0.75 + 0.25));
+    arcCol = lerp(arcCol, roseHi, tipHighlight * 0.85);
+
+    float fillStrokeA = progRingMask * filled * (isLight > 0.5 ? 0.92 : 0.96);
+    float fillHaloA = progGlowMask * filled * (isLight > 0.5 ? 0.06 : 0.16) * (0.45 + 0.55 * tipHighlight);
+    accumRgb += arcCol * (fillStrokeA + fillHaloA);
+    accumA += fillStrokeA + fillHaloA * 0.7;
+
+    // Radiant specular comet tip riding the progress head + precision 12-o'clock start anchor
+    if (prog > 0.015) {
+        float2 startPos = float2(0.0, -progR);
+        float dStart = length(p - startPos);
+        float startCap = 1.0 - smoothstep(progW * 0.35, progW * 0.72, dStart);
+        accumRgb += deepRuby * startCap * 0.85;
+        accumA += startCap * 0.85;
+    }
+    if (prog > 0.015 && prog < 0.995) {
+        float tipAng = prog * 6.2831853;
+        float2 tipPos = float2(sin(tipAng), -cos(tipAng)) * progR;
+        float dTip = length(p - tipPos);
+        float tipCore = exp(-dTip * dTip * 1800.0);
+        float tipHalo = exp(-dTip * 16.0) * (isLight > 0.5 ? 0.22 : 0.42);
+        accumRgb += float3(1.0, 0.94, 0.96) * tipCore * 0.95 + roseHi * tipHalo;
+        accumA += tipCore * 0.95 + tipHalo * 0.65;
     }
 
-    // 2. Center: Crisp 5x7 Monochrome "CRIMSON" Dot-Matrix Wordmark illuminating left-to-right
-    int lx = int(cell.x) - wordOx;
-    int ly = int(cell.y) - wordOy;
-    if (lx >= 0 && lx < 42 && ly >= 0 && ly < 7) {
-        int chIdx = lx / 6;
-        int colInCh = lx - chIdx * 6;
-        if (colInCh < 5 && crimsonGlyphBit(chIdx, colInCh, ly) > 0.5) {
-            float posX = float(lx) / 41.0;
-            float wave = saturate((progress - 0.10) / 0.72);
-            float lit = smoothstep(posX - 0.12, posX + 0.06, wave);
-            float leadGlow = exp(-abs(posX - wave) * 14.0) * smoothstep(0.02, 0.15, wave) * (1.0 - smoothstep(0.88, 1.0, wave));
-            col = lerp(socketRgb, lerp(inkMain, accentHi, leadGlow * 0.65), lit);
-            alpha = max(alpha, lerp(0.10, 0.95, lit));
-        }
+    // 5. Outer Architectural Bezel Ring (r = 0.86) + 12 calibrated ticks + continuous orbital shimmer
+    float outerR = 0.86;
+    float outerHair = 1.0 - smoothstep(pxUnit * 0.42, pxUnit * 1.25, abs(r - outerR));
+    float outerBaseA = outerHair * (isLight > 0.5 ? 0.20 : 0.11);
+    accumRgb += bezelCol * outerBaseA;
+    accumA += outerBaseA;
+
+    // 12 precision radial dial ticks (4 cardinal ticks slightly longer)
+    float sector = aNorm * 12.0;
+    float nearestTick = round(sector);
+    float tickAngDist = abs(sector - nearestTick) * (6.2831853 / 12.0) * r;
+    int tickIdx = int(nearestTick) % 12;
+    bool isCardinal = (tickIdx == 0 || tickIdx == 3 || tickIdx == 6 || tickIdx == 9);
+    float tickLen = isCardinal ? 0.052 : 0.026;
+    float tickMask = (1.0 - smoothstep(pxUnit * 0.42, pxUnit * 1.15, tickAngDist))
+                   * smoothstep(outerR - 0.004, outerR + 0.004, r)
+                   * (1.0 - smoothstep(outerR + tickLen - 0.004, outerR + tickLen + 0.004, r));
+    if (tickMask > 0.002) {
+        float tickNorm = float(tickIdx) / 12.0;
+        float tickLit = smoothstep(tickNorm - 0.03, tickNorm + 0.03, prog);
+        float3 tickCol = lerp(bezelCol, roseHi, tickLit * 0.82);
+        float tickA = tickMask * lerp(isCardinal ? 0.24 : 0.13, isCardinal ? 0.72 : 0.45, tickLit);
+        accumRgb += tickCol * tickA;
+        accumA += tickA;
     }
 
-    // 3. Bottom: Precision single-row 34-dot progress rail
-    int rx = int(cell.x) - railOx;
-    if (int(cell.y) == railOy && rx >= 0 && rx < railLen) {
-        float rt = float(rx) / float(railLen - 1);
-        float filled = 1.0 - smoothstep(progress - 0.04, progress + 0.02, rt);
-        float tip = exp(-abs(rt - progress) * 26.0) * smoothstep(0.01, 0.08, progress);
-        col = lerp(socketRgb, lerp(accent, accentHi, tip * 0.65), saturate(filled + tip * 0.5));
-        alpha = max(alpha, lerp(0.16, 0.96, saturate(filled + tip * 0.45)));
+    // Continuous silky orbital specular glints along the outer hairline (always smoothly alive at 60 FPS)
+    float orbit1 = frac(t * 0.34);
+    float orbit2 = frac(1.0 - t * 0.22 + 0.5);
+    float tail1 = smoothstep(0.22, 0.0, frac(orbit1 - aNorm + 1.0));
+    float tail2 = smoothstep(0.14, 0.0, frac(aNorm - orbit2 + 1.0));
+    float orbitStroke = 1.0 - smoothstep(pxUnit * 0.55, pxUnit * 1.65, abs(r - outerR));
+    float orbitA = orbitStroke * saturate(tail1 * 0.62 + tail2 * 0.32) * (0.55 + 0.45 * motion);
+    accumRgb += lerp(accent, roseHi, 0.70) * orbitA;
+    accumA += orbitA;
+
+    // 6. Subtle completion bloom ripple as progress locks into ready (0.86..1.00)
+    if (prog > 0.86) {
+        float rp = saturate((prog - 0.86) / 0.14);
+        float ripR = lerp(progR, 0.96, rp);
+        float ripRing = 1.0 - smoothstep(pxUnit * 0.5, pxUnit * 2.2, abs(r - ripR));
+        float ripA = ripRing * sin(rp * 3.14159265) * (isLight > 0.5 ? 0.35 : 0.52);
+        accumRgb += roseHi * ripA;
+        accumA += ripA;
     }
 
-    float outA = dotCore * alpha * saturate(fade);
+    float outA = saturate(accumA) * saturate(fade);
     if (outA < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
-    return float4(srgbToLinear(saturate(col)) * outA, outA);
+    float dither = (hash(px + float2(17.3, 41.7)) - 0.5) / 255.0;
+    float3 outRgb = saturate(accumRgb / max(accumA, 0.001) + dither);
+    return float4(srgbToLinear(outRgb) * outA, outA);
+}
+
+// 0x54: Startup Boot Crystal Facet Sheen & 4-Point Starlight Micro-Glints (drawn OVER the Ruby Crystal Gem)
+// Uniform slots: activity = boot_progress (0..1), tabFlash = boot_fade * shader_fade (0..1), pointerX = gemScale (gemSz / stageSz)
+float4 bootGemGlint(float2 px, float2 size, float time, float progress, float fade, float gemScaleIn, float motion, float3 accent, float isLight) {
+    if (fade <= 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float t = time * motion;
+    float prog = saturate(progress);
+
+    float gemScale = (gemScaleIn > 0.15 && gemScaleIn < 0.85) ? gemScaleIn : 0.393;
+    float floatDyUv = -sin(t * 2.3) * (2.4 / dim.y) * motion;
+    float2 guv = (uv - float2(0.5, 0.5 + floatDyUv)) / gemScale + float2(0.5, 0.5);
+
+    float3 roseSheen = lerp(accent, float3(1.0, 0.86, 0.90), 0.68);
+    float3 accumRgb = float3(0.0, 0.0, 0.0);
+    float accumA = 0.0;
+
+    // 1. Gossamer-sheer diagonal optical prism sweep strictly feathered inside the Ruby Crystal teardrop
+    float mask = rubyTeardropMask(guv);
+    float softCore = smoothstep(0.16, 0.85, mask);
+    if (softCore > 0.002) {
+        float diag = (guv.x - 0.5) * 1.15 + (guv.y - 0.5) * 0.72;
+        float sweepPhase = frac(t * 0.36 + 0.15) * 2.5 - 1.25;
+        float bandMain = exp(-pow((diag - sweepPhase) * 13.5, 2.0));
+        float bandSub  = exp(-pow((diag - sweepPhase + 0.12) * 22.0, 2.0)) * 0.42;
+        float sheenA = softCore * (bandMain * 0.15 + bandSub * 0.11) * (isLight > 0.5 ? 0.80 : 1.0) * smoothstep(0.05, 0.28, prog);
+        accumRgb += roseSheen * sheenA;
+        accumA += sheenA;
+    }
+
+    // 2. Two jewelry-grade 4-point starlight micro-glints kissing the bright crown & shoulder facets
+    float2 gPosA = float2(0.415, 0.435);
+    float2 gPosB = float2(0.615, 0.655);
+    float envA = pow(0.5 + 0.5 * sin(t * 2.15 + 0.4), 3.0) * smoothstep(0.10, 0.35, prog);
+    float envB = pow(0.5 + 0.5 * sin(t * 2.15 + 3.55), 3.0) * smoothstep(0.25, 0.55, prog);
+
+    float2 dA = guv - gPosA;
+    float starA = exp(-abs(dA.x) * 28.0) * exp(-abs(dA.y) * 165.0)
+                + exp(-abs(dA.y) * 28.0) * exp(-abs(dA.x) * 165.0)
+                + exp(-dot(dA, dA) * 1650.0) * 1.05;
+    float glintA = saturate(starA) * envA * 0.68;
+
+    float2 dB = guv - gPosB;
+    float starB = exp(-abs(dB.x) * 34.0) * exp(-abs(dB.y) * 185.0)
+                + exp(-abs(dB.y) * 34.0) * exp(-abs(dB.x) * 185.0)
+                + exp(-dot(dB, dB) * 2000.0) * 0.90;
+    float glintB = saturate(starB) * envB * 0.52;
+
+    accumRgb += float3(1.0, 0.95, 0.97) * (glintA + glintB);
+    accumA += glintA + glintB;
+
+    float outA = saturate(accumA) * saturate(fade);
+    if (outA < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    float3 outRgb = saturate(accumRgb / max(accumA, 0.001));
+    return float4(srgbToLinear(outRgb) * outA, outA);
+}
+
+// 0x55: Startup Boot Precision Shimmer Capsule Progress Rail
+float4 bootProgressBar(float2 px, float2 size, float time, float progress, float fade, float motion, float3 accent, float isLight) {
+    if (fade <= 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float t = time * motion;
+    float prog = saturate(progress);
+
+    // Rounded capsule SDF mask
+    float halfH = dim.y * 0.5;
+    float2 q = float2(
+        max(0.0, abs(px.x - dim.x * 0.5) - max(0.0, dim.x * 0.5 - halfH)),
+        px.y - halfH
+    );
+    float capMask = 1.0 - smoothstep(halfH - 0.65, halfH + 0.35, length(q));
+    if (capMask < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float3 trackRgb = isLight > 0.5 ? float3(0.84, 0.85, 0.90) : float3(0.14, 0.15, 0.20);
+    float3 deepRuby = isLight > 0.5 ? accent : lerp(accent, float3(0.55, 0.05, 0.16), 0.35);
+    float3 roseHi   = isLight > 0.5 ? lerp(accent, float3(1.0, 0.65, 0.72), 0.45) : lerp(accent, float3(1.0, 0.86, 0.90), 0.58);
+
+    float aaX = 1.5 / dim.x;
+    float filled = (prog > 0.004) ? (1.0 - smoothstep(prog - aaX, prog + aaX, uv.x)) : 0.0;
+
+    float3 fillRgb = lerp(deepRuby, accent, saturate(uv.x / max(prog, 0.01) * 0.8 + 0.2));
+    // Traveling silky specular highlight gliding along the filled bar
+    float sheenX = frac(t * 0.72) * (prog + 0.30) - 0.15;
+    float sheen = exp(-pow((uv.x - sheenX) * 9.0, 2.0)) * filled * motion;
+    float tip = exp(-abs(uv.x - prog) * 32.0) * filled * smoothstep(0.01, 0.08, prog);
+    fillRgb = lerp(fillRgb, roseHi, saturate(sheen * 0.62 + tip * 0.78));
+
+    float3 rgb = lerp(trackRgb, fillRgb, filled);
+    float alpha = capMask * lerp(isLight > 0.5 ? 0.85 : 0.78, 0.98, filled) * saturate(fade);
+    return float4(srgbToLinear(saturate(rgb)) * alpha, alpha);
+}
+
+// 0x56: Startup Boot Full-Viewport Studio Ambient Radial Lighting & Unveiling Architectural Dot Veil
+float4 bootBackdrop(float2 px, float2 size, float time, float progress, float fade, float motion, float3 accent, float isLight) {
+    if (fade <= 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 dim = max(size, float2(1.0, 1.0));
+    float2 uv = px / dim;
+    float t = time * motion;
+    float prog = saturate(progress);
+
+    // Aspect-corrected radial distance centered slightly above midpoint (behind the gem stage)
+    float aspect = dim.x / dim.y;
+    float2 d = (uv - float2(0.5, 0.43)) * float2(aspect, 1.0);
+    float dist = length(d);
+
+    // 1. Soft studio ambient radial spotlight behind the gem stage
+    float breath = 0.88 + 0.12 * sin(t * 2.0);
+    float spotA = exp(-dist * dist * 4.2) * (isLight > 0.5 ? 0.055 : 0.115) * breath * (0.65 + 0.35 * prog);
+    float3 spotCol = isLight > 0.5 ? lerp(accent, float3(1.0, 0.72, 0.78), 0.35) : lerp(accent, float3(0.58, 0.06, 0.18), 0.45);
+
+    // 2. Whisper-quiet architectural drafting micro-dot veil expanding gracefully from center
+    float pitch = 24.0;
+    float2 f = frac(px / pitch) - float2(0.5, 0.5);
+    float dotMask = 1.0 - smoothstep(0.036, 0.074, length(f));
+    float revealR = 0.18 + prog * 0.95;
+    float dotWave = 1.0 - smoothstep(revealR - 0.22, revealR + 0.08, dist);
+    float edgeFade = smoothstep(0.0, 0.10, uv.x) * smoothstep(0.0, 0.10, 1.0 - uv.x)
+                   * smoothstep(0.0, 0.10, uv.y) * smoothstep(0.0, 0.10, 1.0 - uv.y);
+    float dotA = dotMask * dotWave * edgeFade * (isLight > 0.5 ? 0.088 : 0.048);
+    float3 dotRgb = isLight > 0.5 ? float3(0.42, 0.45, 0.54) : float3(0.54, 0.57, 0.68);
+
+    float totalA = saturate(spotA + dotA) * saturate(fade);
+    if (totalA < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    // Triangular screen-space dithering eliminates 8-bit sRGB banding on dark radial studio blooms
+    float dither = (hash(px) + hash(px + float2(7.1, 13.7)) - 1.0) / 255.0;
+    float3 rgb = saturate((spotCol * spotA + dotRgb * dotA) / max(spotA + dotA, 0.001) + dither);
+    return float4(srgbToLinear(rgb) * totalA, totalA);
 }
 
 // 0x53: Whisper-Quiet Static Architectural Drafting Micro-Dot Grid (zero moving waves, zero cognitive noise)
@@ -446,6 +687,216 @@ float4 dotGridBackdrop(float2 px, float2 size, float time, float activity, float
     return float4(srgbToLinear(dotRgb) * dotAlpha, dotAlpha);
 }
 
+// Continuous Apple-style squircle SDF matching pkg/ui's native quad_fs corner geometry.
+float sdfRrect(float2 p, float2 halfSz, float r, bool squircle) {
+    float minHalf = min(halfSz.x, halfSz.y);
+    float rad = min(r, minHalf);
+    float2 q = abs(p) - (halfSz - float2(rad, rad));
+    float2 qp = max(q, float2(0.0, 0.0));
+    float outer;
+    if (squircle && rad > 1.5 && rad < minHalf * 0.95 && qp.x > 0.0 && qp.y > 0.0) {
+        float ratio = rad / max(minHalf, 1e-4);
+        float expP = lerp(2.7, 2.0, smoothstep(0.55, 0.95, ratio));
+        float2 n = qp / rad;
+        outer = pow(pow(max(n.x, 0.0), expP) + pow(max(n.y, 0.0), expP), 1.0 / expP) * rad;
+    } else {
+        outer = length(qp);
+    }
+    return outer + min(max(q.x, q.y), 0.0) - rad;
+}
+
+float quadCornerRad(float2 p, float4 r) {
+    float2 pair = (p.x > 0.0) ? r.yz : r.xw;
+    return max((p.y > 0.0) ? pair.y : pair.x, 0.0);
+}
+
+// 0x57: Faceted Ruby Glass Capsule Shader — optical crystal refraction modeled directly on our Ruby Crystal logo.
+// Variants (packed in ca.b):
+//   ~0.10: RUBY_HERO    — Primary CTA cut-ruby glass (+ New Session, Send, Save Name, Setup, Approve)
+//   ~0.40: RUBY_BUBBLE  — Smoked obsidian-ruby glass chat bubble (high-legibility user prompt capsule)
+//   ~0.65: GEM_PILL     — Cut-gemstone glass status/mode capsules (BUILD, AUTO, CODE, git, Terminal, version)
+//   ~0.90: RUBY_SESSION — Subtle smoked-ruby rimmed active session jewel card in sidebar
+float4 rubyGlassCapsule(
+    float2 pt,
+    Clip sc,
+    float2 originA,
+    float time,
+    float variant,
+    float hoverAmt,
+    float pointerX,
+    float motion,
+    float3 tint,
+    float isLight,
+    float fade
+) {
+    float2 dim = max(sc.rect.zw, float2(1.0, 1.0));
+    float2 halfSz = dim * 0.5;
+    float2 localPt = pt - sc.rect.xy;
+    float2 uv = saturate(localPt / dim);
+    float2 p = localPt - halfSz;
+    float rad = quadCornerRad(p, sc.radii);
+    float aa = 0.5 / max(scale, 1.0);
+    float d = sdfRrect(p, halfSz, rad, true);
+    float fillCov = saturate(0.5 - d / (2.0 * aa));
+    if (fillCov <= 0.001) discard;
+
+    // Suppress false top-rim reflection if a scroll viewport clips the top edge of this capsule
+    bool clipTop = (sc.rect.y > originA.y + 0.75);
+    float topVis = clipTop ? 0.0 : 1.0;
+
+    // Smooth inward optical bevel normal for directional Fresnel & crystal catchlights
+    float bevelSpan = clamp(min(halfSz.x, halfSz.y) * 0.58, 3.5, 22.0);
+    float2 dPos = max(halfSz - p, float2(0.0, 0.0));
+    float2 dNeg = max(halfSz + p, float2(0.0, 0.0));
+    float2 rawN = exp(-dPos / bevelSpan) - exp(-dNeg / bevelSpan);
+    float2 n = rawN / sqrt(dot(rawN, rawN) + 0.012);
+
+    float topLight = saturate(-n.y) * topVis;
+    float tlLight  = pow(saturate(dot(n, normalize(float2(-0.56, -0.83)))), 1.85) * (clipTop ? 0.25 : 1.0);
+    float brBounce = pow(saturate(dot(n, normalize(float2(0.56, 0.83)))), 2.0);
+    float edgeDist = max(-d, 0.0);
+
+    // Beer-Lambert optical crystal palette derived from true sRGB gemstone tint (matches crimson-master.png)
+    float3 deepCore  = pow(max(tint, float3(0.001, 0.001, 0.001)), float3(1.85, 1.85, 1.85)) * 0.44 + tint * 0.08;
+    float3 abyssCore = deepCore * 0.46;
+    float3 midGem    = lerp(deepCore, tint, 0.62);
+    float3 fireGem   = saturate(pow(max(tint, float3(0.001, 0.001, 0.001)), float3(0.75, 0.75, 0.75)) * 1.14);
+    float3 crownSpec = lerp(tint, float3(1.0, 0.96, 0.98), 0.82);
+
+    // Geometric cut-crystal facet planes (inspired by our ruby logo's upper-left specular plane & lower-right fire)
+    float aspect = clamp(dim.x / max(dim.y, 1.0), 0.75, 3.4);
+    float2 fp = (uv - 0.5) * float2(aspect, 1.0);
+    float tilt = (pointerX - 0.5) * 0.16 * motion;
+
+    float planeCrown = fp.x * 0.55 + fp.y * 0.84 + tilt;
+    float facetCrown = smoothstep(0.14, -0.34, planeCrown);
+    float ridgeCrown = exp(-pow((planeCrown + 0.05) * 13.0, 2.0));
+
+    float planePav   = fp.x * 0.46 - fp.y * 0.88 - tilt * 0.55;
+    float facetPav   = smoothstep(-0.20, 0.44, planePav) * smoothstep(0.15, 0.94, uv.y) * smoothstep(0.14, 0.92, uv.x);
+
+    // Calm central dark crystal table (keeps text effortless to read & creates deep 3D optical thickness)
+    float tableMask  = 1.0 - smoothstep(0.16, 0.84, length((uv - float2(0.49, 0.48)) * float2(1.12, 1.38)));
+
+    // Bevel refraction band & razor-crisp outer + inner double Fresnel crystal rims
+    float bevelW    = clamp(min(dim.x, dim.y) * 0.24, 2.8, 9.5);
+    float inBevel   = 1.0 - smoothstep(0.0, bevelW, edgeDist);
+    float outerRim  = saturate(fillCov - saturate(0.5 - (d + 1.15) / (2.0 * aa)));
+    float innerEcho = exp(-abs(edgeDist - 2.3) * 1.45) * (1.0 - outerRim);
+    float meniscus  = exp(-localPt.y / clamp(dim.y * 0.18, 2.8, 5.8)) * topVis;
+
+    // Gentle living hover sheen gliding across the upper crystal ridge
+    float hoverSheen = exp(-pow((planeCrown + 0.18 - sin(time * 1.6) * 0.22 * motion) * 9.5, 2.0)) * hoverAmt * 0.22;
+
+    float3 col = deepCore;
+    float outAlpha = 1.0;
+
+    if (variant < 0.25) {
+        // Variant 0: RUBY_HERO — rich jewel-deep cut ruby glass CTA (+ New Session, Send, Save Name, Setup, Approve)
+        col = lerp(midGem, abyssCore, tableMask * 0.46);
+        // Upper-left deep ruby shoulder -> lower-right warm fiery internal pavilion bounce
+        float fireAmt = saturate(facetPav * 0.56 + brBounce * inBevel * 0.50 + hoverAmt * 0.22);
+        col = lerp(col, fireGem, fireAmt * 0.62);
+        // Crisp diagonal upper-left crystal facet plane & specular ridge
+        col = lerp(col, crownSpec, saturate(facetCrown * 0.14 + ridgeCrown * 0.065 + hoverSheen));
+        // Wet curved crystal top meniscus
+        col += crownSpec * (meniscus * (0.17 + 0.08 * hoverAmt));
+        // Dark burgundy optical absorption just inside the bevel edge so specular rim pops like cut glass
+        col *= (1.0 - inBevel * 0.18 * (1.0 - tlLight) * (1.0 - brBounce));
+        // Internal refracted double-rim echo
+        col += lerp(fireGem, crownSpec, tlLight) * (innerEcho * (0.12 + 0.10 * hoverAmt));
+        // Crisp 1.15pt Fresnel crystal rim (cool diamond-rose top-left, fiery scarlet bottom-right)
+        float3 rimCol = lerp(deepCore * 0.9, tint * 0.92, 0.55);
+        rimCol = lerp(rimCol, fireGem, saturate(brBounce * 0.85));
+        rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.88 + topLight * 0.42 + hoverAmt * 0.15));
+        float rimStr = saturate(0.45 + 0.55 * tlLight + 0.45 * brBounce + 0.25 * topLight);
+        col = lerp(col, rimCol, outerRim * rimStr);
+        outAlpha = 0.99;
+    } else if (variant < 0.55) {
+        // Variant 1: RUBY_BUBBLE — smoked obsidian-ruby glass chat message capsule
+        if (isLight > 0.5) {
+            float3 roseBase = lerp(float3(0.986, 0.946, 0.958), tint, 0.11);
+            col = lerp(roseBase, lerp(float3(0.99, 0.96, 0.97), fireGem, 0.22), facetPav * 0.52 + brBounce * inBevel * 0.42);
+            col = lerp(col, float3(1.0, 0.99, 0.995), saturate(facetCrown * 0.26 + ridgeCrown * 0.12 + meniscus * 0.30));
+            float3 rimCol = lerp(lerp(float3(0.90, 0.72, 0.78), tint, 0.42), float3(1.0, 0.98, 0.99), saturate(tlLight * 0.72 + topLight * 0.35));
+            col = lerp(col, rimCol, outerRim * 0.82);
+            outAlpha = 0.96;
+        } else {
+            float3 smokedBase = lerp(float3(0.088, 0.042, 0.064), deepCore, 0.54);
+            col = lerp(smokedBase, abyssCore * 0.92 + float3(0.04, 0.015, 0.025), tableMask * 0.42);
+            // Warm deep-ruby internal pavilion glow tucked into the lower-right corner
+            float pavGlow = saturate(facetPav * 0.48 + brBounce * inBevel * 0.46 + hoverAmt * 0.12);
+            col = lerp(col, lerp(midGem, fireGem, 0.35), pavGlow * 0.34);
+            // Gossamer smoked-glass upper-left plane catchlight (calm, effortless text contrast)
+            col = lerp(col, crownSpec, saturate(facetCrown * 0.055 + ridgeCrown * 0.032 + hoverSheen * 0.45));
+            col += crownSpec * (meniscus * 0.075);
+            col += lerp(tint, crownSpec, tlLight) * (innerEcho * 0.075);
+            // Razor-crisp ruby-rose Fresnel glass edge rim
+            float3 rimCol = lerp(deepCore * 1.15, tint * 0.85, 0.50);
+            rimCol = lerp(rimCol, fireGem, saturate(brBounce * 0.72));
+            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.78 + topLight * 0.32));
+            float rimStr = saturate(0.42 + 0.55 * tlLight + 0.42 * brBounce + 0.20 * topLight);
+            col = lerp(col, rimCol, outerRim * rimStr);
+            outAlpha = 0.95;
+        }
+    } else if (variant < 0.80) {
+        // Variant 2: GEM_PILL — miniature cut-gemstone glass status & mode capsule (BUILD, AUTO, CODE, git, Terminal)
+        if (isLight > 0.5) {
+            float3 gemPale = lerp(float3(0.975, 0.978, 0.990), tint, 0.15 + 0.08 * hoverAmt);
+            col = lerp(gemPale, lerp(gemPale, fireGem, 0.32), facetPav * 0.55 + brBounce * inBevel * 0.45);
+            col = lerp(col, float3(1.0, 1.0, 1.0), saturate(facetCrown * 0.28 + ridgeCrown * 0.12 + meniscus * 0.35));
+            float3 rimCol = lerp(lerp(float3(0.75, 0.76, 0.82), tint, 0.62), float3(1.0, 1.0, 1.0), saturate(tlLight * 0.65 + topLight * 0.30));
+            col = lerp(col, rimCol, outerRim * 0.86);
+            outAlpha = 0.97;
+        } else {
+            float3 gemDark = lerp(float3(0.072, 0.075, 0.102), deepCore, 0.72);
+            col = lerp(gemDark, midGem, 0.26 + 0.18 * hoverAmt);
+            col = lerp(col, abyssCore * 0.85 + float3(0.03, 0.03, 0.045), tableMask * 0.30);
+            // Warm glowing internal bounce in lower-right bevel
+            float pavGlow = saturate(facetPav * 0.55 + brBounce * inBevel * 0.55 + hoverAmt * 0.22);
+            col = lerp(col, fireGem, pavGlow * 0.44);
+            // Miniature cut-crystal top-left diagonal catchlight
+            col = lerp(col, crownSpec, saturate(facetCrown * 0.11 + ridgeCrown * 0.055 + hoverSheen * 0.75));
+            col += crownSpec * (meniscus * (0.14 + 0.07 * hoverAmt));
+            // Crisp jewel Fresnel bezel rim
+            float3 rimCol = lerp(tint * 0.72, fireGem, saturate(brBounce * 0.78));
+            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.82 + topLight * 0.38 + hoverAmt * 0.14));
+            float rimStr = saturate(0.50 + 0.50 * tlLight + 0.45 * brBounce + 0.22 * topLight);
+            col = lerp(col, rimCol, outerRim * rimStr);
+            outAlpha = 0.96;
+        }
+    } else {
+        // Variant 3: RUBY_SESSION — restrained smoked obsidian-slate active session card kissed with ruby rim optics
+        if (isLight > 0.5) {
+            float3 cardPale = lerp(float3(0.985, 0.984, 0.992), tint, 0.07 + 0.03 * hoverAmt);
+            col = lerp(cardPale, lerp(cardPale, fireGem, 0.16), brBounce * inBevel * 0.45);
+            col = lerp(col, float3(1.0, 1.0, 1.0), saturate(facetCrown * 0.16 + meniscus * 0.25));
+            float3 rimCol = lerp(lerp(float3(0.82, 0.82, 0.87), tint, 0.46), float3(1.0, 0.98, 0.99), saturate(tlLight * 0.65));
+            col = lerp(col, rimCol, outerRim * 0.80);
+            outAlpha = 0.96;
+        } else {
+            float3 slateBase = float3(0.104, 0.108, 0.144);
+            float leftKiss = exp(-uv.x * 4.2) * 0.24;
+            float rightBounce = brBounce * inBevel * 0.30;
+            col = lerp(slateBase, deepCore * 1.15, saturate(leftKiss + rightBounce + 0.08 + hoverAmt * 0.08));
+            col = lerp(col, crownSpec, saturate(facetCrown * 0.035 + ridgeCrown * 0.020 + meniscus * 0.055));
+            // Subtle ruby-rose Fresnel top-left rim + ruby left-edge catchlight
+            float3 rimCol = lerp(float3(0.24, 0.22, 0.29), tint * 0.88, saturate(0.38 + leftKiss * 1.6 + brBounce * 0.55));
+            rimCol = lerp(rimCol, crownSpec, saturate(tlLight * 0.58 + topLight * 0.22));
+            float rimStr = saturate(0.45 + 0.45 * tlLight + 0.35 * brBounce);
+            col = lerp(col, rimCol, outerRim * rimStr);
+            outAlpha = 0.96;
+        }
+    }
+
+    float finalA = saturate(fillCov * outAlpha * fade);
+    if (finalA < 0.002) discard;
+    // Sub-LSB triangular dithering eliminates 8-bit dark-ruby gradient banding
+    float dither = (hash(pt) + hash(pt + float2(11.3, 27.9)) - 1.0) / 255.0;
+    float3 srgbOut = saturate(col + dither);
+    return float4(srgbToLinear(srgbOut) * finalA, finalA);
+}
+
 struct Varying {
     float4 pos:SV_Position;
     float2 pt:TEXCOORD0;
@@ -460,7 +911,16 @@ Varying tri_vs(uint v:SV_VertexID,uint instance:SV_InstanceID) {
     o.id=base+instance;
     Triangle t=triangles[o.id];
     uint tag = t.meta.y & 0xff000000u;
-    if (tag >= 0x4c000000u && tag <= 0x53000000u) {
+    if (tag == 0x57000000u) {
+        if (t.meta.x < clipCount) {
+            Clip sc = scissors[t.meta.x];
+            float2 uv = float2(v==1||v==3||v==4, v==2||v==4||v==5);
+            o.pt = lerp(sc.rect.xy, sc.rect.xy + sc.rect.zw, uv);
+        } else {
+            o.pt = float2(-10.0, -10.0);
+        }
+        o.ink = 0;
+    } else if (tag >= 0x4c000000u && tag <= 0x56000000u) {
         float2 uv = float2(v==1||v==3||v==4, v==2||v==4||v==5);
         o.pt = lerp(t.a, float2(t.b.x, t.c.y), uv);
         o.ink = 0;
@@ -473,12 +933,36 @@ Varying tri_vs(uint v:SV_VertexID,uint instance:SV_InstanceID) {
 }
 float4 tri_fs(Varying i):SV_Target0 {
     Triangle t = triangles[i.id];
+    uint tag = t.meta.y & 0xff000000u;
+    if (tag == 0x57000000u) {
+        if (t.meta.x >= clipCount) discard;
+        Clip sc = scissors[t.meta.x];
+        if (sc.rect.z <= 0.5 || sc.rect.w <= 0.5) discard;
+        float4 p0 = decode(t.ca);
+        float4 p1 = decode(t.cb);
+        float4 p2 = decode(t.cc);
+        float fade = saturate(p0.a);
+        if (fade <= 0.002) discard;
+        float invFade = 1.0 / max(fade, 0.001);
+        float4 u0 = p0 * invFade;
+        float4 u1 = p1 * invFade;
+        float4 u2 = p2 * invFade;
+        float cTime = u0.y * 8.0 + u0.x * 8.0;
+        float variant = saturate(u0.z);
+        float hoverAmt = saturate(u1.x);
+        float ptrX = saturate(u1.y);
+        float cMotion = saturate(u1.z);
+        float cLight = (u2.a > 0.60 && u2.a < 0.90) ? 1.0 : 0.0;
+        float3 cTint = (u2.a > 0.25 && u2.a < 0.90)
+            ? linearToSrgb(saturate(u2.rgb / max(u2.a, 0.001)))
+            : float3(0.88, 0.12, 0.28);
+        return rubyGlassCapsule(i.pt, sc, t.a, cTime, variant, hoverAmt, ptrX, cMotion, cTint, cLight, fade);
+    }
     if (t.meta.x < clipCount) {
         float4 box = scissors[t.meta.x].rect;
         if (any(box != 0) && (any(i.pt < box.xy) || any(i.pt >= box.xy + box.zw))) discard;
     }
-    uint tag = t.meta.y & 0xff000000u;
-    if (tag < 0x4c000000u || tag > 0x53000000u) {
+    if (tag < 0x4c000000u || tag > 0x56000000u) {
         return i.ink;
     }
     float2 size = max(float2(t.b.x, t.c.y) - t.a, float2(1.0, 1.0));
@@ -522,6 +1006,15 @@ float4 tri_fs(Varying i):SV_Target0 {
     if (tag == 0x52000000u) {
         return dotMatrixBoot(localPt, size, time, activity, tabFlash, motion, accent, isLight);
     }
-    return dotGridBackdrop(localPt, size, time, activity, pointerX, motion, accent, isLight);
+    if (tag == 0x53000000u) {
+        return dotGridBackdrop(localPt, size, time, activity, pointerX, motion, accent, isLight);
+    }
+    if (tag == 0x54000000u) {
+        return bootGemGlint(localPt, size, time, activity, tabFlash, pointerX, motion, accent, isLight);
+    }
+    if (tag == 0x55000000u) {
+        return bootProgressBar(localPt, size, time, activity, tabFlash, motion, accent, isLight);
+    }
+    return bootBackdrop(localPt, size, time, activity, tabFlash, motion, accent, isLight);
 }
 "#

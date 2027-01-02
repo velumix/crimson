@@ -59,7 +59,40 @@ static uint32_t g_is_shell = 0u;
 static int g_tray_added = 0;
 static int g_allow_close = 0;
 static uint32_t g_pending_tray_cmd = 0u;
+static uint32_t g_pending_gesture = 0u;
+static uint64_t g_last_zoom_dist = 0u;
 static UINT g_msg_taskbar_created = 0u;
+
+#ifndef WM_GESTURE
+#define WM_GESTURE 0x0119
+#endif
+#ifndef GID_ZOOM
+#define GID_ZOOM 3
+#endif
+#ifndef GF_BEGIN
+#define GF_BEGIN 0x00000001
+#endif
+#ifndef APPCOMMAND_BROWSER_BACKWARD
+#define APPCOMMAND_BROWSER_BACKWARD 1
+#endif
+#ifndef APPCOMMAND_BROWSER_FORWARD
+#define APPCOMMAND_BROWSER_FORWARD 2
+#endif
+
+typedef struct {
+    UINT cbSize;
+    DWORD dwFlags;
+    DWORD dwID;
+    HWND hwndTarget;
+    POINTS ptsLocation;
+    DWORD dwInstanceID;
+    DWORD dwSequenceID;
+    ULONGLONG ullArguments;
+    UINT cbExtraArgs;
+} CRIMSON_GESTUREINFO;
+
+typedef BOOL (WINAPI *GetGestureInfoFn)(HANDLE, CRIMSON_GESTUREINFO *);
+typedef BOOL (WINAPI *CloseGestureInfoHandleFn)(HANDLE);
 
 typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
 
@@ -448,6 +481,62 @@ static LRESULT CALLBACK crimson_chrome_proc(
     case WM_NCACTIVATE:
         return DefWindowProcW(hwnd, msg, wParam, (LPARAM)-1);
 
+    case WM_APPCOMMAND: {
+        short cmd = GET_APPCOMMAND_LPARAM(lParam);
+        if (cmd == APPCOMMAND_BROWSER_BACKWARD) {
+            g_pending_gesture = 1u;
+            return TRUE;
+        }
+        if (cmd == APPCOMMAND_BROWSER_FORWARD) {
+            g_pending_gesture = 2u;
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_XBUTTONUP: {
+        WORD xb = GET_XBUTTON_WPARAM(wParam);
+        if (xb == XBUTTON1) {
+            g_pending_gesture = 1u;
+            return TRUE;
+        }
+        if (xb == XBUTTON2) {
+            g_pending_gesture = 2u;
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_GESTURE: {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) {
+            GetGestureInfoFn get_gi = (GetGestureInfoFn)GetProcAddress(u32, "GetGestureInfo");
+            CloseGestureInfoHandleFn close_gi = (CloseGestureInfoHandleFn)GetProcAddress(u32, "CloseGestureInfoHandle");
+            if (get_gi && close_gi) {
+                CRIMSON_GESTUREINFO gi;
+                memset(&gi, 0, sizeof(gi));
+                gi.cbSize = sizeof(gi);
+                if (get_gi((HANDLE)lParam, &gi) && gi.dwID == GID_ZOOM) {
+                    if (gi.dwFlags & GF_BEGIN) {
+                        g_last_zoom_dist = (uint64_t)gi.ullArguments;
+                    } else if (g_last_zoom_dist > 0u) {
+                        int64_t diff = (int64_t)gi.ullArguments - (int64_t)g_last_zoom_dist;
+                        if (diff >= 18) {
+                            g_pending_gesture = 3u;
+                            g_last_zoom_dist = (uint64_t)gi.ullArguments;
+                        } else if (diff <= -18) {
+                            g_pending_gesture = 4u;
+                            g_last_zoom_dist = (uint64_t)gi.ullArguments;
+                        }
+                    }
+                    close_gi((HANDLE)lParam);
+                    return 0;
+                }
+            }
+        }
+        break;
+    }
+
     case WM_NCDESTROY:
         remove_tray_icon();
         RemoveWindowSubclass(hwnd, crimson_chrome_proc, CRIMSON_SUBCLASS_ID);
@@ -543,6 +632,12 @@ uint32_t crimson_win_poll_tray_cmd(void) {
     uint32_t cmd = g_pending_tray_cmd;
     g_pending_tray_cmd = 0u;
     return cmd;
+}
+
+uint32_t crimson_win_poll_gesture(void) {
+    uint32_t g = g_pending_gesture;
+    g_pending_gesture = 0u;
+    return g;
 }
 
 static void rebind_crt_std_handles(int need_in, int need_out, int need_err) {

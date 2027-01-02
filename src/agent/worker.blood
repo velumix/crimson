@@ -60,6 +60,11 @@ pub enum WorkerJob {
         workspace: str
         base_env: Vec<ShellEnvVar>
     }
+    RefreshMuseQuota {
+        request_id: u64
+        workspace: str
+        base_env: Vec<ShellEnvVar>
+    }
     OpenCliLogin {
         cli_id: str
     }
@@ -71,6 +76,10 @@ pub enum AppMsg {
     NewSession
     SelectSession { id: i64 }
     DeleteActiveSession
+    RenameSession { id: i64, title: str }
+    DeleteSession { id: i64 }
+    DuplicateSession { id: i64 }
+    ExportSessionById { id: i64 }
     ToggleMode
     ToggleApproval
     ToggleShellEngine
@@ -91,6 +100,7 @@ pub enum AppMsg {
     CloseModelPicker
     SelectModelEntry { provider: str, model: str, base_url: str }
     ModelsLoaded { request_id: u64, entries: Vec<ModelEntry> }
+    MuseQuotaLoaded { request_id: u64, quota: MuseQuota }
     ShowTasks
     CycleTheme
     CycleThinking

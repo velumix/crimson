@@ -510,14 +510,166 @@ pub fn list_agy_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelE
     parse_agy_models_text(raw)
 }
 
+/// Parses `muse exec --list-models` output: one discoverable model id per
+/// line (`muse-wonder-1.0`, `muse-spark-1.3`, …). Diagnostic lines the CLI
+/// shim prints (e.g. `muse: workspace root: …`) never start with `muse-`,
+/// so they are skipped rather than offered as models.
+pub fn parse_muse_models_text(raw: str) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    let seen: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        // Be robust to a table layout: keep only the first whitespace-delimited token.
+        let cut_space = match try t.find(" ") { .Ok(i) => i, .Err(_) => u64.MAX }
+        let cut_tab = match try t.find("\t") { .Ok(i) => i, .Err(_) => u64.MAX }
+        let cut = if cut_space < cut_tab { cut_space } else { cut_tab }
+        let id = if cut < u64.MAX { t[0..cut].clone() } else { t.clone() }
+        if !id.starts_with("muse-") { continue }
+        if seen.contains(id.clone()) { continue }
+        seen.push(id.clone())
+        out.push(ModelEntry {
+            id: id.clone(),
+            provider: "muse",
+            base_url: "cli://muse",
+            reasoning: true,
+        })
+    }
+    out
+}
+
+/// Lists models from the Muse (`muse exec --list-models`).
+pub fn list_muse_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = match build_resolved_cli_command("muse", ["muse", "exec", "--list-models"], workspace, base_env, 20_000_000_000u64) {
+        .Ok(c) => c,
+        .Err(_) => return [],
+    }
+    let raw = match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => strip_ansi_escapes("${r.stdout}\n${r.stderr}"),
+        .Err(_) => return [],
+    }
+    parse_muse_models_text(raw)
+}
+
+/// Subscription allowance snapshot from `muse usage --json` (no model turn).
+/// Percent fields are -1 and reset stamps 0 when Muse reports no allowance
+/// (signed out), so the GUI can show the reason instead of an invented quota.
+@derive(Eq)
+pub struct MuseQuota {
+    pub available: bool = false
+    pub tier: str = ""
+    pub window_used_percent: i64 = -1
+    pub weekly_used_percent: i64 = -1
+    pub window_resets_at_ms: u64 = 0
+    pub weekly_resets_at_ms: u64 = 0
+    pub reason: str = ""
+    pub hint: str = ""
+}
+
+/// Parses `muse usage --json` (`allowance.tier/window/weekly` with
+/// `usedPercent` + epoch-millis `resetsAtMs`). Tolerates diagnostic lines
+/// around the JSON object; anything unparseable stays `available: false`.
+pub fn parse_muse_usage_json(raw: str) -> MuseQuota {
+    let q = MuseQuota {}
+    let text = strip_ansi_escapes(raw).trim()
+    if text.is_empty() { return q }
+    let start = match try text.find("{") {
+        .Ok(i) => i,
+        .Err(_) => return q,
+    }
+    let json_v: view str = text[start..]
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(json_v.to_owned())
+    let root = std.json.Cursor.new(buf.view_of())
+    if (root.opt_field("reason") ?? .None) is .Some(rc) {
+        q.reason = (rc.as_str() ?? "").trim()
+    }
+    if (root.opt_field("hint") ?? .None) is .Some(hc) {
+        q.hint = (hc.as_str() ?? "").trim()
+    }
+    let .Some(allow) = (root.opt_field("allowance") ?? .None) else { return q }
+    q.tier = (allow.str_or("tier", "") ?? "").trim()
+    if (allow.opt_field("window") ?? .None) is .Some(w) {
+        if (w.opt_field("usedPercent") ?? .None) is .Some(_) {
+            q.window_used_percent = (w.u64_or("usedPercent", 0u64) ?? 0u64).to_i64()
+        }
+        q.window_resets_at_ms = w.u64_or("resetsAtMs", 0u64) ?? 0u64
+    }
+    if (allow.opt_field("weekly") ?? .None) is .Some(w) {
+        if (w.opt_field("usedPercent") ?? .None) is .Some(_) {
+            q.weekly_used_percent = (w.u64_or("usedPercent", 0u64) ?? 0u64).to_i64()
+        }
+        q.weekly_resets_at_ms = w.u64_or("resetsAtMs", 0u64) ?? 0u64
+    }
+    q.available = q.window_used_percent >= 0 || q.weekly_used_percent >= 0
+    q
+}
+
+/// Fetches Muse's subscription allowance via `muse usage --json`.
+/// Fails soft to an unavailable quota (CLI missing, signed out, bad output).
+pub fn fetch_muse_quota(workspace: str, base_env: Vec<ShellEnvVar>) -> MuseQuota needs { std.sys.Fs, std.sys.Process } {
+    let cmd = match build_resolved_cli_command("muse", ["muse", "usage", "--json"], workspace, base_env, 20_000_000_000u64) {
+        .Ok(c) => c,
+        .Err(_) => return MuseQuota { reason: "Muse was not found on PATH." },
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => parse_muse_usage_json(strip_ansi_escapes("${r.stdout}\n${r.stderr}")),
+        .Err(_) => MuseQuota { reason: "Could not run `muse usage`." },
+    }
+}
+
+/// Percent of a quota window still left, clamped to 0..100; -1 stays unknown.
+pub fn muse_quota_left_percent(used_percent: i64) -> i64 {
+    if used_percent < 0 { -1 } else if used_percent >= 100 { 0 } else { 100 - used_percent }
+}
+
+priv fn muse_reset_suffix(resets_at_ms: u64, now_s: i64) -> str {
+    if resets_at_ms == 0u64 || now_s <= 0 { return "" }
+    let reset_s = (resets_at_ms / 1000u64).to_i64()
+    let left = reset_s - now_s
+    if left <= 0 { return "" }
+    if left >= 86_400 { " · resets in ${left / 86_400}d" }
+    else if left >= 3600 { " · resets in ${left / 3600}h" }
+    else if left >= 60 { " · resets in ${left / 60}m" }
+    else { " · resets in ${left}s" }
+}
+
+/// Full quota line for the model picker: quota left now + this week.
+pub fn format_muse_quota(q: MuseQuota, now_s: i64) -> str {
+    if !q.available {
+        if !q.hint.is_empty() { return "Muse quota unavailable — ${q.hint}" }
+        if !q.reason.is_empty() { return "Muse quota unavailable — ${q.reason}" }
+        return "Muse quota unavailable — sign in with `muse login`, then reopen."
+    }
+    let tier = if q.tier.is_empty() { "" } else { " (${q.tier})" }
+    let win = muse_quota_left_percent(q.window_used_percent)
+    let week = muse_quota_left_percent(q.weekly_used_percent)
+    let win_s = if win < 0 { "window n/a" } else { "${win}% left" }
+    let week_s = if week < 0 { "" } else { " · weekly ${week}% left" }
+    "Muse quota: ${win_s}${week_s}${muse_reset_suffix(q.window_resets_at_ms, now_s)}${tier}"
+}
+
+/// Compact quota label for the status bar (`Muse 98% left · wk 99%`),
+/// or "" when Muse has reported no allowance yet.
+pub fn muse_quota_status(q: MuseQuota) -> str {
+    if !q.available { return "" }
+    let win = muse_quota_left_percent(q.window_used_percent)
+    if win < 0 { return "" }
+    let week = muse_quota_left_percent(q.weekly_used_percent)
+    if week < 0 { "Muse ${win}% left" } else { "Muse ${win}% left · wk ${week}%" }
+}
+
 /// Every locally-installed CLI model catalog the picker can enumerate.
-/// Order matters: the active Antigravity backend first, then OpenCode.
+/// Order matters: the active Antigravity backend first, then OpenCode, Muse.
 pub fn discover_cli_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process } {
     let all: Vec<ModelEntry> = []
     for m in list_agy_models(workspace, base_env) {
         all.push(m.clone())
     }
     for m in list_opencode_models(workspace, base_env) {
+        all.push(m.clone())
+    }
+    for m in list_muse_models(workspace, base_env) {
         all.push(m.clone())
     }
     all
@@ -531,6 +683,40 @@ test "agy models output parses tab separated id and display name" {
     assert entries[0].provider == "antigravity"
     assert entries[0].display == "Gemini Neon (High)"
     assert entries[1].id == "claude-opus-5-5-high"
+}
+
+test "muse list-models output keeps only muse ids and dedupes" {
+    let sample = "muse: workspace root: C:\\Users\\me (cwd default)\nmuse-wonder-1.0\nmuse-spark-1.3\n\nmuse-wonder-1.0\nFetching models...\n"
+    let entries = parse_muse_models_text(sample)
+    assert entries.len() == 2
+    assert entries[0].id == "muse-wonder-1.0"
+    assert entries[0].provider == "muse"
+    assert entries[0].base_url == "cli://muse"
+    assert entries[0].reasoning
+    assert entries[1].id == "muse-spark-1.3"
+}
+
+test "muse usage json parses allowance percents and signed out reason" {
+    let raw = "{\"schemaVersion\":1,\"allowance\":{\"tier\":\"Muse Code Power Usage\",\"window\":{\"usedPercent\":2,\"resetsAtMs\":1798860159000},\"weekly\":{\"usedPercent\":1,\"resetsAtMs\":1799020800000},\"asOfMs\":1798849675043,\"source\":\"mint\"},\"reason\":null,\"hint\":null}"
+    let q = parse_muse_usage_json(raw)
+    assert q.available
+    assert q.tier == "Muse Code Power Usage"
+    assert q.window_used_percent == 2
+    assert q.weekly_used_percent == 1
+    assert q.window_resets_at_ms == 1798860159000u64
+    assert muse_quota_left_percent(q.window_used_percent) == 98
+    assert muse_quota_left_percent(120) == 0
+    assert muse_quota_left_percent(-1) == -1
+    assert muse_quota_status(q) == "Muse 98% left · wk 99%"
+    assert format_muse_quota(q, 0).contains("98% left")
+    assert format_muse_quota(q, 0).contains("weekly 99% left")
+
+    let signed_out = parse_muse_usage_json("{\"schemaVersion\":1,\"allowance\":null,\"reason\":\"not signed in\",\"hint\":\"Run `muse login`.\"}")
+    assert !signed_out.available
+    assert signed_out.reason == "not signed in"
+    assert muse_quota_status(signed_out).is_empty()
+    assert format_muse_quota(signed_out, 0).contains("muse login")
+    assert !parse_muse_usage_json("not json at all").available
 }
 
 priv fn quick_probe_cli_stdout(

@@ -204,18 +204,29 @@ priv fn draw_gui_dot_status(
     activity_override: f32,
     _c: GuiColors,
 ) {
-    if !s.shader_ready || s.fx == .Off { return }
-    let (ca0, cb, cc) = gui_pack_shader_params(s)
-    let ca = ui.Color { r: ca0.r, g: ca0.g, b: activity_override, a: ca0.a }
-    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center }) { mut v =>
-        v.canvas_static("led", ui.Size { w, h }) { mut canvas =>
-            canvas.tri(
-                ui.canvas.Pt.new(0.0, 0.0),
-                ui.canvas.Pt.new(w, 0.0),
-                ui.canvas.Pt.new(0.0, h),
-                ca, cb, cc,
-                SHADER_TAG_DOT_STATUS,
-            )
+    let sz = std.num.max(w, h)
+    let shader_live = s.shader_ready && s.fx != .Off
+    let pulse = if s.fx == .Motion { std.f32.sin(s.anim_time_s * 3.0) } else { 0.0 }
+    let gem_sz = sz * (0.56 + 0.035 * pulse)
+
+    v.stack(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz } }) { mut v =>
+        if shader_live {
+            let (ca0, cb, cc) = gui_pack_shader_params(s)
+            let ca = ui.Color { r: ca0.r, g: ca0.g, b: activity_override, a: ca0.a }
+            v.canvas_static("led", ui.Size { w: sz, h: sz }) { mut canvas =>
+                canvas.tri(
+                    ui.canvas.Pt.new(0.0, 0.0),
+                    ui.canvas.Pt.new(sz, 0.0),
+                    ui.canvas.Pt.new(0.0, sz),
+                    ca, cb, cc,
+                    SHADER_TAG_DOT_STATUS,
+                )
+            }
+        }
+        if !s.logo_img.is_none() {
+            v.col("gem_wrap", ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, justify: .Center, align: .Center }) { mut v =>
+                v.image("gem", ui.Size { w: gem_sz, h: gem_sz }, s.logo_img)
+            }
         }
     }
 }
@@ -534,6 +545,7 @@ priv fn draw_gui_tool_group(
 
     v.col_ix(start_idx, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.col("tool_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.on_right_click(.OpenMessageMenu { idx: start_idx })
             // Single clean disclosure row (click to expand/collapse the whole run)
             v.row("hdr", ui.Box {
                 w: .Hug,
@@ -635,7 +647,7 @@ priv fn draw_gui_tool_group(
 
                                 if show_detail {
                                     v.col("cdet", ui.Box { w: .Fill, h: .Hug, style: detail_card_st }) { mut v =>
-                                        draw_gui_tool_body(mut v, detail_body, true, c)
+                                        draw_gui_tool_body(mut v, detail_body, true, c, s.chat_zoom)
                                     }
                                 }
                             }
@@ -769,7 +781,7 @@ priv fn draw_gui_setup_disclosure(
                     v.row("sacts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                         v.button_styled("sm", "Change Model", chip_btn_st, .OpenModelPicker)
                         v.button_styled("st", "Open crsh", chip_btn_st, .ToggleTerminal)
-                        v.button_styled("sc", "Copy Full Log", chip_btn_st, .CopyText { text: m.content.clone(), label: "Copied setup log" })
+                        v.button_styled("sc", "Copy Full Log", chip_btn_st, .CopyMessageAt { idx, label: "Copied setup log" })
                         v.button_styled("sd", "Dismiss", chip_btn_st, .ClearChat)
                     }
                 }
@@ -817,10 +829,11 @@ priv fn draw_gui_message_card(
             })
             let body_st = v.style(ui.Style {
                 color: .Some(c.text),
-                font: ui.Font { scale: 14.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 14.0, explicit_face: true, line_height: 21.5 },
+                font: gui_scaled_font(14.0, 21.5, ui.FACE_REGULAR, s.chat_zoom),
             })
             v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, align: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 4.0 } }) { mut v =>
                 v.col("user_card", ui.Box { w: .Hug, h: .Hug, max_w: 620.0, style: user_pill_st }) { mut v =>
+                    v.on_right_click(.OpenMessageMenu { idx })
                     v.text_box("utxt", m.content, .Hug, .Hug, body_st)
                 }
             }
@@ -845,7 +858,7 @@ priv fn draw_gui_message_card(
                     let rail_st = v.style(ui.Style { bg: .Some(c.border_soft) })
                     let think_body_st = v.style(ui.Style {
                         color: .Some(c.muted),
-                        font: ui.Font { scale: 12.8 / 13.0, face: ui.FACE_REGULAR, size_pt: 12.8, explicit_face: true, line_height: 19.5 },
+                        font: gui_scaled_font(12.8, 19.5, ui.FACE_REGULAR, s.chat_zoom),
                     })
                     v.col("think_card", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                         let chev = if think_open { "⌄" } else { "›" }
@@ -887,9 +900,10 @@ priv fn draw_gui_message_card(
                         corners: .Squircle,
                     })
                     v.col("asst_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: asst_st }) { mut v =>
-                        draw_gui_markdown(mut v, m.content, c)
+                        v.on_right_click(.OpenMessageMenu { idx })
+                        draw_gui_markdown(mut v, m.content, c, s.chat_zoom)
                         v.row("afoot", ui.Box { w: .Fill, h: .Hug, justify: .Start, align: .Center }) { mut v =>
-                            v.button_styled("acopy", "Copy", quiet_copy_st, .CopyText { text: m.content.clone(), label: "Copied response" })
+                            v.button_styled("acopy", "Copy", quiet_copy_st, .CopyMessageAt { idx, label: "Copied response" })
                         }
                     }
                 }
@@ -918,8 +932,9 @@ priv fn draw_gui_message_card(
                         font: ui.Font { scale: 13.0 / 13.0, face: ui.FACE_REGULAR, size_pt: 13.0, explicit_face: true, line_height: 19.5 },
                     })
                     v.row("sys_card", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Start, gap: 10.0, style: err_st }) { mut v =>
+                        v.on_right_click(.OpenMessageMenu { idx })
                         v.text_box("stxt", m.content, .Fill, .Hug, err_txt)
-                        v.button_styled("scopy", "Copy", copy_btn_st, .CopyText { text: m.content.clone(), label: "Copied error" })
+                        v.button_styled("scopy", "Copy", copy_btn_st, .CopyMessageAt { idx, label: "Copied error" })
                     }
                 } else {
                     // Clean collapsible vertical-rail Markdown disclosure for system info (/sdk, /help, etc.)
@@ -935,6 +950,7 @@ priv fn draw_gui_message_card(
                     let lbl_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(12.8, ui.FACE_REGULAR) })
                     let rail_st = v.style(ui.Style { bg: .Some(c.border_soft) })
                     v.col("sys_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.on_right_click(.OpenMessageMenu { idx })
                         if is_long {
                             let first = gui_clip_str(gui_first_line(m.content), 80u64)
                             v.row("shdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: hdr_st }) { mut v =>
@@ -952,7 +968,7 @@ priv fn draw_gui_message_card(
                             }) { mut v =>
                                 v.rect("rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rail_st })
                                 v.col("sbody", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                                    draw_gui_markdown(mut v, m.content, c)
+                                    draw_gui_markdown(mut v, m.content, c, s.chat_zoom)
                                 }
                             }
                         }
@@ -973,21 +989,21 @@ priv fn draw_gui_streaming_card(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColor
     let rail_st = v.style(ui.Style { bg: .Some(c.border_soft) })
     let think_txt_st = v.style(ui.Style {
         color: .Some(c.muted),
-        font: ui.Font { scale: 12.8 / 13.0, face: ui.FACE_REGULAR, size_pt: 12.8, explicit_face: true, line_height: 19.5 },
+        font: gui_scaled_font(12.8, 19.5, ui.FACE_REGULAR, s.chat_zoom),
     })
 
     v.col("stream_wrap", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 2.0, top: 4.0, right: 2.0, bottom: 4.0 } }) { mut v =>
         // Live streaming prose directly on open canvas (zero boxy border, zero jittery block cursor)
         if !s.app.streaming_text.is_empty() {
-            draw_gui_markdown(mut v, s.app.streaming_text, c)
+            draw_gui_markdown(mut v, s.app.streaming_text, c, s.chat_zoom)
         }
 
-        // Calm minimal "Thinking" / activity line at the bottom of the live stream (matches reference!)
+        // Calm minimal "Thinking" / activity line at the bottom of the live stream with orbital Ruby Gem loader
         v.col("stream_status", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
             v.row("srow", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                if dot_live {
+                if dot_live || !s.logo_img.is_none() {
                     let act_v: f32 = if !s.app.streaming_thinking.is_empty() && s.app.streaming_text.is_empty() { 0.45 } else { 0.92 }
-                    draw_gui_dot_status(s, mut v, "stream_led", 24.0, 12.0, act_v, c)
+                    draw_gui_dot_status(s, mut v, "stream_led", 24.0, 24.0, act_v, c)
                 }
                 let status_lbl = if !s.app.streaming_thinking.is_empty() && s.app.streaming_text.is_empty() {
                     "Thinking"
@@ -1047,6 +1063,7 @@ pub fn draw_gui_transcript(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
     })
 
     v.col("transcript_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: bg_st }) { mut v =>
+        v.on_right_click(.OpenChatMenu)
         v.stack("tr_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             // Layer 0: Whisper-quiet static architectural drafting dot grid
             if s.shader_ready && s.fx != .Off {
@@ -1074,6 +1091,7 @@ pub fn draw_gui_transcript(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
                 pad: ui.Insets.xy(24.0, 18.0),
             }) { mut v =>
                 v.col("center_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.on_right_click(.OpenChatMenu)
                     if s.app.messages.is_empty() && !s.app.streaming {
                         draw_gui_welcome(s, mut v, c)
                     } else {

@@ -20,6 +20,7 @@ void crimson_win_hide_to_tray(void) {}
 void crimson_win_close(void) {}
 void crimson_win_cleanup_tray(void) {}
 uint32_t crimson_win_poll_tray_cmd(void) { return 0u; }
+uint32_t crimson_win_poll_gesture(void) { return 0u; }
 uint32_t crimson_win_attach_console(uint32_t allow_conpty_alloc) { (void)allow_conpty_alloc; return 1u; }
 uint32_t crimson_win_has_redirected_stdin(void) { return 0u; }
 

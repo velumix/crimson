@@ -274,8 +274,8 @@ priv fn draw_gui_onboarding_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiCol
                     s.app.onboarding_status.clone()
                 }
                 v.row("prog_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: list_box_st }) { mut v =>
-                    if s.shader_ready && s.fx != .Off {
-                        draw_gui_dot_status(s, mut v, "ob_led", 24.0, 12.0, 0.92, c)
+                    if (s.shader_ready && s.fx != .Off) || !s.logo_img.is_none() {
+                        draw_gui_dot_status(s, mut v, "ob_led", 24.0, 24.0, 0.92, c)
                     }
                     v.text_box("prog", st_txt, .Fill, .Hug, ok_st)
                 }
@@ -415,6 +415,9 @@ priv fn draw_gui_model_picker(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors)
 
             if s.app.models_loading {
                 v.text("loading", "Discovering live models from installed CLIs & HTTP endpoints…", info_st)
+            }
+            if s.app.cfg.provider == .CliMuse {
+                v.text("quota", format_muse_quota(s.app.muse_quota, s.now_unix_s), info_st)
             }
             v.text("meta", "${total} model(s) · ↑/↓ navigate · Enter or click to activate", sub_st)
 
@@ -668,6 +671,276 @@ priv fn draw_gui_file_picker(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) 
     }
 }
 
+priv fn draw_gui_rename_modal(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let backdrop_st = gui_modal_backdrop_style(mut v, c)
+    let card_st = gui_modal_card_style(mut v, c, c.accent)
+    let title_st = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(15.5, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(c.muted), font: ui.Font.sized(11.8, ui.FACE_REGULAR) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c.input_bg),
+        border: .Some(c.border),
+        pressed_border: .Some(c.accent),
+        border_w: 1.25,
+        color: .Some(c.text),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(12.0, 8.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    let sec_btn_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(c.hover),
+        border: .Some(c.border_soft),
+        border_w: 1.0,
+        color: .Some(c.text),
+        font: ui.Font.sized(12.2, ui.FACE_MEDIUM),
+        pad: ui.Insets.xy(14.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    let pri_btn_st = v.style(ui.Style {
+        bg: .Some(c.accent),
+        hover_bg: .Some(c.accent_hi),
+        color: .Some(c.on_accent),
+        font: ui.Font.sized(12.2, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(16.0, 7.0),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+
+    v.col("modal_rename", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 11.0, style: card_st }) { mut v =>
+            v.text("t", "Rename Chat", title_st)
+            v.text("sub", "Enter a new title for this conversation.", sub_st)
+            v.field(
+                "rename_input",
+                "Chat title…",
+                s.rename_draft,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                { move title => .SetRenameDraft { title } },
+            )
+            v.on_key(.Enter, ui.Mods {}, .ConfirmRenameSession)
+            v.on_key(.Escape, ui.Mods {}, .CancelRenameSession)
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                v.button_styled("cancel", "Cancel", sec_btn_st, .CancelRenameSession)
+                v.button_styled("save", "Save Name", pri_btn_st, .ConfirmRenameSession)
+            }
+        }
+    }
+}
+
+priv struct CtxItem {
+    pub key: str
+    pub icon: str
+    pub label: str
+    pub hint: str = ""
+    pub danger: bool = false
+}
+
+priv fn draw_ctx_item(
+    mut v: ui.View<GuiMsg>,
+    item: CtxItem,
+    c: GuiColors,
+    move msg: GuiMsg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        hover_bg: .Some(if item.danger { c.danger_soft } else { c.hover }),
+        pressed_bg: .Some(if item.danger { c.danger_soft } else { c.pressed }),
+        radius: 7.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(10.0, 6.5),
+    })
+    let icon_st = v.style(ui.Style {
+        color: .Some(if item.danger { c.danger } else { c.muted }),
+        font: ui.Font.aligned(12.0, ui.FACE_MONO, .Center),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(if item.danger { c.danger } else { c.text }),
+        font: ui.Font.sized(12.3, if item.danger { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }),
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    v.row(item.key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.row("l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("ic", item.icon, .Fixed { pt: 15.0 }, .Hug, icon_st)
+            v.text("tx", item.label, lbl_st)
+        }
+        if !item.hint.is_empty() {
+            v.text("hk", item.hint, hint_st)
+        }
+    }
+}
+
+priv fn draw_ctx_sep(mut v: ui.View<GuiMsg>, key: str, c: GuiColors) {
+    let sep_st = v.style(ui.Style { bg: .Some(c.border_soft) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 3.0) }) { mut v =>
+        v.rect("ln", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+    }
+}
+
+/// Renders an anchored right-click GPU context menu for sidebar chats, messages, chat canvas, or composer.
+pub fn draw_gui_context_menu(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
+    let .Some(cm) = s.context_menu else { return }
+    let menu_w: f32 = 248.0
+    let est_h: f32 = match cm.kind {
+        .Session { .. } => 272.0
+        .Message { .. } => 332.0
+        .ChatCanvas => 340.0
+        .Composer => 196.0
+    }
+    let max_x = std.num.max(8.0f32, s.win_w - menu_w - 10.0)
+    let max_y = std.num.max(8.0f32, s.win_h - est_h - 10.0)
+    let px = if cm.x < 8.0 { 8.0 } else if cm.x > max_x { max_x } else { cm.x }
+    let py = if cm.y < 8.0 { 8.0 } else if cm.y > max_y { max_y } else { cm.y }
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(c.bg.with_alpha(0.0)),
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0, specified: true },
+    })
+    let menu_st = v.style(ui.Style {
+        bg: .Some(c.card_elev),
+        border: .Some(c.border),
+        border_w: 1.0,
+        radius: 11.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(6.0),
+        shadow_blur: 24.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if c.is_light { 0.22 } else { 0.52 },
+        animate: true,
+        fade_enter: true,
+        enter_dy: 4.0,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(10.2, ui.FACE_BOLD),
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+
+    v.col("ctx_backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Start,
+        justify: .Start,
+        style: backdrop_st,
+    }) { mut v =>
+        v.on_click(.CloseContextMenu)
+        v.on_right_click(.CloseContextMenu)
+        v.col("ctx_menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+            match cm.kind {
+                .Session { id } => {
+                    let sess_title = s.app.active_title.clone()
+                    for item in s.app.sessions {
+                        if item.id == id {
+                            sess_title = item.title.clone()
+                            break
+                        }
+                    }
+                    v.text("hdr", gui_clip_str(sess_title, 28u64), hdr_st)
+                    if id != s.app.active_session_id {
+                        draw_ctx_item(mut v, CtxItem { key: "open", icon: "▸", label: "Open Chat" }, c, .SelectSession { id })
+                    }
+                    draw_ctx_item(mut v, CtxItem { key: "ren", icon: "✎", label: "Rename Chat…" }, c, .StartRenameSession { id })
+                    draw_ctx_item(mut v, CtxItem { key: "dup", icon: "⧉", label: "Duplicate Chat" }, c, .DuplicateSession { id })
+                    draw_ctx_item(mut v, CtxItem { key: "cpt", icon: "≡", label: "Copy Title" }, c, .CopyText { text: sess_title, label: "Copied chat title" })
+                    draw_ctx_item(mut v, CtxItem { key: "exp", icon: "↗", label: "Export to Markdown" }, c, .ExportSessionById { id })
+                    draw_ctx_sep(mut v, "s1", c)
+                    draw_ctx_item(mut v, CtxItem { key: "new", icon: "+", label: "New Chat", hint: "Ctrl+N" }, c, .NewSession)
+                    draw_ctx_sep(mut v, "s2", c)
+                    draw_ctx_item(mut v, CtxItem { key: "del", icon: "×", label: "Delete Chat", danger: true }, c, .DeleteSession { id })
+                }
+
+                .Message { idx } => {
+                    if idx < s.app.messages.len() {
+                        let m = s.app.messages[idx]
+                        let role_hdr = match m.role {
+                            .User => "USER MESSAGE"
+                            .Assistant => "CRIMSON RESPONSE"
+                            .Tool => "TOOL ACTIVITY"
+                            .System => "SYSTEM NOTICE"
+                        }
+                        v.text("hdr", role_hdr, hdr_st)
+                        if !m.content.is_empty() {
+                            draw_ctx_item(mut v, CtxItem { key: "cpy", icon: "⧉", label: "Copy Message" }, c, .CopyText { text: m.content.clone(), label: "Copied message" })
+                        }
+                        if m.role == .Assistant && !m.thinking.is_empty() {
+                            draw_ctx_item(mut v, CtxItem { key: "cpyt", icon: "✦", label: "Copy Thinking" }, c, .CopyText { text: m.thinking.clone(), label: "Copied thinking" })
+                            let t_open = gui_think_card_expanded(s, idx)
+                            draw_ctx_item(mut v, CtxItem { key: "togt", icon: "⌄", label: if t_open { "Collapse Thinking" } else { "Expand Thinking" } }, c, .ToggleThinkCard { idx })
+                        }
+                        if m.role == .User {
+                            draw_ctx_item(mut v, CtxItem { key: "reuse", icon: "↺", label: "Reuse in Composer" }, c, .ReuseMessage { idx })
+                        }
+                        if m.role == .User || m.role == .Assistant {
+                            draw_ctx_item(mut v, CtxItem { key: "quote", icon: "❝", label: "Quote in Composer" }, c, .QuoteMessage { idx })
+                        }
+                        if m.role == .Tool {
+                            let d_open = gui_tool_card_expanded(s, idx)
+                            draw_ctx_item(mut v, CtxItem { key: "togd", icon: "≡", label: if d_open { "Collapse Activity" } else { "Expand Activity" } }, c, .ToggleToolCard { idx })
+                        }
+                        draw_ctx_sep(mut v, "s1", c)
+                        draw_ctx_item(mut v, CtxItem { key: "cpyall", icon: "≡", label: "Copy Entire Chat (.md)" }, c, .CopyChatMarkdown)
+                        draw_ctx_item(mut v, CtxItem { key: "fork", icon: "⑂", label: "Fork Chat Branch", hint: "/fork" }, c, .ForkActiveSession)
+                        draw_ctx_item(mut v, CtxItem { key: "exp", icon: "↗", label: "Export Chat (.md)", hint: "/export" }, c, .ExportSession)
+                        draw_ctx_item(mut v, CtxItem { key: "cmp", icon: "⊟", label: "Compact Context", hint: "/compact" }, c, .CompactSession)
+                        draw_ctx_sep(mut v, "s2", c)
+                        draw_ctx_item(mut v, CtxItem { key: "clr", icon: "×", label: "Clear Chat View", danger: true }, c, .ClearChat)
+                    } else {
+                        v.text("hdr", "CHAT OPTIONS", hdr_st)
+                        draw_ctx_item(mut v, CtxItem { key: "new", icon: "+", label: "New Chat", hint: "Ctrl+N" }, c, .NewSession)
+                    }
+                }
+
+                .ChatCanvas => {
+                    v.text("hdr", "CHAT OPTIONS", hdr_st)
+                    draw_ctx_item(mut v, CtxItem { key: "new", icon: "+", label: "New Chat", hint: "Ctrl+N" }, c, .NewSession)
+                    if !s.app.messages.is_empty() {
+                        draw_ctx_item(mut v, CtxItem { key: "cpyall", icon: "⧉", label: "Copy Entire Chat (.md)" }, c, .CopyChatMarkdown)
+                        draw_ctx_item(mut v, CtxItem { key: "exp", icon: "↗", label: "Export Chat (.md)", hint: "/export" }, c, .ExportSession)
+                        draw_ctx_item(mut v, CtxItem { key: "fork", icon: "⑂", label: "Fork Chat Branch", hint: "/fork" }, c, .ForkActiveSession)
+                        draw_ctx_item(mut v, CtxItem { key: "cmp", icon: "⊟", label: "Compact Context", hint: "/compact" }, c, .CompactSession)
+                    }
+                    draw_ctx_sep(mut v, "s1", c)
+                    draw_ctx_item(mut v, CtxItem { key: "thk", icon: "✦", label: if s.app.cfg.show_thinking { "Hide Thinking Blocks" } else { "Show Thinking Blocks" }, hint: "Ctrl+O" }, c, .ToggleThinking)
+                    draw_ctx_item(mut v, CtxItem { key: "dif", icon: "≡", label: if s.app.cfg.expand_tools { "Compact Tool Diffs" } else { "Expand Tool Diffs" }, hint: "Ctrl+T" }, c, .ToggleExpandTools)
+                    draw_ctx_item(mut v, CtxItem { key: "mdl", icon: "◆", label: "Switch Model…", hint: "Ctrl+M" }, c, .OpenModelPicker)
+                    draw_ctx_item(mut v, CtxItem { key: "pal", icon: "⌘", label: "Command Palette…", hint: "Ctrl+K" }, c, .OpenPalette)
+                    if !s.app.follow_tail {
+                        draw_ctx_item(mut v, CtxItem { key: "bot", icon: "↓", label: "Scroll to Bottom", hint: "End" }, c, .JumpToBottom)
+                    }
+                    if s.chat_zoom < 0.99 || s.chat_zoom > 1.01 {
+                        draw_ctx_item(mut v, CtxItem { key: "zrst", icon: "⊙", label: "Reset Zoom (100%)", hint: "Ctrl+0" }, c, .ResetChatZoom)
+                    }
+                    if !s.app.messages.is_empty() {
+                        draw_ctx_sep(mut v, "s2", c)
+                        draw_ctx_item(mut v, CtxItem { key: "clr", icon: "×", label: "Clear Chat View", danger: true }, c, .ClearChat)
+                    }
+                }
+
+                .Composer => {
+                    v.text("hdr", "COMPOSER", hdr_st)
+                    draw_ctx_item(mut v, CtxItem { key: "paste", icon: "⎘", label: "Paste", hint: "Ctrl+V" }, c, .PasteComposer)
+                    if !s.app.editor.text.is_empty() {
+                        draw_ctx_item(mut v, CtxItem { key: "cpy", icon: "⧉", label: "Copy Prompt" }, c, .CopyText { text: s.app.editor.text.clone(), label: "Copied prompt" })
+                    }
+                    draw_ctx_item(mut v, CtxItem { key: "file", icon: "@", label: "Attach File…", hint: "Ctrl+P" }, c, .OpenFilePicker)
+                    draw_ctx_item(mut v, CtxItem { key: "pal", icon: "⌘", label: "Command Palette…", hint: "Ctrl+K" }, c, .OpenPalette)
+                    if !s.app.editor.text.is_empty() {
+                        draw_ctx_sep(mut v, "s1", c)
+                        draw_ctx_item(mut v, CtxItem { key: "clr", icon: "×", label: "Clear Input", hint: "Ctrl+U", danger: true }, c, .ClearComposer)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Renders whichever native GPU modal overlay is active (in priority order).
 pub fn draw_gui_modals(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
     if s.app.pending_approval is .Some(pa) {
@@ -676,6 +949,8 @@ pub fn draw_gui_modals(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
         draw_gui_oauth_modal(info, mut v, c)
     } else if s.app.show_onboarding {
         draw_gui_onboarding_modal(s, mut v, c)
+    } else if s.rename_session_id > 0i64 {
+        draw_gui_rename_modal(s, mut v, c)
     } else if s.app.show_model_picker {
         draw_gui_model_picker(s, mut v, c)
     } else if s.app.show_file_picker {

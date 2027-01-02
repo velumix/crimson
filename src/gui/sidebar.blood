@@ -154,6 +154,7 @@ pub fn draw_gui_sidebar(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors, width
                         style: pill_st,
                     }) { mut v =>
                         v.on_click(.SelectSession { id: item.id })
+                        v.on_right_click(.OpenSessionMenu { id: item.id })
                         v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text("t", gui_clip_str(item.title, 26u64), title_st)
                             if active {

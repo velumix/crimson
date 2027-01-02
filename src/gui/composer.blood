@@ -162,6 +162,7 @@ pub fn draw_gui_composer(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
     v.col("composer_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 0.0, style: wrap_st }) { mut v =>
         // Single unified sculptural composer capsule
         v.col("composer_card", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 0.0, style: card_st }) { mut v =>
+            v.on_right_click(.OpenComposerMenu)
             // Optional integrated top status strip (homogeneous part of the same rounded container)
             if !s.app.notice.is_empty() {
                 v.row("notice_bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0, style: cap_st }) { mut v =>

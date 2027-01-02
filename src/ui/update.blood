@@ -38,6 +38,167 @@ pub fn handle_app_msg(
             }
             .Redraw
         }
+        .RenameSession { id, title } => {
+            let clean = title.trim().replace("\r", " ").replace("\n", " ")
+            if clean.is_empty() {
+                s.notice = "Chat title cannot be empty."
+                return .Redraw
+            }
+            let now_s = now_unix_s()
+            if s.db_enabled && id > 0 {
+                try {
+                    rename_session(id, clean, now_s)?
+                    s.sessions = list_sessions() ?? s.sessions.clone()
+                } catch {
+                    err => {
+                        s.notice = "Rename failed: $err"
+                        return .Redraw
+                    }
+                }
+            } else {
+                for i in 0..s.sessions.len() {
+                    if s.sessions[i].id == id {
+                        s.sessions[i].title = clean.clone()
+                        break
+                    }
+                }
+            }
+            if id == s.active_session_id {
+                s.active_title = clean.clone()
+            }
+            s.notice = "Renamed chat to '${clean}'."
+            .Redraw
+        }
+        .DeleteSession { id } => {
+            s.show_palette = false
+            if s.db_enabled && id > 0 {
+                try {
+                    delete_session(id)?
+                    let remaining = list_sessions() ?? []
+                    if remaining.is_empty() {
+                        start_new_session(mut s)
+                    } else {
+                        s.sessions = remaining
+                        if id == s.active_session_id {
+                            select_session_by_id(mut s, s.sessions[0].id)
+                        }
+                    }
+                    s.notice = "Deleted chat."
+                } catch {
+                    err => s.notice = "Delete failed: $err"
+                }
+            } else {
+                let kept: Vec<SessionSummary> = []
+                for item in s.sessions {
+                    if item.id != id { kept.push(item.clone()) }
+                }
+                s.sessions = kept
+                if id == s.active_session_id {
+                    s.messages = []
+                    if !s.sessions.is_empty() {
+                        s.active_session_id = s.sessions[0].id
+                        s.active_title = s.sessions[0].title.clone()
+                    } else {
+                        s.active_session_id = 0
+                        s.active_title = "New Session"
+                    }
+                }
+                s.notice = "Deleted chat."
+            }
+            .Redraw
+        }
+        .DuplicateSession { id } => {
+            s.show_palette = false
+            if s.db_enabled && id > 0 {
+                let src_title = "Chat"
+                for item in s.sessions {
+                    if item.id == id {
+                        src_title = item.title.clone()
+                        break
+                    }
+                }
+                let now_s = now_unix_s()
+                let dup_title = "Copy of ${src_title}"
+                let leaf = get_session_leaf_id(id)
+                let dup_res: Result<(i64, i64), sql.Error> = if leaf > 0i64 {
+                    try fork_session_branch(id, leaf, dup_title, provider_label(s.cfg.provider), s.cfg.model, now_s)
+                } else {
+                    match try create_session(dup_title, provider_label(s.cfg.provider), s.cfg.model, now_s) {
+                        .Ok(sid) => .Ok((sid, 0i64))
+                        .Err(e) => .Err(e)
+                    }
+                }
+                match dup_res {
+                    .Ok((new_sid, new_leaf)) => {
+                        let copy_err = ""
+                        if new_leaf == 0i64 {
+                            let flat = load_messages(id) ?? []
+                            for m in flat {
+                                let copy_m = ChatMessage {
+                                    session_id: new_sid,
+                                    role: m.role,
+                                    content: m.content.clone(),
+                                    thinking: m.thinking.clone(),
+                                    tool_name: m.tool_name.clone(),
+                                    tool_call_id: m.tool_call_id.clone(),
+                                    tool_calls_json: m.tool_calls_json.clone(),
+                                    created_at: now_s,
+                                }
+                                try {
+                                    let _ = append_message(copy_m)?
+                                } catch {
+                                    e => { copy_err = "$e" }
+                                }
+                            }
+                        }
+                        s.sessions = list_sessions() ?? s.sessions.clone()
+                        select_session_by_id(mut s, new_sid)
+                        s.notice = if copy_err.is_empty() {
+                            "Duplicated chat into '${dup_title}'."
+                        } else {
+                            "Duplicated chat into '${dup_title}' (copy note: ${copy_err})."
+                        }
+                    }
+                    .Err(e) => s.notice = "Duplicate failed: $e"
+                }
+            }
+            .Redraw
+        }
+        .ExportSessionById { id } => {
+            s.show_palette = false
+            let exp_title = s.active_title.clone()
+            for item in s.sessions {
+                if item.id == id {
+                    exp_title = item.title.clone()
+                    break
+                }
+            }
+            let msgs = if id == s.active_session_id || !s.db_enabled {
+                s.messages.clone()
+            } else {
+                let leaf = get_session_leaf_id(id)
+                let tree = load_session_entries(id) ?? []
+                if !tree.is_empty() {
+                    build_active_branch_messages(tree, leaf)
+                } else {
+                    load_messages(id) ?? []
+                }
+            }
+            let md = export_session_markdown(exp_title, msgs)
+            let fname = if id == s.active_session_id { "crimson-session.md" } else { "crimson-session-${id}.md" }
+            let out_path = if s.cfg.workspace == "." || s.cfg.workspace.is_empty() {
+                fname
+            } else {
+                std.path.join(s.cfg.workspace, fname)
+            }
+            try {
+                std.sys.write_text(out_path, md)?
+                s.notice = "Exported chat to $out_path"
+            } catch {
+                std.sys.IoError { path, kind } => s.notice = "Export failed ('$path'): $kind"
+            }
+            .Redraw
+        }
         .ToggleMode => {
             s.show_palette = false
             s.cfg.mode = toggle_mode(s.cfg.mode)
@@ -194,6 +355,9 @@ pub fn handle_app_msg(
                         base_env: s.shell.base_env.clone(),
                     })
                 }
+                if s.cfg.provider == .CliMuse {
+                    dispatch_muse_quota_refresh(mut s, dispatch)
+                }
                 let lbl = cli_display_name(provider_label(s.cfg.provider))
                 let cli_ready = cli_is_installed_in_list(s.detected_clis, preset)
                 s.notice = if cli_ready {
@@ -267,6 +431,9 @@ pub fn handle_app_msg(
                     base_env: s.shell.base_env.clone(),
                 })
             }
+            if s.cfg.provider == .CliMuse {
+                dispatch_muse_quota_refresh(mut s, dispatch)
+            }
             .Redraw
         }
         .CloseModelPicker => {
@@ -288,6 +455,9 @@ pub fn handle_app_msg(
                         workspace: s.cfg.workspace.clone(),
                         base_env: s.shell.base_env.clone(),
                     })
+                }
+                if s.cfg.provider == .CliMuse {
+                    dispatch_muse_quota_refresh(mut s, dispatch)
                 }
                 let needs_key = !is_cli_provider(s.cfg.provider)
                     && !s.cfg.explicit_local

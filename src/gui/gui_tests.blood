@@ -197,6 +197,48 @@ test "gui spring animations smoothly glide sidebar, terminal drawer, and dot sha
     assert s.term_anim == 1.0
 }
 
+test "gui ambient animation clock stops on a settled transcript and resumes for the caret" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.shader_ready = true
+    s.fx = .Motion
+    s.boot_stage = 5u8
+    s.boot_fade = 0.0
+    s.focus_target = .Terminal
+    s.app.messages = [ChatMessage { id: 1, role: .User, content: "hi" }]
+    s.last_anim_ns = 1_000_000_000u64
+
+    // Settled chat, terminal focus, nothing streaming: no frame is owed and
+    // the shader clock must not advance (idle repaint loop regression).
+    let t = 1_000_000_000u64
+    for _ in 0..10 {
+        t += 16_666_667u64
+        assert !gui_step_animations(mut s, t)
+    }
+    assert s.anim_time_s == 0.0
+
+    // Composer focus breathes the caret, so the ambient clock resumes.
+    s.focus_target = .Composer
+    let advanced = false
+    for _ in 0..10 {
+        t += 16_666_667u64
+        if gui_step_animations(mut s, t) { advanced = true }
+    }
+    assert advanced
+    assert s.anim_time_s > 0.05
+
+    // Streaming also resumes it (status LED + horizon bar are live).
+    s.focus_target = .Terminal
+    s.app.streaming = true
+    let before = s.anim_time_s
+    for _ in 0..4 {
+        t += 16_666_667u64
+        let _ = gui_step_animations(mut s, t)
+    }
+    assert s.anim_time_s > before
+}
+
 test "gui startup boot loader renders, progresses across stages, and dissolves cleanly" {
     let s = GuiState.new(Config {})
     s.win_w = 1380.0
@@ -213,7 +255,21 @@ test "gui startup boot loader renders, progresses across stages, and dissolves c
     scene.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
-    assert scene.rect_of(ui.key("gui_stack").child("boot_splash")) is .Some(_)
+    let splash = ui.key("gui_stack").child("boot_splash")
+    assert scene.rect_of(splash) is .Some(_)
+    let stage_col = splash.child("boot_center").child("boot_stage_col")
+    assert scene.rect_of(stage_col.child("boot_medallion")) is .Some(_)
+    assert scene.rect_of(stage_col.child("boot_meta").child("boot_meta_l").child("boot_pips")) is .Some(_)
+    assert scene.rect_of(stage_col.child("boot_meta").child("boot_pct")) is .Some(_)
+
+    // Shader arrival fades smoothly from 0 -> 1 once shader_ready flips true
+    s.shader_ready = true
+    assert s.boot_shader_fade == 0.0
+    for _ in 0..15 {
+        t += 20_000_000u64
+        let _ = gui_step_animations(mut s, t)
+    }
+    assert s.boot_shader_fade == 1.0
 
     // Advance through stages to ready & let progress + dissolve finish
     s.boot_stage = 4u8
@@ -226,7 +282,7 @@ test "gui startup boot loader renders, progresses across stages, and dissolves c
 
     scene.invalidate()
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
-    assert scene.rect_of(ui.key("gui_stack").child("boot_splash")) is .None
+    assert scene.rect_of(splash) is .None
 }
 
 test "gui groups tool calls, expands per-item diffs, deduplicates model labels, and renders collapsible setup" {
@@ -261,4 +317,177 @@ test "gui groups tool calls, expands per-item diffs, deduplicates model labels, 
     // Clicking group header expands the vertical-rail child tree
     scene.input_with(mut s, .Activate { id: grp_hdr }, draw_gui, on_gui_msg)
     assert gui_tool_card_expanded(s, 1u64)
+}
+
+test "gui right-click context menus render and dispatch session, message, canvas, composer, and rename actions" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.now_unix_s = 1_700_000_000
+    s.app.active_session_id = 1
+    s.app.active_title = "First Chat"
+    s.app.sessions = [
+        SessionSummary { id: 1, title: "First Chat", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 100, completion_tokens: 50, updated_at: 1_700_000_000 },
+        SessionSummary { id: 2, title: "Second Chat", provider: "opencode", model: "default", prompt_tokens: 20, completion_tokens: 10, updated_at: 1_699_999_000 },
+    ]
+    s.app.messages = [
+        ChatMessage { id: 1, session_id: 1, role: .User, content: "Explain Blood effects" },
+        ChatMessage { id: 2, session_id: 1, role: .Assistant, thinking: "Organizing concise notes.", content: "Effects are algebraic handlers." },
+    ]
+
+    let scene = ui.Scene.open<GuiMsg>(16384u64, s.win_w, s.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    // 1. Session right-click context menu opens anchored & viewport-clamped
+    s.pointer_x = 120.0
+    s.pointer_y = 180.0
+    let _ = gui_apply_msg(mut s, .OpenSessionMenu { id: 2i64 })
+    assert s.context_menu is .Some(_)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let ctx_menu = ui.key("gui_stack").child("ctx_backdrop").child("ctx_menu")
+    assert scene.rect_of(ctx_menu.child("open")) is .Some(_)
+    assert scene.rect_of(ctx_menu.child("ren")) is .Some(_)
+    assert scene.rect_of(ctx_menu.child("dup")) is .Some(_)
+    assert scene.rect_of(ctx_menu.child("del")) is .Some(_)
+
+    // Clicking "Rename Chat..." opens rename modal and dismisses context menu
+    scene.input_with(mut s, .Activate { id: ctx_menu.child("ren") }, draw_gui, on_gui_msg)
+    assert s.context_menu is .None
+    assert s.rename_session_id == 2i64
+    assert s.rename_draft == "Second Chat"
+    assert gui_has_modal(s)
+
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    let save_btn = ui.key("gui_stack").child("modal_rename").child("card").child("btns").child("save")
+    assert scene.rect_of(save_btn) is .Some(_)
+    s.rename_draft = "Renamed Chat"
+    scene.input_with(mut s, .Activate { id: save_btn }, draw_gui, on_gui_msg)
+    assert s.rename_session_id == 0i64
+    assert !s.pending_app_msgs.is_empty()
+
+    // 2. Message right-click context menu: Quote & Reuse into composer + Copy full chat
+    s.pending_app_msgs = []
+    s.pointer_x = 520.0
+    s.pointer_y = 260.0
+    let _ = gui_apply_msg(mut s, .OpenMessageMenu { idx: 1u64 })
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    assert scene.rect_of(ctx_menu.child("cpy")) is .Some(_)
+    assert scene.rect_of(ctx_menu.child("cpyt")) is .Some(_)
+    assert scene.rect_of(ctx_menu.child("quote")) is .Some(_)
+    scene.input_with(mut s, .Activate { id: ctx_menu.child("quote") }, draw_gui, on_gui_msg)
+    assert s.context_menu is .None
+    assert s.app.editor.text.contains("> Effects are algebraic handlers.")
+
+    // Reuse user prompt replaces composer text
+    let _ = gui_apply_msg(mut s, .ReuseMessage { idx: 0u64 })
+    assert s.app.editor.text == "Explain Blood effects"
+
+    // 3. Chat canvas & Composer context menus mount cleanly
+    let _ = gui_apply_msg(mut s, .OpenChatMenu)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    assert scene.rect_of(ctx_menu.child("cpyall")) is .Some(_)
+    assert scene.rect_of(ctx_menu.child("fork")) is .Some(_)
+    let _ = gui_apply_msg(mut s, .OpenComposerMenu)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_gui)
+    assert scene.rect_of(ctx_menu.child("paste")) is .Some(_)
+    scene.input_with(mut s, .Activate { id: ctx_menu.child("paste") }, draw_gui, on_gui_msg)
+    assert s.pending_paste_composer
+    assert s.context_menu is .None
+}
+
+test "gui precision touchpad pinch zoom, modal scroll, horizontal swipe, and Win32 gestures" {
+    let s = GuiState.new(Config {})
+    s.win_w = 1380.0
+    s.win_h = 880.0
+    s.app.active_session_id = 1
+    s.app.sessions = [
+        SessionSummary { id: 1, title: "S1", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 0, completion_tokens: 0, updated_at: 200 },
+        SessionSummary { id: 2, title: "S2", provider: "anthropic", model: "claude-sonnet-4-6", prompt_tokens: 0, completion_tokens: 0, updated_at: 100 },
+    ]
+    s.app.workspace_files = ["a.blood", "b.blood", "c.blood", "d.blood"]
+
+    // 1. Precision touchpad pinch-to-zoom accumulates micro-deltas and clamps within 0.75..1.65
+    let pinch_micro = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 8u32 | ui.engine.WHEEL_PRECISE, a: 0i32, b: 192i32, t_ns: 0u64 } // 12pt
+    assert !gui_apply_pinch_scroll(mut s, pinch_micro, false) // below 24pt threshold
+    assert gui_apply_pinch_scroll(mut s, pinch_micro, false)  // crosses 24pt -> +5%
+    assert s.chat_zoom > 1.04 && s.chat_zoom < 1.06
+
+    // Keyboard Ctrl+0 resets zoom cleanly
+    let ctrl_0 = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 48i32, b: 0i32, t_ns: 0u64 }
+    assert gui_try_global_shortcut(mut s, ctrl_0)
+    assert s.chat_zoom == 1.0
+    assert gui_clamp_chat_zoom(0.1) == 0.80
+    assert gui_clamp_chat_zoom(9.0) == 1.45
+
+    // 2. Touchpad smooth scrolling inside File Picker modal advances selection
+    s.app.show_file_picker = true
+    let pad_down = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: ui.engine.WHEEL_PRECISE, a: 0i32, b: -384i32, t_ns: 0u64 } // -24pt (scroll down)
+    assert gui_apply_modal_scroll(mut s, pad_down)
+    assert s.app.file_selected == 1u64
+    assert gui_apply_modal_scroll(mut s, pad_down)
+    assert s.app.file_selected == 2u64
+    s.app.show_file_picker = false
+
+    // 3. Two-finger horizontal swipe collapses and re-opens sidebar with cooldown protection
+    assert s.app.show_sidebar
+    let swipe_left = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: ui.engine.WHEEL_PRECISE, a: -1200i32, b: 0i32, t_ns: 0u64 } // -75pt
+    assert gui_apply_hswipe_scroll(mut s, swipe_left, false, 1_000_000_000u64)
+    assert !s.app.show_sidebar
+    // Immediate bounce within 420ms cooldown is ignored
+    let swipe_right = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: ui.engine.WHEEL_PRECISE, a: 1200i32, b: 0i32, t_ns: 0u64 } // +75pt
+    assert !gui_apply_hswipe_scroll(mut s, swipe_right, false, 1_100_000_000u64)
+    assert !s.app.show_sidebar
+    // After cooldown expires, swipe right restores sidebar
+    assert gui_apply_hswipe_scroll(mut s, swipe_right, false, 1_600_000_000u64)
+    assert s.app.show_sidebar
+
+    // 4. Win32 laptop Back/Forward & GID_ZOOM gestures cycle sessions and zoom chat
+    s.pending_app_msgs = []
+    assert gui_handle_win_gesture(mut s, 1u32)
+    assert s.pending_app_msgs.len() == 1u64
+    assert gui_handle_win_gesture(mut s, 3u32)
+    assert s.chat_zoom > 1.04
+}
+
+test "session rename, duplicate, and delete by id persist cleanly in sqlite" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.SystemEnv, sql.sqlite.Memory } {
+        init_session_db()?
+        let app = AppState.new(Config {})
+        app.db_enabled = true
+        let s1 = create_session("Alpha", "anthropic", "claude-sonnet-4-6", 100)?
+        let _ = append_message(ChatMessage { session_id: s1, role: .User, content: "hello", created_at: 101 })?
+        let s2 = create_session("Beta", "anthropic", "claude-sonnet-4-6", 200)?
+        app.active_session_id = s2
+        app.active_title = "Beta"
+        app.sessions = list_sessions()?
+
+        // Rename non-active session s1
+        let _ = handle_app_msg(mut app, .RenameSession { id: s1, title: "Alpha Renamed" }, { move _ => () }, { _ => () }, { _ => () })
+        let found_ren = false
+        for it in app.sessions {
+            if it.id == s1 && it.title == "Alpha Renamed" { found_ren = true }
+        }
+        assert found_ren
+
+        // Duplicate session s1 copies its messages into a new active session
+        let _ = handle_app_msg(mut app, .DuplicateSession { id: s1 }, { move _ => () }, { _ => () }, { _ => () })
+        assert app.active_session_id != s1 && app.active_session_id != s2
+        assert app.active_title == "Copy of Alpha Renamed"
+        assert app.messages.len() == 1u64
+        assert app.messages[0].content == "hello"
+
+        // Delete non-active session s2 leaves active session intact
+        let dup_id = app.active_session_id
+        let _ = handle_app_msg(mut app, .DeleteSession { id: s2 }, { move _ => () }, { _ => () }, { _ => () })
+        assert app.active_session_id == dup_id
+        for it in app.sessions {
+            assert it.id != s2
+        }
+    }
 }

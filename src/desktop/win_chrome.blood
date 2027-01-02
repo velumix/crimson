@@ -11,6 +11,7 @@ pub extern service WinChrome {
     fn close_window() = "crimson_win_close"
     fn cleanup_tray() = "crimson_win_cleanup_tray"
     fn poll_tray_cmd() -> u32 = "crimson_win_poll_tray_cmd"
+    fn poll_gesture() -> u32 = "crimson_win_poll_gesture"
     fn attach_console(allow_conpty_alloc: u32) -> u32 = "crimson_win_attach_console"
     fn has_redirected_stdin() -> u32 = "crimson_win_has_redirected_stdin"
     fn logo_dim() -> u32 = "crimson_win_logo_dim"

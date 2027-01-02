@@ -118,6 +118,9 @@ pub struct AppState {
     pub opencode_models: Vec<ModelEntry> = []
     pub models_loading: bool = false
     pub models_request_id: u64 = 0
+    pub muse_quota: MuseQuota = MuseQuota {}
+    pub muse_quota_loading: bool = false
+    pub muse_quota_request_id: u64 = 0
     pub notice: str = ""
     pub db_enabled: bool = true
 }

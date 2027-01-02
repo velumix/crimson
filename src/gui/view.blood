@@ -23,67 +23,215 @@ priv fn draw_gui_horizon_bar(s: GuiState, mut v: ui.View<GuiMsg>, fallback_div: 
 priv fn draw_gui_boot_overlay(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColors) {
     let fade = if s.boot_fade < 0.0 { 0.0 } else if s.boot_fade > 1.0 { 1.0 } else { s.boot_fade }
     let prog = if s.boot_progress < 0.0 { 0.0 } else if s.boot_progress > 1.0 { 1.0 } else { s.boot_progress }
+    let sf = if s.boot_shader_fade < 0.0 { 0.0 } else if s.boot_shader_fade > 1.0 { 1.0 } else { s.boot_shader_fade }
+    let shader_live = s.shader_ready && s.fx != .Off && sf > 0.002
+
+    // Smooth cubic ease-out entrance choreography + serene floating levitation + exit bloom
+    let ent_raw = if s.fx != .Motion { 1.0f32 } else { std.num.min(1.0f32, s.boot_elapsed_s / 0.42) }
+    let ent_inv = 1.0f32 - ent_raw
+    let ent_ease = 1.0f32 - ent_inv * ent_inv * ent_inv
+    let exit_bloom = (1.0f32 - fade) * 5.0
+    let gem_sz = 74.0 + 14.0 * ent_ease + exit_bloom
+    let stage_sz: f32 = 216.0
+    let float_dy = if s.fx == .Motion { -std.f32.sin(s.anim_time_s * 2.3) * 2.4 } else { 0.0 }
+    let lift_dy = (1.0f32 - ent_ease) * 8.0 + float_dy
+    let pad_top = if lift_dy > 0.0 { lift_dy * 2.0 } else { 0.0 }
+    let pad_bot = if lift_dy < 0.0 { (-lift_dy) * 2.0 } else { 0.0 }
+
+    let (ca0, cb0, cc) = gui_pack_shader_params(s)
+    // Uniform slots for boot shaders: ca.b = boot_progress, cb.r = fade * shader_fade, cb.g = gemScale
+    let shader_alpha = fade * sf
+    let ca_boot = ui.Color { r: ca0.r, g: ca0.g, b: prog, a: ca0.a }
+    let cb_halo = ui.Color { r: shader_alpha, g: cb0.g, b: cb0.b, a: cb0.a }
+    let cb_glint = ui.Color { r: shader_alpha, g: gem_sz / stage_sz, b: cb0.b, a: cb0.a }
+
     let splash_st = v.style(ui.Style {
-        bg: .Some(c.bg.with_alpha(fade)),
+        bg: .Some(c.bg),
+        opacity: fade,
+    })
+    let wordmark_st = v.style(ui.Style {
+        color: .Some(c.text),
+        font: ui.Font.aligned(17.5, ui.FACE_BOLD, .Center),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(c.muted.with_alpha(0.78)),
+        font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center),
     })
     let lbl_st = v.style(ui.Style {
-        color: .Some(c.muted.with_alpha(fade * 0.85)),
-        font: ui.Font.aligned(11.2, ui.FACE_MONO, .Center),
+        color: .Some(c.text_soft),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let pct_st = v.style(ui.Style {
+        color: .Some(c.muted),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let gem_box_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: pad_top, right: 0.0, bottom: pad_bot, specified: true },
     })
 
-    v.col("boot_splash", ui.Box {
+    let bar_w: f32 = 244.0
+    let bar_h: f32 = 4.0
+    let pct = (prog * 100.0 + 0.5).to_u64()
+    let clamped_pct = if pct > 100u64 { 100u64 } else { pct }
+
+    v.stack("boot_splash", ui.Box {
         w: .Fill,
         h: .Fill,
-        justify: .Center,
-        align: .Center,
-        gap: 14.0,
         style: splash_st,
     }) { mut v =>
-        if s.shader_ready && s.fx != .Off {
-            let art_w: f32 = 290.0
-            let art_h: f32 = 126.0
-            let (ca0, cb0, cc) = gui_pack_shader_params(s)
-            // Uniform slots: ca.b = boot_progress, cb.r = boot_fade
-            let ca = ui.Color { r: ca0.r, g: ca0.g, b: prog, a: ca0.a }
-            let cb = ui.Color { r: fade, g: cb0.g, b: cb0.b, a: cb0.a }
-            v.canvas_static("boot_art", ui.Size { w: art_w, h: art_h }) { mut canvas =>
+        // Layer 0: Full-viewport refined studio radial lighting & unveiling architectural dot veil
+        if shader_live {
+            let bg_w = if s.win_w > 1.0 { s.win_w } else { 1380.0 }
+            let bg_h = if s.win_h > 1.0 { s.win_h } else { 880.0 }
+            v.canvas_static("boot_bg", ui.Size { w: bg_w, h: bg_h }) { mut canvas =>
                 canvas.tri(
                     ui.canvas.Pt.new(0.0, 0.0),
-                    ui.canvas.Pt.new(art_w, 0.0),
-                    ui.canvas.Pt.new(0.0, art_h),
-                    ca, cb, cc,
-                    SHADER_TAG_DOT_BOOT,
+                    ui.canvas.Pt.new(bg_w, 0.0),
+                    ui.canvas.Pt.new(0.0, bg_h),
+                    ca_boot, cb_halo, cc,
+                    SHADER_TAG_BOOT_BG,
                 )
-            }
-        } else {
-            // Instant first-frame fallback while D3D12 compiles HLSL (or headless FakeShell)
-            let fallback_title_st = v.style(ui.Style {
-                color: .Some(c.text.with_alpha(fade)),
-                font: ui.Font.aligned(16.0, ui.FACE_BOLD, .Center),
-            })
-            let track_st = v.style(ui.Style {
-                bg: .Some(c.border_soft.with_alpha(fade)),
-                radius: 2.0,
-                corners: .Capsule,
-                clip_children: true,
-            })
-            let fill_st = v.style(ui.Style {
-                bg: .Some(c.accent.with_alpha(fade)),
-                radius: 2.0,
-                corners: .Capsule,
-            })
-            if !s.logo_img.is_none() {
-                v.image("boot_logo", ui.Size { w: 42.0, h: 42.0 }, s.logo_img)
-            }
-            v.text("boot_brand", "CRIMSON", fallback_title_st)
-            let fill_w = std.num.max(8.0f32, 152.0 * prog)
-            v.row("boot_track", ui.Box { w: .Fixed { pt: 152.0 }, h: .Fixed { pt: 2.5 }, style: track_st }) { mut v =>
-                v.rect("boot_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
             }
         }
 
-        if !s.boot_label.is_empty() {
-            v.text("boot_lbl", s.boot_label, lbl_st)
+        // Layer 1: Centered Ruby Crystal Medallion, Editorial Lockup, Shimmer Rail & Milestone Pips
+        v.col("boot_center", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            justify: .Center,
+            align: .Center,
+            gap: 0.0,
+        }) { mut v =>
+            v.col("boot_stage_col", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                align: .Center,
+                gap: 0.0,
+            }) { mut v =>
+                // 1. Ruby Crystal Medallion Stage (216 x 216 pt) — zero layout jump between shader compile states
+                v.stack("boot_medallion", ui.Box {
+                    w: .Fixed { pt: stage_sz },
+                    h: .Fixed { pt: stage_sz },
+                }) { mut v =>
+                    // 1A: GPU Precision Optical Halo, Subsurface Ruby Aura, Progress Arc & Caustics
+                    if shader_live {
+                        v.canvas_static("boot_halo", ui.Size { w: stage_sz, h: stage_sz }) { mut canvas =>
+                            canvas.tri(
+                                ui.canvas.Pt.new(0.0, 0.0),
+                                ui.canvas.Pt.new(stage_sz, 0.0),
+                                ui.canvas.Pt.new(0.0, stage_sz),
+                                ca_boot, cb_halo, cc,
+                                SHADER_TAG_DOT_BOOT,
+                            )
+                        }
+                    }
+
+                    // 1B: The Real High-Res (128x128) Transparent Ruby Crystal Gem with smooth entrance & levitation
+                    v.col("boot_gem_wrap", ui.Box {
+                        w: .Fixed { pt: stage_sz },
+                        h: .Fixed { pt: stage_sz },
+                        justify: .Center,
+                        align: .Center,
+                        style: gem_box_st,
+                    }) { mut v =>
+                        if !s.logo_img.is_none() {
+                            v.image("boot_logo", ui.Size { w: gem_sz, h: gem_sz }, s.logo_img)
+                        }
+                    }
+
+                    // 1C: GPU Specular Prism Sweep & 4-Point Facet Micro-Glints strictly masked to the Ruby silhouette
+                    if shader_live {
+                        v.canvas_static("boot_glint", ui.Size { w: stage_sz, h: stage_sz }) { mut canvas =>
+                            canvas.tri(
+                                ui.canvas.Pt.new(0.0, 0.0),
+                                ui.canvas.Pt.new(stage_sz, 0.0),
+                                ui.canvas.Pt.new(0.0, stage_sz),
+                                ca_boot, cb_glint, cc,
+                                SHADER_TAG_BOOT_GLINT,
+                            )
+                        }
+                    }
+                }
+
+                // 2. Editorial Brand Wordmark Lockup
+                v.col("boot_brand_wrap", ui.Box {
+                    w: .Hug,
+                    h: .Hug,
+                    align: .Center,
+                    gap: 4.0,
+                    pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 22.0, specified: true },
+                }) { mut v =>
+                    v.text("boot_brand", "C R I M S O N", wordmark_st)
+                    v.text("boot_sub", "NATIVE GPU STUDIO  ·  v${CRIMSON_VERSION}", sub_st)
+                }
+
+                // 3. Precision GPU Shimmer Capsule Progress Rail (exact same 244 x 4 pt geometry in fallback)
+                if shader_live {
+                    v.canvas_static("boot_bar", ui.Size { w: bar_w, h: bar_h }) { mut canvas =>
+                        canvas.tri(
+                            ui.canvas.Pt.new(0.0, 0.0),
+                            ui.canvas.Pt.new(bar_w, 0.0),
+                            ui.canvas.Pt.new(0.0, bar_h),
+                            ca_boot, cb_halo, cc,
+                            SHADER_TAG_BOOT_BAR,
+                        )
+                    }
+                } else {
+                    let track_st = v.style(ui.Style {
+                        bg: .Some(c.border_soft),
+                        radius: 2.0,
+                        corners: .Capsule,
+                        clip_children: true,
+                    })
+                    let fill_st = v.style(ui.Style {
+                        bg: .Some(c.accent),
+                        radius: 2.0,
+                        corners: .Capsule,
+                    })
+                    let fill_w = std.num.max(8.0f32, bar_w * prog)
+                    v.row("boot_track", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: bar_h }, style: track_st }) { mut v =>
+                        v.rect("boot_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+                    }
+                }
+
+                // 4. Milestone Stage Pips + Live Status Label & Tabular Percentage
+                let pip_done_st = v.style(ui.Style {
+                    bg: .Some(c.accent),
+                    corners: .Capsule,
+                })
+                let pip_act_st = v.style(ui.Style {
+                    bg: .Some(c.accent_hi),
+                    corners: .Capsule,
+                })
+                let pip_pend_st = v.style(ui.Style {
+                    bg: .Some(c.border_soft),
+                    corners: .Capsule,
+                })
+                v.row("boot_meta", ui.Box {
+                    w: .Fixed { pt: bar_w },
+                    h: .Hug,
+                    justify: .SpaceBetween,
+                    align: .Center,
+                    gap: 8.0,
+                    pad: ui.Insets { left: 0.0, top: 11.0, right: 0.0, bottom: 0.0, specified: true },
+                }) { mut v =>
+                    v.row("boot_meta_l", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                        v.row("boot_pips", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            for si in 0u8..4u8 {
+                                let is_done = s.boot_stage > si
+                                let is_act = s.boot_stage == si
+                                let pw: f32 = if is_act { 12.0 } else { 5.0 }
+                                let pst = if is_done { pip_done_st } else if is_act { pip_act_st } else { pip_pend_st }
+                                v.rect("p_${si}", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: 4.5 }, style: pst })
+                            }
+                        }
+                        if !s.boot_label.is_empty() {
+                            v.text("boot_lbl", s.boot_label, lbl_st)
+                        }
+                    }
+                    v.text("boot_pct", "${clamped_pct}%", pct_st)
+                }
+            }
         }
     }
 }
@@ -376,12 +524,12 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
                 style: status_bar_st,
             }) { mut v =>
                 v.row("sb_left", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    if s.app.streaming && s.shader_ready && s.fx != .Off {
-                        draw_gui_dot_status(s, mut v, "sb_led", 24.0, 12.0, 0.92, c)
+                    if s.app.streaming {
+                        draw_gui_dot_status(s, mut v, "sb_led", 18.0, 18.0, 0.92, c)
                         v.text("st_act", s.app.status_activity, status_muted_st)
                     } else {
                         v.rect("st_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: idle_dot_st })
-                        v.text("st_act", if s.app.streaming { s.app.status_activity } else { "ready" }, status_muted_st)
+                        v.text("st_act", "ready", status_muted_st)
                     }
                     v.text("st_sep", "·", status_muted_st)
                     let cost_s = if s.app.session_cost_micro_usd > 0u64 {
@@ -390,8 +538,22 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
                         ""
                     }
                     v.text("st_msgs", "${s.app.messages.len()} msgs · ${format_tokens(s.app.session_tokens)}${cost_s}", status_muted_st)
+                    if s.app.cfg.provider == .CliMuse {
+                        let quota_s = muse_quota_status(s.app.muse_quota)
+                        if !quota_s.is_empty() {
+                            v.text("st_sep2", "·", status_muted_st)
+                            v.text("st_quota", quota_s, status_muted_st)
+                        } else if s.app.muse_quota_loading {
+                            v.text("st_sep2", "·", status_muted_st)
+                            v.text("st_quota", "Muse quota …", status_muted_st)
+                        }
+                    }
                 }
                 v.row("sb_right", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    if s.chat_zoom < 0.99 || s.chat_zoom > 1.01 {
+                        let zpct = (s.chat_zoom * 100.0 + 0.5).to_u64()
+                        v.button_styled("sb_zoom", "Zoom: ${zpct}%", status_btn_st, .ResetChatZoom)
+                    }
                     v.button_styled("sb_think", if s.app.cfg.show_thinking { "Think: ON" } else { "Think: OFF" }, status_btn_st, .ToggleThinking)
                     v.button_styled("sb_tools", if s.app.cfg.expand_tools { "Diffs: Full" } else { "Diffs: Compact" }, status_btn_st, .ToggleExpandTools)
                     if s.shader_ready {
@@ -411,6 +573,11 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
             draw_gui_modals(s, mut v, c)
         }
 
+        // 5B. Anchored Right-Click Context Menu Overlay
+        if s.context_menu is .Some(_) {
+            draw_gui_context_menu(s, mut v, c)
+        }
+
         // 6. Subtle Startup Dot-Matrix Boot Loader (dissolves smoothly into ready workspace)
         if s.boot_fade > 0.004 {
             draw_gui_boot_overlay(s, mut v, c)
@@ -418,11 +585,14 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
     }
 }
 
-/// Pure UI message reducer for Crimson's native GPU GUI.
-/// Side-effecting backend/DB/PTY/clipboard actions are enqueued onto `s.pending_*` and executed
-/// immediately after `route_event_with` in `run_crimson_gui`, keeping `on_gui_msg` 100% pure
-/// and deterministically testable with `ui.FakeShell`.
-pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+/// Pure UI state reducer for Crimson's native GPU GUI (`on_gui_msg` wraps this with `ui.Cmds`).
+/// Returns an optional `ui.Id` to focus after applying the message.
+pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
+    let focus_id: Option<ui.Id> = .None
+    // Any non-open action cleanly dismisses an active right-click context menu
+    if !(msg is .OpenSessionMenu { .. } | .OpenMessageMenu { .. } | .OpenChatMenu | .OpenComposerMenu) {
+        s.context_menu = .None
+    }
     match msg {
         .WinMinimize => { s.pending_win_action = 1u8 }
         .WinToggleMaximize => { s.pending_win_action = 2u8 }
@@ -478,12 +648,173 @@ pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
             s.pending_app_msgs.push(.SelectSession { id })
             s.focus_target = .Composer
         }
+        .CycleSession { delta } => {
+            let n = s.app.sessions.len()
+            if n >= 2u64 {
+                let cur_i: u64 = 0u64
+                for i in 0..n {
+                    if s.app.sessions[i].id == s.app.active_session_id {
+                        cur_i = i
+                        break
+                    }
+                }
+                let next_i = if delta > 0i64 {
+                    (cur_i + 1u64) % n
+                } else if cur_i == 0u64 {
+                    n - 1u64
+                } else {
+                    cur_i - 1u64
+                }
+                let target_id = s.app.sessions[next_i].id
+                s.toggled_tool_cards = []
+                s.toggled_tool_items = []
+                s.toggled_think_cards = []
+                s.toggled_sys_cards = []
+                s.need_scroll_bottom = true
+                s.accent_flash = 0.35
+                s.pending_app_msgs.push(.SelectSession { id: target_id })
+            }
+        }
         .DeleteActiveSession => {
             s.toggled_tool_cards = []
             s.toggled_tool_items = []
             s.toggled_think_cards = []
             s.toggled_sys_cards = []
             s.pending_app_msgs.push(.DeleteActiveSession)
+        }
+        .DeleteSession { id } => {
+            if id == s.app.active_session_id {
+                s.toggled_tool_cards = []
+                s.toggled_tool_items = []
+                s.toggled_think_cards = []
+                s.toggled_sys_cards = []
+            }
+            s.pending_app_msgs.push(.DeleteSession { id })
+        }
+        .DuplicateSession { id } => {
+            s.toggled_tool_cards = []
+            s.toggled_tool_items = []
+            s.toggled_think_cards = []
+            s.toggled_sys_cards = []
+            s.need_scroll_bottom = true
+            s.accent_flash = 0.35
+            s.pending_app_msgs.push(.DuplicateSession { id })
+        }
+        .ExportSessionById { id } => {
+            s.pending_app_msgs.push(.ExportSessionById { id })
+        }
+        .ForkActiveSession => {
+            s.toggled_tool_cards = []
+            s.toggled_tool_items = []
+            s.toggled_think_cards = []
+            s.toggled_sys_cards = []
+            s.need_scroll_bottom = true
+            s.pending_app_msgs.push(.ForkSession { entry_id: 0 })
+        }
+        .StartRenameSession { id } => {
+            let cur_title = s.app.active_title.clone()
+            for item in s.app.sessions {
+                if item.id == id {
+                    cur_title = item.title.clone()
+                    break
+                }
+            }
+            s.rename_session_id = id
+            s.rename_draft = cur_title
+            focus_id = .Some(ui.key("gui_stack").child("modal_rename").child("card").child("rename_input"))
+        }
+        .SetRenameDraft { title } => {
+            s.rename_draft = title
+        }
+        .ConfirmRenameSession => {
+            let rid = s.rename_session_id
+            let draft = s.rename_draft.trim()
+            s.rename_session_id = 0i64
+            s.rename_draft = ""
+            if rid > 0i64 && !draft.is_empty() {
+                s.pending_app_msgs.push(.RenameSession { id: rid, title: draft })
+            }
+            s.focus_target = .Composer
+        }
+        .CancelRenameSession => {
+            s.rename_session_id = 0i64
+            s.rename_draft = ""
+            s.focus_target = .Composer
+        }
+        .OpenSessionMenu { id } => {
+            s.context_menu = .Some(GuiContextMenu {
+                kind: .Session { id },
+                x: s.pointer_x,
+                y: s.pointer_y,
+            })
+        }
+        .OpenMessageMenu { idx } => {
+            s.context_menu = .Some(GuiContextMenu {
+                kind: .Message { idx },
+                x: s.pointer_x,
+                y: s.pointer_y,
+            })
+        }
+        .OpenChatMenu => {
+            s.context_menu = .Some(GuiContextMenu {
+                kind: .ChatCanvas,
+                x: s.pointer_x,
+                y: s.pointer_y,
+            })
+        }
+        .OpenComposerMenu => {
+            s.context_menu = .Some(GuiContextMenu {
+                kind: .Composer,
+                x: s.pointer_x,
+                y: s.pointer_y,
+            })
+        }
+        .CloseContextMenu => {
+            s.context_menu = .None
+        }
+        .CopyChatMarkdown => {
+            let md = export_session_markdown(s.app.active_title, s.app.messages)
+            s.pending_copy = .Some(md)
+            s.app.notice = "Copied full chat as Markdown"
+        }
+        .QuoteMessage { idx } => {
+            if idx < s.app.messages.len() {
+                let raw = s.app.messages[idx].content.trim()
+                let snippet = gui_clip_str(raw.replace("\r", "").replace("\n", "\n> "), 420u64)
+                if !snippet.is_empty() {
+                    if !s.app.editor.text.is_empty() {
+                        s.app.editor.insert_newline()
+                    }
+                    s.app.editor.insert_text("> ${snippet}\n\n")
+                    s.focus_target = .Composer
+                    s.app.notice = "Quoted message in composer"
+                }
+            }
+        }
+        .ReuseMessage { idx } => {
+            if idx < s.app.messages.len() {
+                let raw = s.app.messages[idx].content.clone()
+                s.app.editor.clear()
+                s.app.editor.insert_text(raw)
+                s.focus_target = .Composer
+                s.app.notice = "Loaded prompt into composer"
+            }
+        }
+        .PasteComposer => {
+            s.pending_paste_composer = true
+            s.focus_target = .Composer
+        }
+        .ZoomChat { delta } => {
+            let next_z = gui_clamp_chat_zoom(s.chat_zoom + delta)
+            if next_z != s.chat_zoom {
+                s.chat_zoom = next_z
+                let pct = (next_z * 100.0 + 0.5).to_u64()
+                s.app.notice = "Chat zoom: ${pct}%"
+            }
+        }
+        .ResetChatZoom => {
+            s.chat_zoom = 1.0
+            s.app.notice = "Chat zoom reset to 100%"
         }
         .ToggleMode => { s.pending_app_msgs.push(.ToggleMode) }
         .ToggleApproval => { s.pending_app_msgs.push(.ToggleApproval) }
@@ -516,7 +847,7 @@ pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
         .OpenModelPicker => {
             s.app.show_onboarding = false
             s.pending_app_msgs.push(.OpenModelPicker)
-            cmds.focus(ui.key("gui_stack").child("modal_models").child("card").child("model_filter"))
+            focus_id = .Some(ui.key("gui_stack").child("modal_models").child("card").child("model_filter"))
         }
         .CloseModelPicker => {
             s.app.show_model_picker = false
@@ -556,7 +887,7 @@ pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
         .OpenPalette => {
             s.app.show_onboarding = false
             s.pending_app_msgs.push(.OpenPalette)
-            cmds.focus(ui.key("gui_stack").child("modal_palette").child("card").child("palette_filter"))
+            focus_id = .Some(ui.key("gui_stack").child("modal_palette").child("card").child("palette_filter"))
         }
         .ClosePalette => {
             s.app.show_palette = false
@@ -597,7 +928,7 @@ pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
 
         .OpenFilePicker => {
             s.pending_app_msgs.push(.OpenFilePicker)
-            cmds.focus(ui.key("gui_stack").child("modal_files").child("card").child("file_filter"))
+            focus_id = .Some(ui.key("gui_stack").child("modal_files").child("card").child("file_filter"))
         }
         .CloseFilePicker => {
             s.app.show_file_picker = false
@@ -670,6 +1001,14 @@ pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
             s.pending_copy = .Some(text)
             s.app.notice = label
         }
+        .CopyMessageAt { idx, label } => {
+            // Index-based copy: buttons must not carry (and re-clone) the
+            // full message text on every repainted frame.
+            if idx < s.app.messages.len() {
+                s.pending_copy = .Some(s.app.messages[idx].content.clone())
+                s.app.notice = label
+            }
+        }
         .UseStarterPrompt { prompt } => {
             s.app.editor.clear()
             s.app.editor.insert_text(prompt)
@@ -740,6 +1079,14 @@ pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>)
         }
         .ZoomTermIn => { s.pending_term_zoom = 1.0 }
         .ZoomTermOut => { s.pending_term_zoom = -1.0 }
+    }
+    focus_id
+}
+
+/// Pure UI message reducer for Crimson's native GPU GUI (`pkg/ui` callback).
+pub fn on_gui_msg(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    if gui_apply_msg(mut s, move msg) is .Some(fid) {
+        cmds.focus(fid)
     }
     move cmds
 }
