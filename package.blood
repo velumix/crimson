@@ -40,9 +40,16 @@ Package {
         Dep { name: "md", source: .Blood }
         Dep { name: "regex", source: .Blood }
         Dep { name: "syntax", source: .Blood }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
         Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]

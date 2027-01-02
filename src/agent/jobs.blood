@@ -13,7 +13,6 @@ priv fn run_oauth_job(
     std.sys.Clock,
     std.sys.Process,
     std.sys.Fs,
-    std.tasks.Tasks,
     http.Client,
     terminal.TermWakeSys,
 } {
@@ -274,15 +273,18 @@ pub fn agent_worker_loop(
                 }
             }
             .RefreshModels { request_id, workspace, base_env } => {
-                // Enumerate every installed CLI catalog (Antigravity `agy models`,
-                // OpenCode `opencode models`, Muse `muse exec --list-models`)
-                // plus live HTTP /models for local servers and any keyed cloud
-                // provider; each source fails soft to [].
+                // Enumerate every installed CLI catalog in parallel (Antigravity `agy models`,
+                // OpenCode `opencode models`, Muse `muse exec --list-models`) and publish
+                // them immediately so the picker populates right away, then append live HTTP
+                // /models for local servers (350ms parallel probes) and keyed cloud providers.
                 let entries = discover_cli_models(workspace, base_env)
+                if !entries.is_empty() {
+                    emit_msg(tx_ch, waker, .ModelsLoaded { request_id, entries: entries.clone(), done: false })
+                }
                 for m in discover_http_models(base_env) {
                     entries.push(m.clone())
                 }
-                emit_msg(tx_ch, waker, .ModelsLoaded { request_id, entries })
+                emit_msg(tx_ch, waker, .ModelsLoaded { request_id, entries, done: true })
             }
             .RefreshMuseQuota { request_id, workspace, base_env } => {
                 // `muse usage --json` costs no model turn; fails soft to an

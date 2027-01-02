@@ -271,12 +271,20 @@ priv fn serve_codemode_bridge(
                 let jb = std.bytes.Bytes.new()
                 jb.push_str(body)
                 let cur = std.json.Cursor.new(jb.view_of())
-                let tool = cur.str_or("tool", "") ?? ""
+                let raw_tool = cur.str_or("tool", "") ?? ""
                 let args_json = cur.str_or("args_json", "{}") ?? "{}"
+                let tool = codemode_resolve_tool_name(raw_tool) ?? raw_tool.clone()
 
-                let res = if tool == "mcp" {
+                let res = if tool == "mcp_call" {
                     let srv = cur.str_or("server", "") ?? ""
                     let mtool = cur.str_or("mcp_tool", "") ?? ""
+                    if srv.is_empty() && mtool.is_empty() {
+                        let ab = std.bytes.Bytes.new()
+                        ab.push_str(args_json)
+                        let ac = std.json.Cursor.new(ab.view_of())
+                        srv = ac.str_or("server", "") ?? ""
+                        mtool = ac.str_or("tool", "") ?? ""
+                    }
                     call_trace.push("mcp:$srv.$mtool")
                     let scoped = !mcp_actions.is_empty() && std.text.ascii_lower_str(srv.trim()) == std.text.ascii_lower_str(mcp_actions.trim())
                     let read_only = if scoped { requested_mode == .Plan } else { mode == .Plan }
@@ -323,89 +331,80 @@ priv fn serve_codemode_bridge(
                     let sq = ac.str_or("query", "") ?? ""
                     let slim = ac.u64_or("limit", 10u64) ?? 10u64
                     call_trace.push("search_tools")
-                    let all_docs: Vec<ToolSearchDoc> = [
-                        ToolSearchDoc { name: "fs_list", text: "list directory files tree workspace", namespace_text: "builtin fs" },
-                        ToolSearchDoc { name: "fs_glob", text: "find glob wildcard pattern files", namespace_text: "builtin fs" },
-                        ToolSearchDoc { name: "fs_read", text: "read file source code lines", namespace_text: "builtin fs" },
-                        ToolSearchDoc { name: "fs_search", text: "grep regex search code text files", namespace_text: "builtin fs" },
-                        ToolSearchDoc { name: "fs_write", text: "write create overwrite file", namespace_text: "builtin fs" },
-                        ToolSearchDoc { name: "fs_edit", text: "edit replace patch diff file", namespace_text: "builtin fs" },
-                        ToolSearchDoc { name: "fs_delete", text: "delete remove file", namespace_text: "builtin fs" },
-                        ToolSearchDoc { name: "shell", text: "run command crsh terminal build test", namespace_text: "builtin shell" },
-                        ToolSearchDoc { name: "git_status", text: "git branch status diff commit", namespace_text: "builtin git" },
-                        ToolSearchDoc { name: "web_fetch", text: "http url web fetch docs", namespace_text: "builtin web" },
-                        ToolSearchDoc { name: "cli_list", text: "list installed ai cli opencode antigravity agy muse chatgpt codex", namespace_text: "builtin cli" },
-                        ToolSearchDoc { name: "cli_run", text: "delegate run prompt ai cli opencode antigravity agy muse chatgpt codex", namespace_text: "builtin cli" },
-                        ToolSearchDoc { name: "task_list", text: "durable task graph list status pending ready", namespace_text: "builtin durable" },
-                        ToolSearchDoc { name: "task_create", text: "create durable task dependency dag", namespace_text: "builtin durable" },
-                        ToolSearchDoc { name: "task_update", text: "update durable task status done failed", namespace_text: "builtin durable" },
-                    ]
-                    for mt in cached_tools {
-                        let fn_name = "mcp_${sanitize_snake_ident(mt.server)}_${sanitize_snake_ident(mt.name)}"
-                        all_docs.push(ToolSearchDoc { name: fn_name, text: mt.description.clone(), namespace_text: mt.server.clone() })
+                    let all_docs = codemode_build_search_docs(cached_tools)
+                    let ranked = if sq.trim().is_empty() {
+                        let lim_n = if slim < all_docs.len() { slim } else { all_docs.len() }
+                        [i for i in 0u64..lim_n]
+                    } else {
+                        rank_codemode_tools(sq, all_docs, slim)
                     }
-                    let ranked = rank_codemode_tools(sq, all_docs, slim)
                     let sb = std.bytes.Bytes.new()
                     sb.push_str("BM25 ranked tools for '$sq' (${ranked.len()} matches):\n")
                     for ri in ranked {
-                        sb.push_str("  - ${all_docs[ri].name} (${all_docs[ri].namespace_text}): ${all_docs[ri].text}\n")
+                        let d = all_docs[ri]
+                        if codemode_builtin_signature(d.name) is .Some(sig) {
+                            sb.push_str("  - ${d.name} (${d.namespace_text}): ${sig}\n")
+                        } else {
+                            sb.push_str("  - ${d.name} (${d.namespace_text}): ${d.text}\n")
+                        }
                     }
                     ToolOutput { ok: true, summary: "search_tools('$sq') -> ${ranked.len()} hits", body: sb.to_str() ?? "" }
                 } else if tool == "task_list" || tool == "task_create" || tool == "task_update" {
                     call_trace.push(tool.clone())
-                    let flavor = std.path.host_flavor()
-                    let db_p = if workspace == "." || workspace.is_empty() {
-                        ".crimson/sessions.db"
-                    } else {
-                        std.path.join_in(flavor, workspace, ".crimson/sessions.db")
-                    }
+                    let db_p = durable_tasks_db_path(workspace)
                     let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
                     try {
-                        provide { sql.sqlite.Open(db_p, sql.sqlite.OpenOptions {}) } {
-                            init_durable_db()?
-                            if tool == "task_list" {
-                                let tasks = durable_list_tasks() ?? []
-                                ToolOutput { ok: true, summary: "task_list -> ${tasks.len()} tasks", body: format_durable_tasks(tasks) }
-                            } else if tool == "task_create" {
-                                if mode == .Plan {
-                                    ToolOutput { ok: false, summary: "task_create blocked in PLAN", body: "Blocked in read-only PLAN mode." }
-                                } else {
-                                    let ab = std.bytes.Bytes.new()
-                                    ab.push_str(args_json)
-                                    let ac = std.json.Cursor.new(ab.view_of())
-                                    let tid = durable_create_task(NewDurableTask {
-                                        title: ac.str_or("title", "Untitled task") ?? "Untitled task",
-                                        prompt: ac.str_or("prompt", "") ?? "",
-                                        depends_on: ac.str_or("depends_on", "") ?? "",
-                                        assigned_cli: ac.str_or("assigned_cli", "") ?? "",
-                                    }, now_s)?
-                                    ToolOutput { ok: true, summary: "task_create #$tid", body: "Created durable task #$tid." }
-                                }
+                        if tool == "task_list" {
+                            let tasks = durable_list_tasks_at(db_p)?
+                            ToolOutput { ok: true, summary: "task_list -> ${tasks.len()} tasks", body: format_durable_tasks(tasks) }
+                        } else if tool == "task_create" {
+                            if mode == .Plan {
+                                ToolOutput { ok: false, summary: "task_create blocked in PLAN", body: "Blocked in read-only PLAN mode." }
                             } else {
-                                if mode == .Plan {
-                                    ToolOutput { ok: false, summary: "task_update blocked in PLAN", body: "Blocked in read-only PLAN mode." }
-                                } else {
-                                    let ab = std.bytes.Bytes.new()
-                                    ab.push_str(args_json)
-                                    let ac = std.json.Cursor.new(ab.view_of())
-                                    let tid = (ac.u64_or("task_id", 0u64) ?? 0u64).to_i64()
-                                    let st = ac.str_or("status", "done") ?? "done"
-                                    let sm = ac.str_or("summary", "") ?? ""
-                                    durable_update_task_status(tid, st, sm, false, now_s)?
-                                    ToolOutput { ok: true, summary: "task_update #$tid -> $st", body: "Updated task #$tid to $st." }
-                                }
+                                let ab = std.bytes.Bytes.new()
+                                ab.push_str(args_json)
+                                let ac = std.json.Cursor.new(ab.view_of())
+                                let tid = durable_create_task_at(db_p, NewDurableTask {
+                                    title: ac.str_or("title", "Untitled task") ?? "Untitled task",
+                                    prompt: ac.str_or("prompt", "") ?? "",
+                                    depends_on: ac.str_or("depends_on", "") ?? "",
+                                    assigned_cli: ac.str_or("assigned_cli", "") ?? "",
+                                }, now_s)?
+                                ToolOutput { ok: true, summary: "task_create #$tid", body: "Created durable task #$tid." }
+                            }
+                        } else {
+                            if mode == .Plan {
+                                ToolOutput { ok: false, summary: "task_update blocked in PLAN", body: "Blocked in read-only PLAN mode." }
+                            } else {
+                                let ab = std.bytes.Bytes.new()
+                                ab.push_str(args_json)
+                                let ac = std.json.Cursor.new(ab.view_of())
+                                let tid = (ac.u64_or("task_id", 0u64) ?? 0u64).to_i64()
+                                let st = ac.str_or("status", "done") ?? "done"
+                                let sm = ac.str_or("summary", "") ?? ""
+                                durable_update_task_status_at(db_p, tid, st, sm, false, now_s)?
+                                ToolOutput { ok: true, summary: "task_update #$tid -> $st", body: "Updated task #$tid to $st." }
                             }
                         }
                     } catch {
                         err => ToolOutput { ok: false, summary: "$tool error", body: "Durable DB error: $err" }
                     }
-                } else {
+                } else if codemode_legacy_exec_name(tool) is .Some(exec_name) {
                     call_trace.push(tool.clone())
-                    execute_tool_with_shell(workspace, mode, use_host_shell, mut shell, ToolCall {
+                    let out = execute_tool_with_shell(workspace, mode, use_host_shell, mut shell, ToolCall {
                         id: "cm",
-                        name: tool,
+                        name: exec_name.clone(),
                         args_json,
                     })
+                    out.summary = codemode_rebrand_summary(tool, exec_name, out.summary)
+                    out
+                } else {
+                    call_trace.push(raw_tool.clone())
+                    ToolOutput {
+                        ok: false,
+                        summary: "unknown tool '$raw_tool'",
+                        body: "Unknown Code Mode tool '$raw_tool'. Call search_tools(\"\") or <sdk_docs/> to list callable SDK functions.",
+                    }
                 }
                 let _ = send_bridge_json_response(conn, "200 OK", encode_tool_output_json(res))
             }

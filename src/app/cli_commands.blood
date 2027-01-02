@@ -7,7 +7,6 @@ priv fn run_cli_auth_login(
     client_secret: str,
 ) -> u8 needs {
     std.sys.Host,
-    std.tasks.Tasks,
     http.Client,
 } {
     let ocfg = match resolve_oauth_provider(OAuthLookup {
@@ -489,7 +488,7 @@ priv fn run_cli_tools(mut cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Hos
 }
 
 priv fn run_cli_task(cfg: Config, raw_args: Vec<str>) -> u8 needs { std.sys.Host } {
-    let db_path = cfg.db_path.clone()
+    let db_path = durable_tasks_db_path(cfg.workspace)
     let args: Vec<str> = []
     let k: u64 = 0
     while k < raw_args.len() {
@@ -503,67 +502,63 @@ priv fn run_cli_task(cfg: Config, raw_args: Vec<str>) -> u8 needs { std.sys.Host
     }
     let now_s = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
     try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
-            init_session_db()?
-            init_durable_db()?
-            let sub = if args.is_empty() { "list" } else { std.text.ascii_lower_str(args[0]) }
-            if sub == "list" {
-                let tasks = durable_list_tasks()?
-                print_out(format_durable_tasks(tasks))
-                return 0u8
-            }
-            if sub == "ready" {
-                let ready = durable_ready_tasks(durable_list_tasks()?)
-                print_out(format_durable_tasks(ready))
-                return 0u8
-            }
-            if sub == "add" {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: crimson task add \"<title>\" [--after IDs] [--cli NAME] [--prompt \"...\"]")
-                    return 1u8
-                }
-                let title = args[1].clone()
-                let deps = ""
-                let cli = ""
-                let prompt = ""
-                let i: u64 = 2
-                while i < args.len() {
-                    if (args[i] == "--after" || args[i] == "--depends") && i + 1 < args.len() {
-                        i += 1
-                        deps = args[i].clone()
-                    } else if args[i] == "--cli" && i + 1 < args.len() {
-                        i += 1
-                        cli = args[i].clone()
-                    } else if args[i] == "--prompt" && i + 1 < args.len() {
-                        i += 1
-                        prompt = args[i].clone()
-                    }
-                    i += 1
-                }
-                let tid = durable_create_task(NewDurableTask {
-                    title: title.clone(),
-                    prompt,
-                    depends_on: deps,
-                    assigned_cli: cli,
-                }, now_s)?
-                print_out("Created durable task #$tid: $title\n")
-                return 0u8
-            }
-            if sub == "done" || sub == "fail" || sub == "block" {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: crimson task $sub <id> [summary]")
-                    return 1u8
-                }
-                let tid = (parse_u64_digits(args[1].replace("#", "")) ?? 0u64).to_i64()
-                let note = if args.len() >= 3 { args[2].clone() } else { "" }
-                let st = if sub == "fail" { "failed" } else if sub == "block" { "blocked" } else { "done" }
-                durable_update_task_status(tid, st, note, false, now_s)?
-                print_out("Updated durable task #$tid -> $st\n")
-                return 0u8
-            }
-            print_out("Usage:\n  crimson task list\n  crimson task ready\n  crimson task add \"<title>\" [--after 1,2] [--cli opencode|antigravity|muse|chatgpt]\n  crimson task done|fail|block <id> [summary]\n")
-            0u8
+        let sub = if args.is_empty() { "list" } else { std.text.ascii_lower_str(args[0]) }
+        if sub == "list" {
+            let tasks = durable_list_tasks_at(db_path)?
+            print_out(format_durable_tasks(tasks))
+            return 0u8
         }
+        if sub == "ready" {
+            let ready = durable_ready_tasks(durable_list_tasks_at(db_path)?)
+            print_out(format_durable_tasks(ready))
+            return 0u8
+        }
+        if sub == "add" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("Usage: crimson task add \"<title>\" [--after IDs] [--cli NAME] [--prompt \"...\"]")
+                return 1u8
+            }
+            let title = args[1].clone()
+            let deps = ""
+            let cli = ""
+            let prompt = ""
+            let i: u64 = 2
+            while i < args.len() {
+                if (args[i] == "--after" || args[i] == "--depends") && i + 1 < args.len() {
+                    i += 1
+                    deps = args[i].clone()
+                } else if args[i] == "--cli" && i + 1 < args.len() {
+                    i += 1
+                    cli = args[i].clone()
+                } else if args[i] == "--prompt" && i + 1 < args.len() {
+                    i += 1
+                    prompt = args[i].clone()
+                }
+                i += 1
+            }
+            let tid = durable_create_task_at(db_path, NewDurableTask {
+                title: title.clone(),
+                prompt,
+                depends_on: deps,
+                assigned_cli: cli,
+            }, now_s)?
+            print_out("Created durable task #$tid: $title\n")
+            return 0u8
+        }
+        if sub == "done" || sub == "fail" || sub == "block" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("Usage: crimson task $sub <id> [summary]")
+                return 1u8
+            }
+            let tid = (parse_u64_digits(args[1].replace("#", "")) ?? 0u64).to_i64()
+            let note = if args.len() >= 3 { args[2].clone() } else { "" }
+            let st = if sub == "fail" { "failed" } else if sub == "block" { "blocked" } else { "done" }
+            durable_update_task_status_at(db_path, tid, st, note, false, now_s)?
+            print_out("Updated durable task #$tid -> $st\n")
+            return 0u8
+        }
+        print_out("Usage:\n  crimson task list\n  crimson task ready\n  crimson task add \"<title>\" [--after 1,2] [--cli opencode|antigravity|muse|chatgpt]\n  crimson task done|fail|block <id> [summary]\n")
+        0u8
     } catch {
         err => {
             std.sys.Stdio.eprintln("crimson task error: $err")

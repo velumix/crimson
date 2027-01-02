@@ -123,6 +123,8 @@ pub struct AppState {
     pub muse_quota_request_id: u64 = 0
     pub notice: str = ""
     pub db_enabled: bool = true
+    /// True when running against host file SQLite (GUI/TUI); false in in-memory unit tests.
+    pub tasks_use_file_db: bool = false
 }
 
 pub fn AppState.new(cfg: Config) -> AppState {
@@ -166,7 +168,7 @@ priv fn format_tokens(n: u64) -> str {
 }
 
 /// Loads sessions from SQLite or initializes the first session (with branching tree & durable tables).
-pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Clock } {
+pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !s.db_enabled { return }
     try {
         init_session_db()?
@@ -178,7 +180,11 @@ pub fn init_app_sessions(mut s: AppState) needs { sql.Db, std.sys.Clock } {
         }
     }
     let now_s = now_unix_s()
-    let recovered = durable_recover_interrupted(now_s) ?? 0u64
+    let recovered = if s.tasks_use_file_db {
+        durable_recover_interrupted_at(durable_tasks_db_path(s.cfg.workspace), now_s) ?? 0u64
+    } else {
+        durable_recover_interrupted(now_s) ?? 0u64
+    }
     if recovered > 0u64 {
         s.notice = "Recovered $recovered interrupted durable task(s) from previous run."
     }
@@ -303,26 +309,40 @@ priv fn persist_message(mut s: AppState, move raw_msg: ChatMessage) needs { sql.
 
 priv fn filtered_palette_indices(query: str) -> Vec<u64> {
     let entries = default_palette_entries()
-    let out: Vec<u64> = []
     let q = query.trim()
-    for i in 0..entries.len() {
-        if q.is_empty() {
-            out.push(i)
-        } else if tui.fuzzy_score(q, entries[i].label) is .Some(_) || tui.fuzzy_score(q, entries[i].hint) is .Some(_) {
-            out.push(i)
-        }
+    if q.is_empty() {
+        let out: Vec<u64> = []
+        for i in 0..entries.len() { out.push(i) }
+        return out
+    }
+    let lines: Vec<str> = []
+    for e in entries {
+        lines.push("${e.label} ${e.hint}")
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let ranked = matcher.rank_lines(q, lines.view_of(), 0u64, .Fuzzy)
+    let out: Vec<u64> = []
+    for r in ranked {
+        out.push(r.index)
     }
     out
 }
 
 priv fn filtered_file_indices(files: Vec<str>, query: str) -> Vec<u64> {
-    let out: Vec<u64> = []
     let q = query.trim()
-    for i in 0..files.len() {
-        if q.is_empty() || tui.fuzzy_score(q, files[i]) is .Some(_) {
+    if q.is_empty() {
+        let out: Vec<u64> = []
+        for i in 0..files.len() {
             out.push(i)
             if out.len() >= 14 { break }
         }
+        return out
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let ranked = matcher.rank_lines(q, files.view_of(), 14u64, .Fuzzy)
+    let out: Vec<u64> = []
+    for r in ranked {
+        out.push(r.index)
     }
     out
 }
@@ -445,53 +465,73 @@ pub fn model_picker_provider_buckets(
 }
 
 /// Filters merged models by optional provider category (`""` = all providers).
-/// When `query` is non-empty, searches across ALL providers (provider, id, display, alias) so typing always finds matches immediately.
+/// When `query` is non-empty, fuzzy-ranks across ALL providers (provider, id, display, alias)
+/// using Blood's native `fuzzy.Matcher` so typing always surfaces best matches immediately.
 pub fn model_picker_filtered_by_provider(
     oc_models: Vec<ModelEntry>,
     catalog: Vec<ModelEntry>,
     provider_filter: str,
     query: str,
 ) -> Vec<ModelEntry> {
-    let q = std.text.ascii_lower_str(query.trim())
+    let q = query.trim()
     let pf = std.text.ascii_lower_str(provider_filter.trim())
     let all_models = model_picker_filtered(oc_models, catalog, "")
-    let out: Vec<ModelEntry> = []
-    for m in all_models {
-        let mp = std.text.ascii_lower_str(m.provider.trim())
-        if q.is_empty() {
-            if !pf.is_empty() && mp != pf { continue }
-        } else {
-            let hay = std.text.ascii_lower_str("${m.provider}/${m.id} ${m.display} ${m.alias}")
-            if !hay.contains(q) { continue }
+    if q.is_empty() {
+        if pf.is_empty() { return all_models }
+        let out: Vec<ModelEntry> = []
+        for m in all_models {
+            if std.text.ascii_lower_str(m.provider.trim()) == pf {
+                out.push(m.clone())
+            }
         }
-        out.push(m.clone())
+        return out
+    }
+    let lines: Vec<str> = []
+    for m in all_models {
+        lines.push("${m.provider}/${m.id} ${m.display} ${m.alias}")
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let ranked = matcher.rank_lines(q, lines.view_of(), 0u64, .Fuzzy)
+    let out: Vec<ModelEntry> = []
+    for r in ranked {
+        out.push(all_models[r.index].clone())
     }
     out
 }
 
-/// Merges the live `opencode models` list with the bundled catalog (de-duplicated by
-/// `provider/id`), then filters by the picker query. Live OpenCode models rank first.
+/// Merges the live CLI model lists with the bundled catalog (de-duplicated by
+/// `provider/id`), then fuzzy-ranks by `query` using Blood's native `fuzzy.Matcher`.
 pub fn model_picker_filtered(
     oc_models: Vec<ModelEntry>,
     catalog: Vec<ModelEntry>,
     query: str,
 ) -> Vec<ModelEntry> {
-    let q = std.text.ascii_lower_str(query.trim())
+    let q = query.trim()
     let seen: Vec<str> = []
-    let out: Vec<ModelEntry> = []
+    let merged: Vec<ModelEntry> = []
+    let keys: Vec<str> = []
     for m in oc_models {
         let key = "${m.provider}/${m.id}"
         if seen.contains(key.clone()) { continue }
-        if !q.is_empty() && !std.text.ascii_lower_str(key).contains(q) { continue }
         seen.push(key.clone())
-        out.push(m.clone())
+        keys.push(key)
+        merged.push(m.clone())
     }
     for m in catalog {
         let key = "${m.provider}/${m.id}"
         if seen.contains(key.clone()) { continue }
-        if !q.is_empty() && !std.text.ascii_lower_str(key).contains(q) { continue }
         seen.push(key.clone())
-        out.push(m.clone())
+        keys.push(key)
+        merged.push(m.clone())
+    }
+    if q.is_empty() {
+        return merged
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let ranked = matcher.rank_lines(q, keys.view_of(), 0u64, .Fuzzy)
+    let out: Vec<ModelEntry> = []
+    for r in ranked {
+        out.push(merged[r.index].clone())
     }
     out
 }

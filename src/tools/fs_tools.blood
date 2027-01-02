@@ -82,7 +82,7 @@ priv fn run_glob_files(workspace: str, args: std.json.Cursor) -> ToolOutput need
         .Ok(p) => p
         .Err(e) => return ToolOutput { ok: false, summary: "glob_files denied", body: e }
     }
-    let all_files = collect_workspace_files(target, 1000)
+    let all_files = collect_glob_files(target, pattern, 4000u64)
     let out = std.bytes.Bytes.new()
     let matched: u64 = 0
     for f in all_files {
@@ -97,7 +97,11 @@ priv fn run_glob_files(workspace: str, args: std.json.Cursor) -> ToolOutput need
     ToolOutput {
         ok: true,
         summary: "glob_files('$pattern') -> $matched files",
-        body: if body.is_empty() { "No files matched pattern '$pattern'." } else { trunc_output(body, 16_000) },
+        body: if body.is_empty() {
+            "No files matched pattern '$pattern' under '$rel' (recursive glob includes .crimson & hidden config dirs; skips .git/target/node_modules/.blood/dist/.venv unless named)."
+        } else {
+            trunc_output(body, 16_000)
+        },
     }
 }
 
@@ -353,7 +357,14 @@ priv fn run_edit_file(workspace: str, mode: AgentMode, args: std.json.Cursor) ->
             body: "File '$rel' is not valid UTF-8 text.",
         }
     }
-    let hits = count_occurrences(current, old_text)
+    let cur_b = std.bytes.Bytes.new()
+    cur_b.push_str(current)
+    let old_b = std.bytes.Bytes.new()
+    old_b.push_str(old_text)
+    let new_b = std.bytes.Bytes.new()
+    new_b.push_str(new_text)
+    let matched = diff.edit_matches(cur_b.view_of(), old_b.view_of())
+    let hits = matched.spans.len()
     if hits == 0 {
         return ToolOutput {
             ok: false,
@@ -368,7 +379,8 @@ priv fn run_edit_file(workspace: str, mode: AgentMode, args: std.json.Cursor) ->
             body: "Target snippet matched $hits times in '$rel'. Provide more surrounding context or pass replace_all: true.",
         }
     }
-    let updated = current.replace(old_text, new_text)
+    let updated_b = diff.edit_apply(cur_b.view_of(), old_b.view_of(), new_b.view_of(), replace_all)
+    let updated = updated_b.to_str() ?? current.replace(old_text, new_text)
     try {
         std.sys.write_text(target, updated)?
     } catch {

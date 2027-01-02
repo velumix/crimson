@@ -48,14 +48,14 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
         mode: .Build,
         prompt: "check tests",
     })
-    assert muse_args == .Ok(["muse", "exec", "--yolo", "--user-input-auto-resolve", "check tests"])
+    assert muse_args == .Ok(["muse", "exec", "--yolo", "--disable-reminders", "--no-session-log", "--user-input-auto-resolve", "check tests"])
 
     let muse_plan_args = build_cli_argv(CliRunSpec {
         cli_id: "muse",
         mode: .Plan,
         prompt: "inspect",
     })
-    assert muse_plan_args == .Ok(["muse", "exec", "--trust-workspace", "--disable-approval", "--user-input-auto-resolve", "[Crimson PLAN mode: analyze only, do not edit files or run destructive commands]\n\ninspect"])
+    assert muse_plan_args == .Ok(["muse", "exec", "--trust-workspace", "--disable-approval", "--disable-reminders", "--no-session-log", "--user-input-auto-resolve", "[Crimson PLAN mode: analyze only, do not edit files or run destructive commands]\n\ninspect"])
 
     let muse_env = cli_env_with_provider_key("muse", "secret", [])
     assert muse_env.len() == 1
@@ -83,6 +83,7 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
     assert codex_args == .Ok(["chatgpt", "exec", "--skip-git-repo-check", "--color", "never", "--ephemeral", "-s", "read-only", "-C", "repo", "audit"])
 
     assert strip_ansi_escapes("\x1b[32mOK\x1b[0m\r\n") == "OK\n"
+    assert strip_ansi_escapes("\x1b]0;Window Title\x07\x1b[1;31mRed\x1b[0m text") == "Red text"
 
     let cfg = Config { provider: .CliOpenCode, mode: .Build, workspace: "." }
     let hist: Vec<ChatMessage> = [
@@ -96,10 +97,19 @@ test "cli provider aliases argv builders ansi strip and prompt formatting" {
     assert p.contains("first question")
     assert p.contains("Current request:\nfollow up")
 
-    // Verify multi-turn Blood Code Mode XML call extraction & backtick-prose immunity
+    // Verify multi-turn Blood Code Mode XML call extraction, backtick-prose immunity, and markdown fence immunity
     let (clean_prose, no_calls) = extract_cli_codemode_calls("You can use `<run_blood>` or `<sdk_docs>` in Crimson.")
     assert no_calls.is_empty()
     assert clean_prose.contains("`<run_blood>`")
+
+    let fenced_quote = "Here is a prompt:\n```text\nExample:\n<run_blood>\n...\n</run_blood>\n```\nDone."
+    let (_, fenced_calls) = extract_cli_codemode_calls(fenced_quote)
+    assert fenced_calls.is_empty()
+
+    let formatted_res = format_tool_result_for_model(ToolOutput { ok: true, summary: "run_blood ok (1 calls)", body: "" })
+    assert formatted_res.contains("ok: true")
+    assert formatted_res.contains("summary: run_blood ok (1 calls)")
+    assert formatted_res.contains("body:")
 
     let (clean_txt, extracted) = extract_cli_codemode_calls(
         "Checking SDK first.\n<sdk_docs>github</sdk_docs>\n<run_blood timeout_sec=\"30\">\nlet r = fs_glob(\"*.blood\", \".\")\nprintln(r.summary)\n</run_blood>",

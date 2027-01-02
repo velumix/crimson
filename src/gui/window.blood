@@ -593,6 +593,7 @@ priv fn drain_gui_side_effects(
     std.sys.Env,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
     sql.Db,
 } {
     let dirty = false
@@ -912,6 +913,17 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                     base_env: state.app.shell.base_env.clone(),
                 })
             }
+            // Pre-warm live CLI & local models in background so the picker opens populated immediately
+            if !state.app.models_loading && state.app.opencode_models.is_empty() {
+                state.app.models_loading = true
+                state.app.models_request_id = state.app.next_request_id
+                state.app.next_request_id += 1
+                let _ = job_ch.send(.RefreshModels {
+                    request_id: state.app.models_request_id,
+                    workspace: state.app.cfg.workspace.clone(),
+                    base_env: state.app.shell.base_env.clone(),
+                })
+            }
         }
 
         let ev_buf = std.buf.filled<ui.engine.HostEvent>(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
@@ -988,6 +1000,18 @@ priv fn run_crimson_gui_with_db(mut state: GuiState) -> u8 needs {
                         state.app.next_request_id += 1
                         let _ = job_ch.send(.RefreshMuseQuota {
                             request_id: state.app.muse_quota_request_id,
+                            workspace: state.app.cfg.workspace.clone(),
+                            base_env: state.app.shell.base_env.clone(),
+                        })
+                    }
+                    // Pre-warm live CLI & local models in background so Muse/OpenCode/Antigravity
+                    // models are ready the moment the user opens the capsule picker.
+                    if !state.app.models_loading && state.app.opencode_models.is_empty() {
+                        state.app.models_loading = true
+                        state.app.models_request_id = state.app.next_request_id
+                        state.app.next_request_id += 1
+                        let _ = job_ch.send(.RefreshModels {
+                            request_id: state.app.models_request_id,
                             workspace: state.app.cfg.workspace.clone(),
                             base_env: state.app.shell.base_env.clone(),
                         })
@@ -1492,7 +1516,8 @@ pub fn run_crimson_gui(cfg: Config) -> u8 needs {
     }
 
     try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+        provide { sql.sqlite.Open(db_path, durable_sqlite_open_options()) } {
+            state.app.tasks_use_file_db = true
             run_crimson_gui_with_db(mut state)
         }
     } catch {

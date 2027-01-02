@@ -122,3 +122,64 @@ test "workspace path containment blocks traversal and prefix confusion" {
         assert !path_is_within_root("C:\\ws", "C:\\ws2\\x")
     }
 }
+
+test "fs_glob finds nested .crimson/codemode blood files and handles ** and path segments" {
+    assert glob_match("*.blood", ".crimson/codemode/package.blood")
+    assert glob_match("**/*.blood", "main.blood")
+    assert glob_match("**/*.blood", ".crimson/codemode/sdk.blood")
+    assert glob_match(".crimson/codemode/*.blood", ".crimson/codemode/sdk.blood")
+    assert !glob_match(".crimson/codemode/*.blood", ".crimson/codemode/nested/sdk.blood")
+    assert glob_match(".crimson/**/*.blood", ".crimson/codemode/nested/sdk.blood")
+
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let sh = ShellState.new_sandboxed(".")
+        std.sys.Fs.make_dir_all(".crimson/codemode")?
+        std.sys.Fs.make_dir_all(".git")?
+        std.sys.write_text(".crimson/codemode/package.blood", "Package { name: \"codemode\" }\n")?
+        std.sys.write_text(".crimson/codemode/sdk.blood", "namespace codemode\n")?
+        std.sys.write_text(".git/ignored.blood", "skip\n")?
+
+        let g1 = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "g1",
+            name: "glob_files",
+            args_json: "{\"pattern\":\"*.blood\",\"path\":\".\"}",
+        })
+        assert g1.ok
+        assert g1.body.contains(".crimson/codemode/package.blood")
+        assert g1.body.contains(".crimson/codemode/sdk.blood")
+        assert !g1.body.contains(".git/ignored.blood")
+
+        let g2 = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "g2",
+            name: "glob_files",
+            args_json: "{\"pattern\":\"**/*.blood\",\"path\":\".\"}",
+        })
+        assert g2.ok
+        assert g2.body.contains(".crimson/codemode/package.blood")
+        assert g2.body.contains(".crimson/codemode/sdk.blood")
+
+        let g3 = execute_tool_with_shell(".", .Plan, false, mut sh, ToolCall {
+            id: "g3",
+            name: "glob_files",
+            args_json: "{\"pattern\":\".crimson/codemode/*.blood\",\"path\":\".\"}",
+        })
+        assert g3.ok
+        assert g3.body.contains(".crimson/codemode/package.blood")
+        assert g3.body.contains(".crimson/codemode/sdk.blood")
+    }
+}
+
+test "native blood diff produces multi-hunk unified diff and unchanged notice" {
+    let unchanged = format_inline_diff("a.blood", "line1\nline2\n", "line1\nline2\n")
+    assert unchanged.contains("(no textual changes)")
+
+    let before = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n"
+    let after = "L1-mod\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10-mod\n"
+    let d = format_inline_diff("multi.blood", before, after)
+    assert d.contains("--- a/multi.blood")
+    assert d.contains("+++ b/multi.blood")
+    assert d.contains("-L1\n+L1-mod")
+    assert d.contains("-L10\n+L10-mod")
+    // Distinct hunks should NOT emit the untouched middle line L5
+    assert !d.contains(" L5\n")
+}

@@ -7,7 +7,7 @@ pub fn submit_prompt(
     on_approve: bool -> (),
     on_cancel: u64 -> (),
     on_steer: str -> (),
-) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
     let prompt = s.editor.submit()
     if prompt.is_empty() { return .None }
     let expanded_override = ""
@@ -130,7 +130,12 @@ pub fn submit_prompt(
                     let title_v: view str = t[4..]
                     let title = title_v.to_owned().trim()
                     let now_s = now_unix_s()
-                    match try durable_create_task(NewDurableTask { title: title.clone() }, now_s) {
+                    let created = if s.tasks_use_file_db {
+                        try durable_create_task_at(durable_tasks_db_path(s.cfg.workspace), NewDurableTask { title: title.clone() }, now_s)
+                    } else {
+                        try durable_create_task(NewDurableTask { title: title.clone() }, now_s)
+                    }
+                    match created {
                         .Ok(tid) => s.notice = "Created durable task #$tid: $title"
                         .Err(e) => s.notice = "Task create failed: $e"
                     }
@@ -139,7 +144,12 @@ pub fn submit_prompt(
                     let rest_v: view str = t[5..]
                     let tid = (parse_u64_digits(rest_v.to_owned().trim().replace("#", "")) ?? 0u64).to_i64()
                     let now_s = now_unix_s()
-                    s.notice = match try durable_update_task_status(tid, "done", "Marked done in TUI", false, now_s) {
+                    let updated = if s.tasks_use_file_db {
+                        try durable_update_task_status_at(durable_tasks_db_path(s.cfg.workspace), tid, "done", "Marked done in TUI", false, now_s)
+                    } else {
+                        try durable_update_task_status(tid, "done", "Marked done in TUI", false, now_s)
+                    }
+                    s.notice = match updated {
                         .Ok(_) => "Marked durable task #$tid done."
                         .Err(e) => "Failed updating task #$tid: $e"
                     }

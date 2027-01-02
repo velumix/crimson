@@ -326,33 +326,58 @@ pub fn save_mcp_catalog(path: str, tools: Vec<McpToolDef>) -> Result<(), str> ne
 }
 
 // ---------------------------------------------------------------------------
-// JSON-RPC 2.0 Message Builders & Response Parsers
+// JSON-RPC 2.0 Message Builders & Response Parsers (powered by Blood native `jsonrpc`)
 // ---------------------------------------------------------------------------
 
 priv fn mcp_build_initialize_req(id: u64) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"crimson\",\"version\":\"${CRIMSON_VERSION}\"}}}"
+    let params = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"crimson\",\"version\":\"${CRIMSON_VERSION}\"}}"
+    let out = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_request_raw_into(jsonrpc.Id.int(id.to_i64()), "initialize", .Some(params), mut out)) is .Ok(_) {
+        return out.to_str() ?? "{}"
+    }
+    "{}"
 }
 
 priv fn mcp_build_initialized_notif() -> str {
-    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_no_params_into("notifications/initialized", mut out)
+    out.to_str() ?? "{}"
 }
 
 priv fn mcp_build_tools_list_req(id: u64) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/list\",\"params\":{}}"
+    let out = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_request_raw_into(jsonrpc.Id.int(id.to_i64()), "tools/list", .Some("{}"), mut out)) is .Ok(_) {
+        return out.to_str() ?? "{}"
+    }
+    "{}"
 }
 
 priv fn mcp_build_tools_call_req(id: u64, tool_name: str, args_json: str) -> str {
     let clean_args = args_json.trim()
     let obj_args = if clean_args.starts_with("{") && clean_args.ends_with("}") { clean_args } else { "{}" }
+    let pb = std.bytes.Bytes.new()
+    pb.push_str("{\"name\":")
+    std.json.push_str(mut pb, tool_name)
+    pb.push_str(",\"arguments\":")
+    pb.push_str(obj_args)
+    pb.push_byte('}')
+    let params_s = pb.to_str() ?? "{}"
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_u64(id)
-    out.push_str(",\"method\":\"tools/call\",\"params\":{\"name\":")
-    std.json.push_str(mut out, tool_name)
-    out.push_str(",\"arguments\":")
-    out.push_str(obj_args)
-    out.push_str("}}")
-    out.to_str() ?? "{}"
+    if (try jsonrpc.encode_request_raw_into(jsonrpc.Id.int(id.to_i64()), "tools/call", .Some(params_s), mut out)) is .Ok(_) {
+        return out.to_str() ?? "{}"
+    }
+    "{}"
+}
+
+/// Returns `true` when `candidate` is a complete, RFC 8259 valid JSON-RPC 2.0 response matching `target_id`.
+priv fn jsonrpc_response_matches_id(candidate: str, target_id: u64) -> bool {
+    if !candidate.starts_with("{") { return false }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(candidate)
+    match try jsonrpc.parse_response_view(buf.view_of()) {
+        .Ok(rv) => rv.id.eq_id(jsonrpc.Id.int(target_id.to_i64()))
+        .Err(_) => false
+    }
 }
 
 /// Extracts JSON-RPC messages from raw stdio/SSE output (supports newline-delimited JSON,
@@ -368,42 +393,31 @@ pub fn extract_jsonrpc_response_by_id(raw: str, target_id: u64) -> Option<str> {
         } else {
             t
         }
-        if !candidate.starts_with("{") { continue }
-        let buf = std.bytes.Bytes.new()
-        buf.push_str(candidate)
-        let cur = std.json.Cursor.new(buf.view_of())
-        let id = cur.u64_or("id", 0) ?? 0
-        if id == target_id && (try cur.raw()) is .Ok(_) {
+        if jsonrpc_response_matches_id(candidate, target_id) {
             return .Some(candidate)
         }
     }
     // Fallback: whole payload is a single JSON object (e.g. pretty-printed HTTP JSON-RPC)
     let trimmed = raw.trim()
-    if trimmed.starts_with("{") {
-        let buf = std.bytes.Bytes.new()
-        buf.push_str(trimmed)
-        let cur = std.json.Cursor.new(buf.view_of())
-        let id = cur.u64_or("id", 0) ?? 0
-        if id == target_id && (try cur.raw()) is .Ok(_) {
-            return .Some(trimmed)
-        }
+    if jsonrpc_response_matches_id(trimmed, target_id) {
+        return .Some(trimmed)
     }
     .None
 }
 
-/// Parses a `tools/list` JSON-RPC response into typed `Vec<McpToolDef>`.
+/// Parses a `tools/list` JSON-RPC 2.0 response into typed `Vec<McpToolDef>` via Blood native `jsonrpc.parse_response`.
 pub fn parse_mcp_tools_list_response(server_name: str, resp_json: str) -> Result<Vec<McpToolDef>, str> {
+    let rpc = match try jsonrpc.parse_response(resp_json) {
+        .Ok(r) => r
+        .Err(err) => return .Err("Invalid JSON-RPC response: $err")
+    }
+    let res_raw = match rpc.outcome {
+        .Error { error } => return .Err(if error.message.is_empty() { "MCP error" } else { error.message })
+        .Result { raw } => raw
+    }
     let buf = std.bytes.Bytes.new()
-    buf.push_str(resp_json)
-    let root = std.json.Cursor.new(buf.view_of())
-    if (try root.field("error")) is .Ok(ec) {
-        let msg = ec.str_or("message", "MCP error") ?? "MCP error"
-        return .Err(msg)
-    }
-    let res = match try root.field("result") {
-        .Ok(c) => c
-        .Err(_) => return .Err("Missing 'result' in MCP tools/list response")
-    }
+    buf.push_str(res_raw)
+    let res = std.json.Cursor.new(buf.view_of())
     let tools_cur = match try res.field("tools") {
         .Ok(c) => c
         .Err(_) => return .Ok([])
@@ -455,19 +469,19 @@ pub fn parse_mcp_tools_list_response(server_name: str, resp_json: str) -> Result
     .Ok(out)
 }
 
-/// Parses a `tools/call` JSON-RPC response into `(ok, readable_body)`.
+/// Parses a `tools/call` JSON-RPC 2.0 response into `(ok, readable_body)` via Blood native `jsonrpc.parse_response`.
 pub fn parse_mcp_tools_call_response(resp_json: str) -> (bool, str) {
+    let rpc = match try jsonrpc.parse_response(resp_json) {
+        .Ok(r) => r
+        .Err(err) => return (false, "Invalid JSON-RPC response: $err")
+    }
+    let res_raw = match rpc.outcome {
+        .Error { error } => return (false, if error.message.is_empty() { "MCP call error" } else { error.message })
+        .Result { raw } => raw
+    }
     let buf = std.bytes.Bytes.new()
-    buf.push_str(resp_json)
-    let root = std.json.Cursor.new(buf.view_of())
-    if (try root.field("error")) is .Ok(ec) {
-        let msg = ec.str_or("message", "MCP call error") ?? "MCP call error"
-        return (false, msg)
-    }
-    let res = match try root.field("result") {
-        .Ok(c) => c
-        .Err(_) => return (false, "Missing 'result' in MCP tools/call response")
-    }
+    buf.push_str(res_raw)
+    let res = std.json.Cursor.new(buf.view_of())
     let is_err = res.bool_or("isError", false) ?? false
     let out = std.bytes.Bytes.new()
     if (try res.field("content")) is .Ok(cc_in) {

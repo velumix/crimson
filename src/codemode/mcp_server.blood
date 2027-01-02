@@ -1,7 +1,7 @@
 namespace crimson
 
-// JSON and Content-Length framing) so external CLIs/IDEs get full Blood Code Mode with zero schema bloat.
-namespace crimson
+// Dual-transport (newline-delimited JSON and Content-Length framing) MCP server powered by
+// Blood's native `jsonrpc` and `mcp` packages so external CLIs/IDEs get full Blood Code Mode with zero schema bloat.
 
 /// Framing style detected from an incoming MCP stdio request so responses mirror the client's transport.
 @derive(Copy, Eq)
@@ -10,49 +10,87 @@ pub enum McpFrameKind {
     ContentLength
 }
 
-priv fn mcp_srv_extract_raw_id(root: std.json.Cursor) -> Option<str> {
-    match try root.field("id") {
-        .Ok(c) => {
-            let raw = c.raw() ?? []
-            if raw.is_empty() { return .None }
-            let b = std.bytes.Bytes.new()
-            b.push_bytes(raw)
-            let s = (b.to_str() ?? "").trim()
-            if s.is_empty() { .None } else { .Some(s) }
-        }
-        .Err(_) => .None
-    }
-}
-
-priv fn mcp_srv_ok_response(id_raw: str, result_json: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
-}
-
-priv fn mcp_srv_err_response(id_raw: str, code: i64, message: str) -> str {
+priv fn mcp_srv_ok_response(id: jsonrpc.Id, result_json: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_str(id_raw)
-    out.push_str(",\"error\":{\"code\":")
-    out.push_str("$code")
-    out.push_str(",\"message\":")
-    std.json.push_str(mut out, message)
-    out.push_str("}}")
+    if (try jsonrpc.encode_result_raw_into(id, result_json, mut out)) is .Ok(_) {
+        return out.to_str() ?? "{}"
+    }
+    "{}"
+}
+
+priv fn mcp_srv_err_response(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, err, mut out)
     out.to_str() ?? "{}"
 }
 
-priv fn mcp_srv_tool_text_result(text: str, is_error: bool) -> str {
+priv fn mcp_srv_encode_tool_result(result: mcp.Tool.Result) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
-    std.json.push_str(mut out, text)
-    out.push_str("}],\"isError\":")
-    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("{\"content\":[")
+    for i in 0..result.content.len() {
+        if i > 0u64 { out.push_byte(',') }
+        match result.content[i] {
+            .Text { text } => {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str(mut out, text)
+                out.push_byte('}')
+            }
+            _ => out.push_str("{\"type\":\"text\",\"text\":\"\"}")
+        }
+    }
+    out.push_str("],\"isError\":")
+    out.push_str(if result.is_error() { "true" } else { "false" })
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
 
-/// Returns the 2-tool `tools/list` payload exposed by `crimson mcp-serve` (`run_blood` + `sdk_docs`).
+priv fn mcp_srv_tool_text_result(text: str, is_error: bool) -> str {
+    let res = if is_error { mcp.Tool.Result.error(text.clone()) } else { mcp.Tool.Result.text(text.clone()) }
+    mcp_srv_encode_tool_result(res)
+}
+
+/// Builds Crimson's validated 2-tool native `mcp.Catalog` (`run_blood` + `sdk_docs`).
+pub fn mcp_server_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let run_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"code":{"type":"string","description":"Pure Blood statements or fn run() calling Crimson SDK functions."},"timeout_sec":{"type":"integer","description":"Max runtime in seconds (default 60, max 180)."},"mode":{"type":"string","enum":["build","plan"],"description":"Optional mode override ('plan' forces read-only)."}},"required":["code"]}"#)?
+    let docs_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"filter":{"type":"string","description":"Optional server name or keyword query."},"sync":{"type":"boolean","description":"Re-sync configured MCP servers from .crimson/mcp.json before returning docs."}}}"#)?
+    let t_run = mcp.Tool.new(
+        "run_blood",
+        r#"Compile and run a capability-sandboxed Pure-Blood Code Mode script (caps: [.Net, .Stdio, .Env]) against Crimson's typed Blood SDK (fs_list, fs_glob, fs_read, fs_search, fs_write, fs_edit, fs_delete, shell, git_status, web_fetch, cli_list, cli_run, search_tools, task_list, task_create, task_update, mcp_call, and synced mcp_<server>_<tool> wrappers). Blood syntax: no semicolons, use string interpolation "${x}" (not + for strings). Pass bare Blood statements or fn run(). Batch multiple operations in one script and print concise output with println(...)."#,
+        move run_schema,
+    )
+    let t_docs = mcp.Tool.new(
+        "sdk_docs",
+        "BM25-ranked discovery of Crimson's Blood Code Mode SDK signatures and synced MCP server wrappers (pass filter to search, or sync:true to re-introspect .crimson/mcp.json).",
+        move docs_schema,
+    )
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: [t_run, t_docs] })?
+}
+
+/// Returns the 2-tool `tools/list` payload exposed by `crimson mcp-serve` (`run_blood` + `sdk_docs`),
+/// serialized from Blood's validated native `mcp.Catalog`.
 pub fn mcp_server_tools_list_json() -> str {
-    r#"{"tools":[{"name":"run_blood","description":"Compile and run a capability-sandboxed Pure-Blood Code Mode script (caps: [.Net, .Stdio, .Env]) against Crimson's typed Blood SDK (fs_list, fs_glob, fs_read, fs_search, fs_write, fs_edit, fs_delete, shell, git_status, web_fetch, cli_list, cli_run, search_tools, task_list, task_create, task_update, mcp_call, and synced mcp_<server>_<tool> wrappers). Blood syntax: no semicolons, use string interpolation \"${x}\" (not + for strings). Pass bare Blood statements or fn run(). Batch multiple operations in one script and print concise output with println(...).","inputSchema":{"type":"object","properties":{"code":{"type":"string","description":"Pure Blood statements or fn run() calling Crimson SDK functions."},"timeout_sec":{"type":"integer","description":"Max runtime in seconds (default 60, max 180)."},"mode":{"type":"string","enum":["build","plan"],"description":"Optional mode override ('plan' forces read-only)."}},"required":["code"]}},{"name":"sdk_docs","description":"BM25-ranked discovery of Crimson's Blood Code Mode SDK signatures and synced MCP server wrappers (pass filter to search, or sync:true to re-introspect .crimson/mcp.json).","inputSchema":{"type":"object","properties":{"filter":{"type":"string","description":"Optional server name or keyword query."},"sync":{"type":"boolean","description":"Re-sync configured MCP servers from .crimson/mcp.json before returning docs."}}}}]}"#
+    let cat = match try mcp_server_catalog() {
+        .Ok(c) => c
+        .Err(_) => return "{\"tools\":[]}"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tools\":[")
+    let tools = cat.tools()
+    for i in 0..tools.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let t = tools[i]
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, t.name)
+        if t.description is .Some(desc) {
+            out.push_str(",\"description\":")
+            std.json.push_str(mut out, desc)
+        }
+        out.push_str(",\"inputSchema\":")
+        out.push_bytes(t.input_schema.as_bytes())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"tools\":[]}"
 }
 
 /// Returns the `initialize` result payload for `crimson mcp-serve`.
@@ -62,7 +100,8 @@ pub fn mcp_server_initialize_json() -> str {
 """
 }
 
-/// Handles one decoded MCP JSON-RPC 2.0 request string. Returns `.None` for notifications.
+/// Handles one decoded MCP JSON-RPC 2.0 request string using Blood's native `jsonrpc` codec.
+/// Returns `.None` for notifications.
 pub fn mcp_server_handle_message(
     raw_json: str,
     cfg: Config,
@@ -72,43 +111,59 @@ pub fn mcp_server_handle_message(
     let cleaned = strip_utf8_bom(raw_json).trim()
     if cleaned.is_empty() { return .None }
 
-    let buf = std.bytes.Bytes.new()
-    buf.push_str(cleaned)
-    let root = std.json.Cursor.new(buf.view_of())
-    let method = (root.str_or("method", "") ?? "").trim()
-    let id_opt = mcp_srv_extract_raw_id(root)
-
-    if method.is_empty() {
-        return match id_opt {
-            .Some(id_raw) => .Some(mcp_srv_err_response(id_raw, -32600i64, "Invalid JSON-RPC request: missing 'method'"))
-            .None => .None
+    let incoming = match try jsonrpc.parse_incoming(cleaned) {
+        .Ok(inc) => inc
+        .Err(_) => {
+            // Preserve id-bearing Invalid Request handling for non-JSON-RPC objects with an id
+            let fallback_buf = std.bytes.Bytes.new()
+            fallback_buf.push_str(cleaned)
+            let root = std.json.Cursor.new(fallback_buf.view_of())
+            if (try root.field("id")) is .Ok(c) {
+                let raw_id = c.raw() ?? []
+                if (try jsonrpc.parse_id_bytes(raw_id)) is .Ok(parsed_id) {
+                    return .Some(mcp_srv_err_response(parsed_id, jsonrpc.RpcError.invalid_request_msg("Invalid JSON-RPC request: missing 'method'")))
+                }
+            }
+            return .None
         }
     }
 
-    // Notifications (no id) never return a JSON-RPC response
-    let .Some(id_raw) = id_opt else { return .None }
+    let req = match move incoming {
+        .Single { item } => match move item {
+            .Request { request } => request
+            .Notification { .. } => return .None
+            .Invalid { id, error } => return .Some(mcp_srv_err_response(id, error))
+        }
+        .Batch { .. } => return .Some(mcp_srv_err_response(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("Batch requests are not supported")))
+    }
+
+    let method = req.method.trim()
+    let id = req.id
 
     if method == "initialize" {
-        return .Some(mcp_srv_ok_response(id_raw, mcp_server_initialize_json().trim()))
+        return .Some(mcp_srv_ok_response(id, mcp_server_initialize_json().trim()))
     }
     if method == "ping" {
-        return .Some(mcp_srv_ok_response(id_raw, "{}"))
+        return .Some(mcp_srv_ok_response(id, "{}"))
     }
     if method == "tools/list" {
-        return .Some(mcp_srv_ok_response(id_raw, mcp_server_tools_list_json().trim()))
+        return .Some(mcp_srv_ok_response(id, mcp_server_tools_list_json().trim()))
     }
     if method == "resources/list" {
-        return .Some(mcp_srv_ok_response(id_raw, "{\"resources\":[]}"))
+        return .Some(mcp_srv_ok_response(id, "{\"resources\":[]}"))
     }
     if method == "prompts/list" {
-        return .Some(mcp_srv_ok_response(id_raw, "{\"prompts\":[]}"))
+        return .Some(mcp_srv_ok_response(id, "{\"prompts\":[]}"))
     }
 
     if method == "tools/call" {
-        let params = match try root.field("params") {
-            .Ok(p) => p
-            .Err(_) => return .Some(mcp_srv_err_response(id_raw, -32602i64, "tools/call requires 'params' object"))
+        let params_raw = match req.params {
+            .Some(p) => p
+            .None => return .Some(mcp_srv_err_response(id, jsonrpc.RpcError.invalid_params("tools/call requires 'params' object")))
         }
+        let pbuf = std.bytes.Bytes.new()
+        pbuf.push_str(params_raw)
+        let params = std.json.Cursor.new(pbuf.view_of())
         let tool_name = (params.str_or("name", "") ?? "").trim()
         if tool_name == "run_blood" {
             let code = ""
@@ -125,11 +180,11 @@ pub fn mcp_server_handle_message(
                 }
             }
             if code.trim().is_empty() {
-                return .Some(mcp_srv_ok_response(id_raw, mcp_srv_tool_text_result("Missing required argument 'code'.", true)))
+                return .Some(mcp_srv_ok_response(id, mcp_srv_tool_text_result("Missing required argument 'code'.", true)))
             }
             let out = on_run_blood(code, req_mode, timeout_s)
             let combined = "[${out.summary}]\n${out.body}"
-            return .Some(mcp_srv_ok_response(id_raw, mcp_srv_tool_text_result(combined, !out.ok)))
+            return .Some(mcp_srv_ok_response(id, mcp_srv_tool_text_result(combined, !out.ok)))
         }
 
         if tool_name == "sdk_docs" {
@@ -168,16 +223,17 @@ pub fn mcp_server_handle_message(
             let servers = load_mcp_config(mcp_path)
             let docs = format_sdk_docs(tools, servers, filter)
             let prefix = sync_note.to_str() ?? ""
-            return .Some(mcp_srv_ok_response(id_raw, mcp_srv_tool_text_result("${prefix}${docs}", false)))
+            return .Some(mcp_srv_ok_response(id, mcp_srv_tool_text_result("${prefix}${docs}", false)))
         }
 
-        return .Some(mcp_srv_err_response(id_raw, -32602i64, "Unknown Crimson MCP tool '$tool_name' (available: run_blood, sdk_docs)"))
+        return .Some(mcp_srv_err_response(id, jsonrpc.RpcError.invalid_params("Unknown Crimson MCP tool '$tool_name' (available: run_blood, sdk_docs)")))
     }
 
-    .Some(mcp_srv_err_response(id_raw, -32601i64, "Method not found: '$method'"))
+    .Some(mcp_srv_err_response(id, jsonrpc.RpcError.method_not_found_name(method)))
 }
 
-/// Attempts to pop one complete MCP JSON-RPC frame (either Content-Length or newline-delimited) from `pending`.
+/// Attempts to pop one complete MCP JSON-RPC frame (either Content-Length or newline-delimited
+/// via Blood's bounded native `mcp.LineFramer`) from `pending`.
 pub fn pop_mcp_stdio_frame(mut pending: std.bytes.Bytes) -> Option<(McpFrameKind, str)> {
     let cur = pending.to_str() ?? ""
     if cur.is_empty() { return .None }
@@ -233,15 +289,36 @@ pub fn pop_mcp_stdio_frame(mut pending: std.bytes.Bytes) -> Option<(McpFrameKind
         return .Some((.ContentLength, body_s))
     }
 
-    if (try cur.find("\n")) is .Ok(nl) {
-        let line_v: view str = cur[0..nl]
-        let line_s = line_v.to_owned().trim()
-        let rem_v: view str = cur[(nl + 1u64)..]
-        let rem_s = rem_v.to_owned()
-        pending.clear()
-        pending.push_str(rem_s)
-        if line_s.is_empty() { return .None }
-        return .Some((.Newline, line_s))
+    if (try mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)) is .Ok(framer) {
+        let line_buf = std.bytes.Bytes.new()
+        let step = framer.feed(pending.view_of(), mut line_buf)
+        match step {
+            .Line { consumed } => {
+                let line_s = (line_buf.to_str() ?? "").trim()
+                let rem_s = if consumed < cur.len() {
+                    let rem_v: view str = cur[consumed..]
+                    rem_v.to_owned()
+                } else {
+                    ""
+                }
+                pending.clear()
+                if !rem_s.is_empty() { pending.push_str(rem_s) }
+                if line_s.is_empty() { return .None }
+                return .Some((.Newline, line_s))
+            }
+            .TooLong { consumed } => {
+                let rem_s = if consumed < cur.len() {
+                    let rem_v: view str = cur[consumed..]
+                    rem_v.to_owned()
+                } else {
+                    ""
+                }
+                pending.clear()
+                if !rem_s.is_empty() { pending.push_str(rem_s) }
+                return .None
+            }
+            .NeedMore => return .None
+        }
     }
 
     .None

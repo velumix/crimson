@@ -109,13 +109,15 @@ priv fn send_loopback_http(conn: std.os.Fd, raw_response: str) -> bool needs { s
     }
 }
 
-priv fn sleep_poll_ms(ms: i64) -> bool needs { std.tasks.Tasks } {
-    try {
-        std.tasks.sleep(std.time.millis(ms))?
-        true
-    } catch {
-        std.tasks.Cancelled {} => false
+priv fn sleep_poll_ms(ms: i64, should_cancel: () -> bool) -> bool needs { std.sys.Clock } {
+    let rem = ms
+    while rem > 0i64 {
+        if should_cancel() { return false }
+        let chunk = if rem > 200i64 { 200i64 } else { rem }
+        std.sys.Clock.sleep(std.time.millis(chunk))
+        rem -= chunk
     }
+    !should_cancel()
 }
 
 priv fn recv_loopback_http(conn: std.os.Fd) -> str needs { std.sys.Net } {
@@ -130,9 +132,27 @@ priv fn recv_loopback_http(conn: std.os.Fd) -> str needs { std.sys.Net } {
     req_buf.to_str() ?? ""
 }
 
-priv fn callback_html_page(ok: bool, headline: str, detail: str) -> str {
+/// Renders the localhost OAuth callback HTML page using Blood's XSS-safe native `html.Buffer`.
+pub fn callback_html_page(ok: bool, headline: str, detail: str) -> str {
     let accent = if ok { "#e11d48" } else { "#f87171" }
-    let body = "<!doctype html><html><head><meta charset='utf-8'><title>Crimson OAuth</title><style>body{background:#0c0c11;color:#f1f5f9;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#181822;border:1px solid #303042;border-left:4px solid ${accent};border-radius:10px;padding:28px 36px;max-width:480px}h1{margin:0 0 10px;font-size:20px;color:${accent}}p{margin:0;color:#94a3b8;line-height:1.5}</style></head><body><div class='card'><h1>◆ ${headline}</h1><p>${detail}</p></div></body></html>"
+    let css = html.Css.raw_trusted("body{background:#0c0c11;color:#f1f5f9;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#181822;border:1px solid #303042;border-left:4px solid ${accent};border-radius:10px;padding:28px 36px;max-width:480px}h1{margin:0 0 10px;font-size:20px;color:${accent}}p{margin:0;color:#94a3b8;line-height:1.5}")
+    let doc = html.Buffer.new()
+    doc.doctype()
+    doc.open("html", [])
+    doc.open("head", [])
+    doc.void_element("meta", [("charset", "utf-8")])
+    doc.element("title", [], "Crimson OAuth")
+    doc.style(css)
+    doc.close("head")
+    doc.open("body", [])
+    doc.open("div", [("class", "card")])
+    doc.element("h1", [], "◆ ${headline}")
+    doc.element("p", [], detail)
+    doc.close("div")
+    doc.close("body")
+    doc.close("html")
+    let rendered = doc.finish()
+    let body = rendered.as_str().to_owned()
     let status = if ok { "200 OK" } else { "400 Bad Request" }
     "HTTP/1.1 ${status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
 }
@@ -143,7 +163,7 @@ priv fn wait_for_loopback_callback(
     require_state: bool,
     timeout_s: u64,
     should_cancel: () -> bool,
-) -> Result<str, str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+) -> Result<str, str> needs { std.sys.Net, std.sys.Clock } {
     try {
         std.sys.Net.set_nonblocking(listener, true)?
     } catch {
@@ -162,7 +182,7 @@ priv fn wait_for_loopback_callback(
         match conn_res {
             .Err(io_err) => {
                 if io_err.kind is std.sys.IoKind.WouldBlock {
-                    if !sleep_poll_ms(60) {
+                    if !sleep_poll_ms(60, should_cancel) {
                         return .Err("OAuth login cancelled.")
                     }
                     continue
@@ -313,7 +333,7 @@ pub fn run_device_oauth_flow(
     ocfg: OAuthProviderConfig,
     on_prompt: OAuthPromptInfo -> (),
     should_cancel: () -> bool,
-) -> Result<AuthProfile, str> needs { http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Process } {
+) -> Result<AuthProfile, str> needs { http.Client, std.sys.Clock, std.sys.Process } {
     let form = std.bytes.Bytes.new()
     form.push_str("client_id="); form.push_str(url_encode_form_val(ocfg.client_id))
     if !ocfg.scope.is_empty() {
@@ -367,7 +387,7 @@ pub fn run_device_oauth_flow(
     loop {
         if should_cancel() { return .Err("Device OAuth login cancelled.") }
         if std.sys.Clock.now() >= deadline_ns { return .Err("Device code expired.") }
-        if !sleep_poll_ms(poll_ms.to_i64()) { return .Err("Device OAuth login cancelled.") }
+        if !sleep_poll_ms(poll_ms.to_i64(), should_cancel) { return .Err("Device OAuth login cancelled.") }
         if should_cancel() { return .Err("Device OAuth login cancelled.") }
 
         let pf = std.bytes.Bytes.new()
@@ -439,7 +459,6 @@ pub fn run_oauth_login(
     std.sys.Random,
     std.sys.Clock,
     std.sys.Process,
-    std.tasks.Tasks,
     http.Client,
 } {
     if ocfg.auth_url.is_empty() && !ocfg.device_auth_url.is_empty() {

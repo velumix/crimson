@@ -937,10 +937,27 @@ pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
             s.pending_app_msgs.push(.CloseModelPicker)
             s.focus_target = .Composer
         }
+        .RefreshModels => {
+            s.pending_app_msgs.push(.RefreshModelsNow)
+            focus_id = .Some(gui_model_filter_id(s))
+        }
         .SelectModelProvider { provider } => {
+            let p_low = std.text.ascii_lower_str(provider.trim())
             s.model_provider_filter = provider
             s.app.model_query = ""
             s.app.model_selected = 0
+            if p_low == "muse" {
+                let has_muse = for m in s.app.opencode_models {
+                    if std.text.ascii_lower_str(m.provider) == "muse" { break true }
+                } else {
+                    false
+                }
+                if !has_muse && !s.app.models_loading {
+                    s.pending_app_msgs.push(.RefreshModelsNow)
+                } else if !s.app.muse_quota.available && !s.app.muse_quota_loading {
+                    s.pending_app_msgs.push(.RefreshMuseQuotaNow)
+                }
+            }
             focus_id = .Some(gui_model_filter_id(s))
         }
         .CycleModelProvider { delta } => {
@@ -966,6 +983,9 @@ pub fn gui_apply_msg(mut s: GuiState, move msg: GuiMsg) -> Option<ui.Id> {
             s.model_provider_filter = if next_idx == 0u64 { "" } else { buckets[next_idx - 1u64].id.clone() }
             s.app.model_query = ""
             s.app.model_selected = 0
+            if std.text.ascii_lower_str(s.model_provider_filter) == "muse" && !s.app.muse_quota.available && !s.app.muse_quota_loading {
+                s.pending_app_msgs.push(.RefreshMuseQuotaNow)
+            }
             focus_id = .Some(gui_model_filter_id(s))
         }
         .SetModelQuery { query } => {

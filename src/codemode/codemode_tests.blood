@@ -268,7 +268,7 @@ test "crimson mcp-serve handles initialize tools/list tools/call framing and err
             assert s.contains("-32601")
         }
 
-        // 7. Framing parser handles both Content-Length and newline-delimited frames
+        // 7. Framing parser handles both Content-Length and newline-delimited frames via native mcp.LineFramer
         let buf = std.bytes.Bytes.new()
         let f1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
         buf.push_str("Content-Length: ${f1.len()}\r\n\r\n${f1}{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
@@ -276,5 +276,46 @@ test "crimson mcp-serve handles initialize tools/list tools/call framing and err
         assert p1 == .Some((.ContentLength, f1))
         let p2 = pop_mcp_stdio_frame(mut buf)
         assert p2 == .Some((.Newline, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"))
+
+        // 8. Native mcp.Catalog validates both Code Mode tools and their JSON schemas
+        let cat = mcp_server_catalog()?
+        let cat_tools = cat.tools()
+        assert cat_tools.len() == 2u64
+        assert cat_tools[0].name == "run_blood"
+        assert cat_tools[1].name == "sdk_docs"
     }
+}
+
+test "codemode registry is single source of truth across sdk source, docs, search_tools, and bridge dispatch" {
+    let sdk = generate_blood_sdk([])
+    let docs_all = format_sdk_docs([], [], "")
+    let search_docs = codemode_build_search_docs([])
+    let builtins = codemode_builtin_registry()
+    assert builtins.len() >= 17u64
+    assert search_docs.len() == builtins.len()
+
+    // Every registered built-in must exist in generated sdk.blood, in sdk_docs, and resolve in bridge dispatch
+    for spec in builtins {
+        assert sdk.contains("pub fn ${spec.name}(")
+        assert docs_all.contains("${spec.name}(")
+        assert codemode_resolve_tool_name(spec.name) == .Some(spec.name.clone())
+        if !spec.legacy_alias.is_empty() {
+            assert codemode_resolve_tool_name(spec.legacy_alias) == .Some(spec.name.clone())
+        }
+    }
+
+    // search_tools("fs") returns all 7 canonical fs_* tools and every one resolves cleanly
+    let fs_hits = rank_codemode_tools("fs", search_docs, 10u64)
+    assert fs_hits.len() == 7u64
+    for hi in fs_hits {
+        let name = search_docs[hi].name.clone()
+        assert name.starts_with("fs_")
+        assert sdk.contains("pub fn ${name}(")
+        assert codemode_resolve_tool_name(name) == .Some(name.clone())
+    }
+
+    // Legacy summary prefixes rebrand cleanly to canonical SDK names
+    assert codemode_rebrand_summary("fs_list", "list_files", "list_files(.) -> 12 entries") == "fs_list(.) -> 12 entries"
+    assert codemode_rebrand_summary("fs_glob", "glob_files", "glob_files('*.blood') -> 2 files") == "fs_glob('*.blood') -> 2 files"
+    assert codemode_rebrand_summary("shell", "run_command", "run_command ok (crsh, 0ms)") == "shell ok (crsh, 0ms)"
 }

@@ -1,0 +1,245 @@
+namespace crimson
+
+// ---------------------------------------------------------------------------
+// Single-Source-of-Truth Blood Code Mode Built-in Tool Registry
+//
+// Drives:
+//   1. Bridge `/v1/call` execution dispatch & legacy alias resolution
+//   2. `search_tools(query, limit)` BM25 search index
+//   3. `format_sdk_docs(...)` / `<sdk_docs>` / `crimson codemode sdk`
+//   4. Drift-prevention unit tests verifying every documented name executes
+// ---------------------------------------------------------------------------
+
+/// Canonical metadata for one callable built-in Blood Code Mode SDK function.
+@derive(Eq)
+pub struct CodeModeBuiltinSpec {
+    pub name: str
+    pub legacy_alias: str
+    pub signature: str
+    pub namespace_text: str
+    pub keywords: str
+    pub doc: str
+}
+
+/// Returns the single authoritative registry of all callable built-in Blood Code Mode functions.
+pub fn codemode_builtin_registry() -> Vec<CodeModeBuiltinSpec> {
+    [
+        CodeModeBuiltinSpec {
+            name: "fs_list",
+            legacy_alias: "list_files",
+            signature: "fs_list(path: str = \".\", recursive: bool = false, max_entries: u64 = 200) -> ToolResp",
+            namespace_text: "builtin fs",
+            keywords: "list directory files tree workspace entries",
+            doc: "List directory entries (set recursive=true for tree)",
+        },
+        CodeModeBuiltinSpec {
+            name: "fs_glob",
+            legacy_alias: "glob_files",
+            signature: "fs_glob(pattern: str, path: str = \".\") -> ToolResp",
+            namespace_text: "builtin fs",
+            keywords: "find glob wildcard pattern files recursive hidden crimson",
+            doc: "Recursive glob under path (includes .crimson & hidden config dirs; skips .git/target/node_modules/.blood/dist/.venv unless named; '*.ext' and '**/*.ext' match recursively)",
+        },
+        CodeModeBuiltinSpec {
+            name: "fs_read",
+            legacy_alias: "read_file",
+            signature: "fs_read(path: str, start_line: u64 = 1, end_line: u64 = 0) -> ToolResp",
+            namespace_text: "builtin fs",
+            keywords: "read file source code lines view text",
+            doc: "Read UTF-8 file with line numbers",
+        },
+        CodeModeBuiltinSpec {
+            name: "fs_search",
+            legacy_alias: "search_files",
+            signature: "fs_search(query: str, is_regex: bool = false, file_pattern: str = \"\", path: str = \".\") -> ToolResp",
+            namespace_text: "builtin fs",
+            keywords: "grep regex search code text files match",
+            doc: "Search workspace files by literal text or regex",
+        },
+        CodeModeBuiltinSpec {
+            name: "fs_write",
+            legacy_alias: "write_file",
+            signature: "fs_write(path: str, content: str) -> ToolResp",
+            namespace_text: "builtin fs",
+            keywords: "write create overwrite file save",
+            doc: "Create or overwrite file with diff preview (BUILD mode)",
+        },
+        CodeModeBuiltinSpec {
+            name: "fs_edit",
+            legacy_alias: "edit_file",
+            signature: "fs_edit(path: str, target: str, replacement: str, replace_all: bool = false) -> ToolResp",
+            namespace_text: "builtin fs",
+            keywords: "edit replace patch diff file modify",
+            doc: "Replace exact text snippet in file (BUILD mode)",
+        },
+        CodeModeBuiltinSpec {
+            name: "fs_delete",
+            legacy_alias: "delete_file",
+            signature: "fs_delete(path: str) -> ToolResp",
+            namespace_text: "builtin fs",
+            keywords: "delete remove unlink file",
+            doc: "Delete file inside workspace (BUILD mode)",
+        },
+        CodeModeBuiltinSpec {
+            name: "shell",
+            legacy_alias: "run_command",
+            signature: "shell(command: str, timeout_sec: u64 = 45) -> ToolResp",
+            namespace_text: "builtin shell",
+            keywords: "run command crsh terminal build test exec",
+            doc: "Run command in Crimson crsh shell (BUILD mode)",
+        },
+        CodeModeBuiltinSpec {
+            name: "git_status",
+            legacy_alias: "git_status",
+            signature: "git_status(show_diff: bool = false) -> ToolResp",
+            namespace_text: "builtin git",
+            keywords: "git branch status diff commit repo",
+            doc: "Check git branch, status, and optional diff",
+        },
+        CodeModeBuiltinSpec {
+            name: "web_fetch",
+            legacy_alias: "web_fetch",
+            signature: "web_fetch(url: str) -> ToolResp",
+            namespace_text: "builtin web",
+            keywords: "http https url web fetch docs html",
+            doc: "Fetch HTTP/HTTPS URL as readable text",
+        },
+        CodeModeBuiltinSpec {
+            name: "cli_list",
+            legacy_alias: "",
+            signature: "cli_list() -> ToolResp",
+            namespace_text: "builtin cli",
+            keywords: "list installed ai cli opencode antigravity agy muse chatgpt codex",
+            doc: "Detect installed AI CLIs (opencode, antigravity, muse, chatgpt)",
+        },
+        CodeModeBuiltinSpec {
+            name: "cli_run",
+            legacy_alias: "",
+            signature: "cli_run(cli: str, prompt: str, model: str = \"\", timeout_sec: u64 = 120) -> ToolResp",
+            namespace_text: "builtin cli",
+            keywords: "delegate run prompt ai cli opencode antigravity agy muse chatgpt codex",
+            doc: "Delegate one prompt to any installed AI CLI",
+        },
+        CodeModeBuiltinSpec {
+            name: "search_tools",
+            legacy_alias: "",
+            signature: "search_tools(query: str, limit: u64 = 10) -> ToolResp",
+            namespace_text: "builtin discovery",
+            keywords: "search discover rank bm25 tools sdk functions mcp",
+            doc: "Okapi BM25 ranked discovery over this registry & MCP tools",
+        },
+        CodeModeBuiltinSpec {
+            name: "task_list",
+            legacy_alias: "",
+            signature: "task_list() -> ToolResp",
+            namespace_text: "builtin durable",
+            keywords: "durable task graph list status pending ready sqlite",
+            doc: "List crash-resumable durable tasks (.crimson/tasks.db)",
+        },
+        CodeModeBuiltinSpec {
+            name: "task_create",
+            legacy_alias: "",
+            signature: "task_create(title: str, prompt: str = \"\", depends_on: str = \"\", assigned_cli: str = \"\") -> ToolResp",
+            namespace_text: "builtin durable",
+            keywords: "create add durable task dependency dag",
+            doc: "Create a durable task in .crimson/tasks.db (BUILD mode)",
+        },
+        CodeModeBuiltinSpec {
+            name: "task_update",
+            legacy_alias: "",
+            signature: "task_update(task_id: u64, status: str, summary: str = \"\") -> ToolResp",
+            namespace_text: "builtin durable",
+            keywords: "update durable task status done failed blocked",
+            doc: "Update durable task status (BUILD mode)",
+        },
+        CodeModeBuiltinSpec {
+            name: "mcp_call",
+            legacy_alias: "mcp",
+            signature: "mcp_call(server: str, tool: str, args_json: str = \"{}\") -> ToolResp",
+            namespace_text: "builtin mcp",
+            keywords: "mcp server tool rpc bridge call external",
+            doc: "Call any configured MCP server tool",
+        },
+    ]
+}
+
+/// Resolves any canonical SDK name or legacy bridge alias to the canonical registry name.
+pub fn codemode_resolve_tool_name(raw_name: str) -> Option<str> {
+    let q = std.text.ascii_lower_str(raw_name.trim())
+    if q.is_empty() { return .None }
+    for spec in codemode_builtin_registry() {
+        if spec.name == q || (!spec.legacy_alias.is_empty() && spec.legacy_alias == q) {
+            return .Some(spec.name.clone())
+        }
+    }
+    .None
+}
+
+/// Maps a canonical workspace/shell/git/web SDK tool name to `execute_tool_with_shell`'s internal name.
+pub fn codemode_legacy_exec_name(canonical: str) -> Option<str> {
+    for spec in codemode_builtin_registry() {
+        if spec.name == canonical && !spec.legacy_alias.is_empty() && spec.name != "mcp_call" {
+            return .Some(spec.legacy_alias.clone())
+        }
+    }
+    .None
+}
+
+/// Rewrites a classic tool summary prefix (e.g. `list_files(...)`, `glob_files(...)`, `run_command ...`)
+/// to its canonical Blood Code Mode SDK name (`fs_list(...)`, `fs_glob(...)`, `shell ...`) so
+/// every executed function reports consistent naming with `<sdk_docs>` and `search_tools`.
+pub fn codemode_rebrand_summary(canonical: str, legacy: str, summary: str) -> str {
+    if canonical == legacy || legacy.is_empty() {
+        return summary.clone()
+    }
+    if summary.starts_with(legacy) {
+        let rest: view str = summary[legacy.len()..]
+        return "${canonical}${rest}"
+    }
+    summary.clone()
+}
+
+/// Builds the unified BM25 search documents directly from `codemode_builtin_registry()`
+/// plus all synced MCP tools so `search_tools` and `<sdk_docs>` can never drift.
+pub fn codemode_build_search_docs(cached_tools: Vec<McpToolDef>) -> Vec<ToolSearchDoc> {
+    let docs: Vec<ToolSearchDoc> = []
+    for spec in codemode_builtin_registry() {
+        let txt = if spec.legacy_alias.is_empty() || spec.legacy_alias == spec.name {
+            "${spec.keywords} — ${spec.doc}"
+        } else {
+            "${spec.keywords} ${spec.legacy_alias} — ${spec.doc}"
+        }
+        docs.push(ToolSearchDoc {
+            name: spec.name.clone(),
+            text: txt,
+            namespace_text: spec.namespace_text.clone(),
+        })
+    }
+    for mt in cached_tools {
+        let fn_name = "mcp_${sanitize_snake_ident(mt.server)}_${sanitize_snake_ident(mt.name)}"
+        let pb = std.bytes.Bytes.new()
+        pb.push_str(mt.description)
+        for p in mt.params {
+            pb.push_byte(' ')
+            pb.push_str(p.name)
+            pb.push_byte(' ')
+            pb.push_str(p.description)
+        }
+        docs.push(ToolSearchDoc {
+            name: fn_name,
+            text: pb.to_str() ?? "",
+            namespace_text: mt.server.clone(),
+        })
+    }
+    docs
+}
+
+/// Looks up the exact Blood signature for a canonical built-in SDK function name.
+pub fn codemode_builtin_signature(name: str) -> Option<str> {
+    for spec in codemode_builtin_registry() {
+        if spec.name == name {
+            return .Some(spec.signature.clone())
+        }
+    }
+    .None
+}

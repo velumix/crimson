@@ -9,7 +9,7 @@ pub fn handle_app_event(
     on_approve: bool -> (),
     on_cancel: u64 -> (),
     on_steer: str -> (),
-) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
     match ev {
         .Resize { cols, rows, .. } => {
             if cols > 0u32 { s.term_cols = if cols > 65535u32 { 65535u16 } else { cols.to_u16() } }

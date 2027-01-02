@@ -219,53 +219,15 @@ pub fn format_cli_status_table(clis: Vec<CliBackendInfo>, active_provider: Provi
     out.to_str() ?? ""
 }
 
-/// Strips ANSI CSI/OSC color & cursor sequences from captured CLI output.
+/// Strips ANSI CSI/OSC/C1/ECMA-35 escape sequences from captured CLI output using Blood's native `ansi` package.
 pub fn strip_ansi_escapes(raw: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str(raw)
-    let d = b.view_of()
-    let out = std.bytes.Bytes.with_capacity(d.len())
-    let i: u64 = 0
-    while i < d.len() {
-        let c = d[i]
-        if c == 0x1Bu8 && i + 1 < d.len() {
-            let next = d[i + 1]
-            if next == '[' {
-                // CSI sequence: ESC [ ... final byte 0x40..0x7E
-                i += 2
-                while i < d.len() {
-                    let fb = d[i]
-                    i += 1
-                    if fb >= 0x40u8 && fb <= 0x7Eu8 { break }
-                }
-                continue
-            } else if next == ']' {
-                // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
-                i += 2
-                while i < d.len() {
-                    let ob = d[i]
-                    if ob == 0x07u8 {
-                        i += 1
-                        break
-                    }
-                    if ob == 0x1Bu8 && i + 1 < d.len() && d[i + 1] == '\\' {
-                        i += 2
-                        break
-                    }
-                    i += 1
-                }
-                continue
-            } else {
-                i += 2
-                continue
-            }
-        }
-        if c != '\r' {
-            out.push_byte(c)
-        }
-        i += 1
-    }
-    out.to_str() ?? raw.clone()
+    let clean = std.bytes.Bytes.with_capacity(b.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(b.view_of(), mut pending, ansi.Strip.All, mut clean)
+    let s = clean.to_str() ?? raw.clone()
+    if s.contains("\r") { s.replace("\r", "") } else { s }
 }
 
 priv fn effective_cli_model(model: str) -> str {
@@ -329,8 +291,9 @@ pub fn build_cli_argv(spec: CliRunSpec) -> Result<Vec<str>, str> {
     if cid == "muse" {
         let args: Vec<str> = ["muse", "exec"]
         // Muse gates non-interactive runs behind workspace trust and approval
-        // prompts. Crimson's worker has no TTY, so pass the documented headless
-        // switches (verified against `muse exec --help` on 1.5.x).
+        // prompts, and its built-in goal-reminder agent otherwise loops internally
+        // and overwrites in-chat `<run_blood>` / `<sdk_docs>` blocks before returning
+        // stdout to Crimson. Disable reminders and session logs for clean turn handoff.
         match spec.mode {
             .Plan => {
                 // Read-only/analysis turn: trust the workspace but keep the
@@ -344,6 +307,8 @@ pub fn build_cli_argv(spec: CliRunSpec) -> Result<Vec<str>, str> {
                 args.push("--yolo")
             }
         }
+        args.push("--disable-reminders")
+        args.push("--no-session-log")
         args.push("--user-input-auto-resolve")
         if !model.is_empty() {
             args.push("--model")
@@ -391,6 +356,69 @@ pub fn cli_env_with_provider_key(cli_id: str, api_key: str, base_env: Vec<ShellE
     env
 }
 
+/// Returns `true` when `temp_dir` equals or lies inside `workspace_dir` (case-insensitive on Windows).
+/// Muse refuses to start if `TMPDIR`/`TEMP`/`TMP` resolves inside the configured workspace root.
+pub fn muse_temp_inside_workspace(workspace_dir: str, temp_dir: str) -> bool {
+    let w = workspace_dir.trim()
+    let t = temp_dir.trim()
+    if w.is_empty() || t.is_empty() { return false }
+    let norm: fn(str) -> str = { p: str =>
+        let s = std.text.ascii_lower_str(p.replace("/", "\\"))
+        while s.len() > 3u64 && s.ends_with("\\") {
+            let cut: view str = s[0u64..(s.len() - 1u64)]
+            s = cut.to_owned()
+        }
+        s
+    }
+    let wn = norm(w)
+    let tn = norm(t)
+    if wn == tn { return true }
+    let prefix = if wn.ends_with("\\") { wn } else { "${wn}\\" }
+    tn.starts_with(prefix)
+}
+
+priv fn muse_safe_temp_overrides(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ShellEnvVar> needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return [] }
+    let ws_raw = workspace.trim()
+    let ws_abs = if ws_raw.is_empty() || ws_raw == "." {
+        std.sys.Fs.resolve(".") ?? ws_raw.clone()
+    } else {
+        std.sys.Fs.resolve(ws_raw) ?? ws_raw.clone()
+    }
+    let need_alt = for e in base_env {
+        let k = std.text.ascii_lower_str(e.key)
+        if k == "tmpdir" || k == "temp" || k == "tmp" {
+            if muse_temp_inside_workspace(ws_abs, e.value) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !need_alt { return [] }
+    let alt = "C:\\Temp\\muse"
+    let _ = std.sys.Fs.make_dir_all(alt) ?? ()
+    [
+        ShellEnvVar { key: "TEMP", value: alt.clone() },
+        ShellEnvVar { key: "TMP", value: alt.clone() },
+        ShellEnvVar { key: "TMPDIR", value: alt },
+    ]
+}
+
+/// Returns a safe, neutral working directory for workspace-independent Muse probes
+/// (`exec --list-models`, `usage --json`) so running Crimson from `%USERPROFILE%` or `C:\`
+/// never triggers Muse's `TMPDIR inside workspace` startup refusal.
+priv fn muse_neutral_probe_dir(workspace: str, base_env: Vec<ShellEnvVar>) -> str needs { std.sys.Fs } {
+    if resolve_cli_for_id("muse", base_env) is .Some(bin_path) {
+        let flavor = std.path.host_flavor()
+        let parent = std.path.parent_in(flavor, bin_path) ?? ""
+        if !parent.is_empty() {
+            return parent
+        }
+    }
+    workspace.clone()
+}
+
 priv fn build_resolved_cli_command(
     cli_id: str,
     argv: Vec<str>,
@@ -408,7 +436,12 @@ priv fn build_resolved_cli_command(
     for i in 1..argv.len() {
         run_argv.push(argv[i].clone())
     }
-    .Ok(build_external_command(sh, [], run_argv, timeout_ns))
+    let extra_env = if cli_id == "muse" {
+        muse_safe_temp_overrides(workspace, base_env)
+    } else {
+        []
+    }
+    .Ok(build_external_command(sh, extra_env, run_argv, timeout_ns))
 }
 
 /// Probes `opencode models` to pick a verified zero-key OpenCode fallback model (prefers `opencode/big-pickle`).
@@ -540,7 +573,8 @@ pub fn parse_muse_models_text(raw: str) -> Vec<ModelEntry> {
 
 /// Lists models from the Muse (`muse exec --list-models`).
 pub fn list_muse_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process } {
-    let cmd = match build_resolved_cli_command("muse", ["muse", "exec", "--list-models"], workspace, base_env, 20_000_000_000u64) {
+    let probe_dir = muse_neutral_probe_dir(workspace, base_env)
+    let cmd = match build_resolved_cli_command("muse", ["muse", "exec", "--list-models"], probe_dir, base_env, 15_000_000_000u64) {
         .Ok(c) => c,
         .Err(_) => return [],
     }
@@ -608,7 +642,8 @@ pub fn parse_muse_usage_json(raw: str) -> MuseQuota {
 /// Fetches Muse's subscription allowance via `muse usage --json`.
 /// Fails soft to an unavailable quota (CLI missing, signed out, bad output).
 pub fn fetch_muse_quota(workspace: str, base_env: Vec<ShellEnvVar>) -> MuseQuota needs { std.sys.Fs, std.sys.Process } {
-    let cmd = match build_resolved_cli_command("muse", ["muse", "usage", "--json"], workspace, base_env, 20_000_000_000u64) {
+    let probe_dir = muse_neutral_probe_dir(workspace, base_env)
+    let cmd = match build_resolved_cli_command("muse", ["muse", "usage", "--json"], probe_dir, base_env, 15_000_000_000u64) {
         .Ok(c) => c,
         .Err(_) => return MuseQuota { reason: "Muse was not found on PATH." },
     }
@@ -660,19 +695,47 @@ pub fn muse_quota_status(q: MuseQuota) -> str {
 }
 
 /// Every locally-installed CLI model catalog the picker can enumerate.
-/// Order matters: the active Antigravity backend first, then OpenCode, Muse.
-pub fn discover_cli_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process } {
+/// Probes Antigravity, OpenCode, and Muse in parallel so slow probes never delay Muse/OpenCode,
+/// while preserving deterministic display order (Antigravity, OpenCode, Muse).
+pub fn discover_cli_models(workspace: str, base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let agy_ws = workspace.clone()
+    let agy_env = base_env.clone()
+    let oc_ws = workspace.clone()
+    let oc_env = base_env.clone()
+    let muse_ws = workspace.clone()
+    let muse_env = base_env.clone()
+
+    let agy_list: Vec<ModelEntry> = []
+    let oc_list: Vec<ModelEntry> = []
+    let muse_list: Vec<ModelEntry> = []
+    scope {
+        let t_agy = fork { list_agy_models(agy_ws, agy_env) }
+        let t_oc = fork { list_opencode_models(oc_ws, oc_env) }
+        let t_muse = fork { list_muse_models(muse_ws, muse_env) }
+        agy_list = std.tasks.Task.join_ok(move t_agy)
+        oc_list = std.tasks.Task.join_ok(move t_oc)
+        muse_list = std.tasks.Task.join_ok(move t_muse)
+    }
+
     let all: Vec<ModelEntry> = []
-    for m in list_agy_models(workspace, base_env) {
+    for m in agy_list {
         all.push(m.clone())
     }
-    for m in list_opencode_models(workspace, base_env) {
+    for m in oc_list {
         all.push(m.clone())
     }
-    for m in list_muse_models(workspace, base_env) {
+    for m in muse_list {
         all.push(m.clone())
     }
     all
+}
+
+test "muse temp inside workspace detects userprofile and ignores project subdirs" {
+    assert muse_temp_inside_workspace("C:\\Users\\c0dec", "C:\\Users\\c0dec\\AppData\\Local\\Temp")
+    assert muse_temp_inside_workspace("c:/users/c0dec/", "C:\\Users\\c0dec\\AppData\\Local\\Temp\\")
+    assert muse_temp_inside_workspace("C:\\Users\\c0dec\\AppData\\Local\\Temp", "C:\\Users\\c0dec\\AppData\\Local\\Temp")
+    assert !muse_temp_inside_workspace("C:\\Users\\c0dec\\OneDrive\\Desktop\\crimson", "C:\\Users\\c0dec\\AppData\\Local\\Temp")
+    assert !muse_temp_inside_workspace("C:\\Users\\c0dec", "C:\\Temp\\muse")
 }
 
 test "agy models output parses tab separated id and display name" {

@@ -260,3 +260,18 @@ test "harness durable branching tree sessions compaction fork jsonl and crash-sa
         assert ready1[0].id == t2
     }
 }
+
+test "durable sqlite busy retry schedule uses bounded jittered exponential backoff" {
+    let sched = durable_busy_retry_schedule()
+    let steps = schedule.dry_run(sched, 0u64, 32u64, 42u64)
+    assert steps.len() == 11u64
+    for st in steps {
+        match st {
+            .Continue { delay_ns, .. } => {
+                assert delay_ns >= schedule.ms(10u64)
+                assert delay_ns <= schedule.ms(350u64)
+            }
+            .Done => assert false
+        }
+    }
+}

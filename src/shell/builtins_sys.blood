@@ -80,25 +80,25 @@ priv fn builtin_open(s: ShellState, args: Vec<str>) -> StageResult needs { std.s
         return StageResult { code: 1, stdout: "", stderr: "open: blocked in read-only mode\n" }
     }
     let target = args[1]
-    if target.starts_with("http://") || target.starts_with("https://") {
-        let ok = open_system_browser(target)
-        return StageResult { code: if ok { 0 } else { 1 }, stdout: if ok { "Opened $target\n" } else { "" }, stderr: if ok { "" } else { "open: failed to launch browser\n" } }
-    }
-    let host_target = match shell_resolve_path(s, target) {
-        .Ok((h, _)) => h
-        .Err(e) => return StageResult { code: 1, stdout: "", stderr: "open: $e\n" }
+    let launch_arg = if target.starts_with("http://") || target.starts_with("https://") {
+        target.clone()
+    } else {
+        match shell_resolve_path(s, target) {
+            .Ok((h, _)) => h
+            .Err(e) => return StageResult { code: 1, stdout: "", stderr: "open: $e\n" }
+        }
     }
     let cmd = if std.os.target() is .Windows {
         let c = std.sys.command("explorer.exe")
-        c.args = [host_target]
+        c.args = [launch_arg]
         c
     } else if std.os.target() is .MacOs {
         let c = std.sys.command("open")
-        c.args = [host_target]
+        c.args = [launch_arg]
         c
     } else {
         let c = std.sys.command("xdg-open")
-        c.args = [host_target]
+        c.args = [launch_arg]
         c
     }
     cmd.timeout_ns = 5_000_000_000u64

@@ -43,22 +43,16 @@ pub fn pop_jsonrpc_response_by_id(mut accum: std.bytes.Bytes, target_id: u64) ->
             if frame_end > raw.len() { break }
             let body_v: view str = raw[body_start..frame_end]
             let candidate = body_v.to_owned().trim()
-            if candidate.starts_with("{") {
-                let buf = std.bytes.Bytes.new()
-                buf.push_str(candidate)
-                let cur = std.json.Cursor.new(buf.view_of())
-                let id = cur.u64_or("id", 0) ?? 0
-                if id == target_id && (try cur.raw()) is .Ok(_) {
-                    let tail = if frame_end < raw.len() {
-                        let tv: view str = raw[frame_end..]
-                        tv.to_owned()
-                    } else {
-                        ""
-                    }
-                    accum.clear()
-                    if !tail.is_empty() { accum.push_str(tail) }
-                    return .Some(candidate)
+            if jsonrpc_response_matches_id(candidate, target_id) {
+                let tail = if frame_end < raw.len() {
+                    let tv: view str = raw[frame_end..]
+                    tv.to_owned()
+                } else {
+                    ""
                 }
+                accum.clear()
+                if !tail.is_empty() { accum.push_str(tail) }
+                return .Some(candidate)
             }
             pos = frame_end
             continue
@@ -80,22 +74,16 @@ pub fn pop_jsonrpc_response_by_id(mut accum: std.bytes.Bytes, target_id: u64) ->
             } else {
                 t
             }
-            if candidate.starts_with("{") {
-                let buf = std.bytes.Bytes.new()
-                buf.push_str(candidate)
-                let cur = std.json.Cursor.new(buf.view_of())
-                let id = cur.u64_or("id", 0) ?? 0
-                if id == target_id && (try cur.raw()) is .Ok(_) {
-                    let tail = if next_pos < raw.len() {
-                        let tv: view str = raw[next_pos..]
-                        tv.to_owned()
-                    } else {
-                        ""
-                    }
-                    accum.clear()
-                    if !tail.is_empty() { accum.push_str(tail) }
-                    return .Some(candidate)
+            if jsonrpc_response_matches_id(candidate, target_id) {
+                let tail = if next_pos < raw.len() {
+                    let tv: view str = raw[next_pos..]
+                    tv.to_owned()
+                } else {
+                    ""
                 }
+                accum.clear()
+                if !tail.is_empty() { accum.push_str(tail) }
+                return .Some(candidate)
             }
         }
         pos = next_pos

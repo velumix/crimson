@@ -1,9 +1,9 @@
 namespace crimson
 
-/// Queues a `muse usage --json` refresh when Muse is the active provider.
-/// De-duped while a fetch is in flight; stale replies are dropped by request id.
-priv fn dispatch_muse_quota_refresh(mut s: AppState, dispatch: (move WorkerJob) -> ()) {
-    if s.cfg.provider != .CliMuse || s.muse_quota_loading { return }
+/// Queues a `muse usage --json` refresh when Muse is the active provider or explicitly requested
+/// (e.g. when browsing Muse in the model picker). De-duped while a fetch is in flight.
+priv fn dispatch_muse_quota_refresh(mut s: AppState, force: bool, dispatch: (move WorkerJob) -> ()) {
+    if (!force && s.cfg.provider != .CliMuse) || s.muse_quota_loading { return }
     s.muse_quota_loading = true
     s.muse_quota_request_id = s.next_request_id
     s.next_request_id += 1
@@ -56,11 +56,15 @@ priv fn handle_worker_msg(
             s.notice = report.summary
             .Redraw
         }
-        .ModelsLoaded { request_id, entries } => {
+        .ModelsLoaded { request_id, entries, done } => {
             if request_id == s.models_request_id {
                 s.opencode_models = entries
-                s.models_loading = false
-                s.model_selected = 0
+                if done {
+                    s.models_loading = false
+                }
+                if !s.show_model_picker {
+                    s.model_selected = 0
+                }
             }
             .Redraw
         }
@@ -251,7 +255,7 @@ priv fn handle_worker_msg(
                 })
             }
             // The finished turn consumed Muse allowance; refresh quota left.
-            dispatch_muse_quota_refresh(mut s, dispatch)
+            dispatch_muse_quota_refresh(mut s, false, dispatch)
             .Redraw
         }
         .TurnCancelled { request_id, session_id: _ } => {

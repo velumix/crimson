@@ -47,6 +47,7 @@ pub fn run_headless_agent_turn(
 
     for turn_idx in 0..max_turns {
         let turn_res: Result<LlmTurn, str> = if cli_provider_id(cfg.provider) is .Some(cli_id) {
+            let cli_env = cli_env_with_provider_key(cli_id, cfg.api_key, shell.base_env)
             let prompt = build_cli_chat_prompt(cfg, history, workspace_ctx, git_branch)
             let spec = CliRunSpec {
                 cli_id,
@@ -60,7 +61,7 @@ pub fn run_headless_agent_turn(
             }
             match stream_cli_turn(
                 spec,
-                shell.base_env,
+                cli_env,
                 300u64,
                 { delta =>
                     if json_stream {
@@ -82,7 +83,7 @@ pub fn run_headless_agent_turn(
                 .Err(e) => .Err(e)
             }
         } else {
-            stream_llm_turn(
+            match stream_llm_turn(
                 cfg,
                 history,
                 workspace_ctx,
@@ -90,7 +91,19 @@ pub fn run_headless_agent_turn(
                 { delta => if json_stream { rpc_emit_text_event("text_delta", "delta", delta) } },
                 { th => if json_stream { rpc_emit_text_event("thinking_delta", "delta", th) } },
                 { => false },
-            )
+            ) {
+                .Ok(llm_turn) => {
+                    if cfg.code_mode && !llm_turn.cancelled && llm_turn.tool_calls.is_empty() {
+                        let (clean_text, inline_calls) = extract_cli_codemode_calls(llm_turn.text)
+                        if !inline_calls.is_empty() {
+                            llm_turn.text = clean_text
+                            llm_turn.tool_calls = inline_calls
+                        }
+                    }
+                    .Ok(llm_turn)
+                }
+                .Err(e) => .Err(e)
+            }
         }
         let _ = turn_idx
         let turn = match turn_res {
@@ -176,7 +189,7 @@ pub fn run_headless_agent_turn(
             }
             history.push(ChatMessage {
                 role: .Tool,
-                content: out.body.clone(),
+                content: format_tool_result_for_model(out),
                 tool_name: tc.name.clone(),
                 tool_call_id: tc.id.clone(),
             })
@@ -373,7 +386,7 @@ priv fn run_rpc_loop_with_db(mut cfg: Config) -> u8 needs {
                 rpc_emit_line(encode_rpc_response(id, "list_models", true, b.to_str() ?? "{}", ""))
             }
             .ListTasks { id } => {
-                let tasks = durable_list_tasks() ?? []
+                let tasks = durable_list_tasks_at(durable_tasks_db_path(cfg.workspace)) ?? []
                 let txt = format_durable_tasks(tasks)
                 let b = std.bytes.Bytes.new()
                 b.push_str("{\"count\":")
@@ -385,14 +398,14 @@ priv fn run_rpc_loop_with_db(mut cfg: Config) -> u8 needs {
             }
             .CreateTask { id, title, prompt, depends_on, assigned_cli } => {
                 let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
-                match try durable_create_task(NewDurableTask { title, prompt, depends_on, assigned_cli }, ts) {
+                match try durable_create_task_at(durable_tasks_db_path(cfg.workspace), NewDurableTask { title, prompt, depends_on, assigned_cli }, ts) {
                     .Ok(tid) => rpc_emit_line(encode_rpc_response(id, "create_task", true, "{\"task_id\":$tid}", ""))
                     .Err(e) => rpc_emit_line(encode_rpc_response(id, "create_task", false, "", "$e"))
                 }
             }
             .UpdateTask { id, task_id, status, summary } => {
                 let ts = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
-                match try durable_update_task_status(task_id, status, summary, false, ts) {
+                match try durable_update_task_status_at(durable_tasks_db_path(cfg.workspace), task_id, status, summary, false, ts) {
                     .Ok(_) => rpc_emit_line(encode_rpc_response(id, "update_task", true, "{\"task_id\":$task_id}", ""))
                     .Err(e) => rpc_emit_line(encode_rpc_response(id, "update_task", false, "", "$e"))
                 }
@@ -611,7 +624,7 @@ pub fn run_rpc_mode(mut cfg: Config) -> u8 needs {
 } {
     let db_path = cfg.db_path.clone()
     try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+        provide { sql.sqlite.Open(db_path, durable_sqlite_open_options()) } {
             run_rpc_loop_with_db(mut cfg)
         }
     } catch {

@@ -1,10 +1,108 @@
 namespace crimson
 
+/// Computes whether byte offset `pos` lies inside a markdown fenced code block (```` ``` ```` or `~~~`).
+/// Prevents quoted prompt templates or prose examples inside code fences from falsely executing.
+priv fn is_inside_markdown_fence(raw_text: str, target_pos: u64) -> bool {
+    let n = raw_text.len()
+    let lim = if target_pos < n { target_pos } else { n }
+    let in_fence = false
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < lim {
+        // Find end of current line
+        let line_end = i
+        while line_end < n && raw_text.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        // Only inspect fence lines that start before `target_pos`
+        let p = i
+        let spaces: u64 = 0u64
+        while p < line_end && spaces < 3u64 && raw_text.byte(p) == ' ' {
+            p += 1u64
+            spaces += 1u64
+        }
+        if p < line_end {
+            let b = raw_text.byte(p)
+            if b == '`' || b == '~' {
+                let run: u64 = 0u64
+                while p + run < line_end && raw_text.byte(p + run) == b {
+                    run += 1u64
+                }
+                if run >= 3u64 {
+                    if !in_fence {
+                        in_fence = true
+                        fence_ch = b
+                        fence_len = run
+                    } else if b == fence_ch && run >= fence_len {
+                        // Closing fence must have only optional trailing whitespace
+                        let q = p + run
+                        let only_ws = true
+                        while q < line_end {
+                            let qb = raw_text.byte(q)
+                            if qb != ' ' && qb != '\t' && qb != '\r' {
+                                only_ws = false
+                                break
+                            }
+                            q += 1u64
+                        }
+                        if only_ws {
+                            in_fence = false
+                            fence_ch = 0u8
+                            fence_len = 0u64
+                        }
+                    }
+                }
+            }
+        }
+        i = if line_end < n { line_end + 1u64 } else { n }
+    }
+    in_fence
+}
+
+/// Finds a closing XML tag `</name>` case-insensitively with optional whitespace before `>`,
+/// returning `(close_start, close_end_exclusive)`.
+priv fn find_closing_xml_tag(raw_text: str, from: u64, tag_lower: str) -> Option<(u64, u64)> {
+    let low = std.text.ascii_lower_str(raw_text)
+    let needle = "</${tag_lower}"
+    let pos = from
+    let n = low.len()
+    while pos < n {
+        let found = match try low.find_from(needle, pos) {
+            .Ok(idx) => idx
+            .Err(_) => return .None
+        }
+        let q = found + needle.len()
+        while q < n && (low.byte(q) == ' ' || low.byte(q) == '\t' || low.byte(q) == '\r' || low.byte(q) == '\n') {
+            q += 1u64
+        }
+        if q < n && low.byte(q) == '>' {
+            return .Some((found, q + 1u64))
+        }
+        pos = found + 1u64
+    }
+    .None
+}
+
+/// Formats a `ToolOutput` with explicit `ok`, `summary`, and `body` fields so multi-turn
+/// model continuations always receive full structured feedback and never drop empty bodies.
+pub fn format_tool_result_for_model(out: ToolOutput) -> str {
+    let ok_s = if out.ok { "true" } else { "false" }
+    let b = out.body.trim()
+    if b.is_empty() {
+        "ok: ${ok_s}\nsummary: ${out.summary}\nbody: (empty)"
+    } else {
+        "ok: ${ok_s}\nsummary: ${out.summary}\nbody:\n${b}"
+    }
+}
+
 /// Extracts `<run_blood>...</run_blood>` and `<sdk_docs>...</sdk_docs>` (or `<sdk_docs/>`) tool calls
-/// emitted by local AI CLI backends during multi-turn Blood Code Mode, returning `(clean_text, calls)`.
+/// emitted by local AI CLI or HTTP backends during multi-turn Blood Code Mode, returning `(clean_text, calls)`.
 pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
     let calls: Vec<ToolCall> = []
-    if !raw_text.contains("<run_blood") && !raw_text.contains("<sdk_docs") {
+    let low_text = std.text.ascii_lower_str(raw_text)
+    if !low_text.contains("<run_blood") && !low_text.contains("<sdk_docs") {
         return (raw_text.clone(), calls)
     }
 
@@ -14,8 +112,8 @@ pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
     let call_seq: u64 = 1
 
     while pos < n {
-        let next_rb = try raw_text.find_from("<run_blood", pos)
-        let next_sd = try raw_text.find_from("<sdk_docs", pos)
+        let next_rb = try low_text.find_from("<run_blood", pos)
+        let next_sd = try low_text.find_from("<sdk_docs", pos)
         let best_pos: Option<u64> = .None
         let is_rb = false
         match (next_rb, next_sd) {
@@ -47,13 +145,14 @@ pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
             break
         }
 
-        // Ignore inline quoted/backticked mentions like `<run_blood>` in prose
+        // Ignore inline quoted/backticked mentions and examples inside markdown code fences
         let quoted_prev = if tag_start > 0u64 {
             let prev_b = raw_text.byte(tag_start - 1u64)
             prev_b == '`' || prev_b == '"' || prev_b == '\''
         } else {
             false
         }
+        let in_fence = is_inside_markdown_fence(raw_text, tag_start)
         let open_end = match try raw_text.find_from(">", tag_start) {
             .Ok(gt) => gt
             .Err(_) => {
@@ -73,7 +172,7 @@ pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
             false
         }
 
-        if quoted_prev || !valid_delim {
+        if quoted_prev || in_fence || !valid_delim {
             let adv = tag_start + 1u64
             let seg: view str = raw_text[pos..adv]
             clean.push_str(seg.to_owned())
@@ -93,15 +192,12 @@ pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
                 pos = adv
                 continue
             }
-            let close_start = match try raw_text.find_from("</run_blood>", open_end + 1u64) {
-                .Ok(cs) => cs
-                .Err(_) => {
-                    let adv = open_end + 1u64
-                    let seg: view str = raw_text[pos..adv]
-                    clean.push_str(seg.to_owned())
-                    pos = adv
-                    continue
-                }
+            let .Some((close_start, close_end)) = find_closing_xml_tag(raw_text, open_end + 1u64, "run_blood") else {
+                let adv = open_end + 1u64
+                let seg: view str = raw_text[pos..adv]
+                clean.push_str(seg.to_owned())
+                pos = adv
+                continue
             }
             let before_v: view str = raw_text[pos..tag_start]
             clean.push_str(before_v.to_owned())
@@ -140,7 +236,7 @@ pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
                     call_seq += 1u64
                 }
             }
-            pos = close_start + 12u64
+            pos = close_end
         } else {
             let block_end: u64 = open_end + 1u64
             let flt = ""
@@ -151,19 +247,16 @@ pub fn extract_cli_codemode_calls(raw_text: str) -> (str, Vec<ToolCall>) {
                     flt = fs
                 }
             } else {
-                let close_start = match try raw_text.find_from("</sdk_docs>", open_end + 1u64) {
-                    .Ok(cs) => cs
-                    .Err(_) => {
-                        let adv = open_end + 1u64
-                        let seg: view str = raw_text[pos..adv]
-                        clean.push_str(seg.to_owned())
-                        pos = adv
-                        continue
-                    }
+                let .Some((close_start, close_end)) = find_closing_xml_tag(raw_text, open_end + 1u64, "sdk_docs") else {
+                    let adv = open_end + 1u64
+                    let seg: view str = raw_text[pos..adv]
+                    clean.push_str(seg.to_owned())
+                    pos = adv
+                    continue
                 }
                 let inner_v: view str = raw_text[(open_end + 1u64)..close_start]
                 flt = inner_v.to_owned().trim()
-                block_end = close_start + 11u64
+                block_end = close_end
             }
             let before_v: view str = raw_text[pos..tag_start]
             clean.push_str(before_v.to_owned())
@@ -225,7 +318,7 @@ pub fn build_cli_chat_prompt(
     if cfg.code_mode {
         out.push_str("Crimson Blood Code Mode is ACTIVE (capability-sandboxed Blood SDK, caps: [.Net, .Stdio, .Env]).\n")
         out.push_str("Available Blood Code Mode SDK (`namespace codemode`, each returns `ToolResp { ok, summary, body }`):\n")
-        out.push_str("  fs_list(path, recursive), fs_glob(pattern, path), fs_read(path, start_line, end_line), fs_search(query, is_regex, file_pattern, path), fs_write(path, content), fs_edit(path, target, replacement, replace_all), fs_delete(path), shell(command, timeout_sec), git_status(show_diff), web_fetch(url), cli_list(), cli_run(cli, prompt, model, timeout_sec), search_tools(query, limit), task_list(), task_create(title, prompt, depends_on, assigned_cli), task_update(task_id, status, summary), mcp_call(server, tool, args_json), println(s).\n")
+        out.push_str("  fs_list(path, recursive), fs_glob(pattern, path) [recursive, includes .crimson; '*.ext' or '**/*.ext'], fs_read(path, start_line, end_line), fs_search(query, is_regex, file_pattern, path), fs_write(path, content), fs_edit(path, target, replacement, replace_all), fs_delete(path), shell(command, timeout_sec), git_status(show_diff), web_fetch(url), cli_list(), cli_run(cli, prompt, model, timeout_sec), search_tools(query, limit), task_list(), task_create(title, prompt, depends_on, assigned_cli), task_update(task_id, status, summary), mcp_call(server, tool, args_json), println(s).\n")
         out.push_str("To execute Blood Code Mode directly via Crimson's bridge, emit a block in your reply and stop after the closing tag:\n")
         out.push_str(r#"<run_blood>
 let g = fs_glob("*.blood", ".")

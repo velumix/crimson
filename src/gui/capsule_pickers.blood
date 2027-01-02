@@ -210,6 +210,7 @@ pub fn draw_capsule_model_picker(s: GuiState, mut v: ui.View<GuiMsg>, c: GuiColo
             v.on_key(.Escape, ui.Mods {}, .CloseModelPicker)
 
             v.text("cnt", "${total}", hint_st)
+            v.button_styled("cm_refresh", if s.app.models_loading { "…" } else { "↻" }, close_st, .RefreshModels)
             v.button_styled("cm_close", "×", close_st, .CloseModelPicker)
         }
         v.rect("cm_hdiv", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })

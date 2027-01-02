@@ -98,8 +98,10 @@ pub enum AppMsg {
     ShowModels { filter: str }
     OpenModelPicker
     CloseModelPicker
+    RefreshModelsNow
+    RefreshMuseQuotaNow
     SelectModelEntry { provider: str, model: str, base_url: str }
-    ModelsLoaded { request_id: u64, entries: Vec<ModelEntry> }
+    ModelsLoaded { request_id: u64, entries: Vec<ModelEntry>, done: bool = true }
     MuseQuotaLoaded { request_id: u64, quota: MuseQuota }
     ShowTasks
     CycleTheme
@@ -372,7 +374,7 @@ pub fn run_agent_request(
                 }
             }
         } else {
-            stream_llm_turn(
+            match stream_llm_turn(
                 working_cfg,
                 working_history,
                 req.workspace_ctx,
@@ -380,7 +382,19 @@ pub fn run_agent_request(
                 { delta => emit_msg(tx, waker, .StreamDelta { request_id: rid, text: delta.clone() }) },
                 { thought => emit_msg(tx, waker, .ThinkingDelta { request_id: rid, text: thought.clone() }) },
                 { => is_cancelled(cancel_flag, rid) },
-            )
+            ) {
+                .Ok(llm_turn) => {
+                    if working_cfg.code_mode && !llm_turn.cancelled && llm_turn.tool_calls.is_empty() {
+                        let (clean_text, inline_calls) = extract_cli_codemode_calls(llm_turn.text)
+                        if !inline_calls.is_empty() {
+                            llm_turn.text = clean_text
+                            llm_turn.tool_calls = inline_calls
+                        }
+                    }
+                    .Ok(llm_turn)
+                }
+                .Err(e) => .Err(e)
+            }
         }
 
         let turn = match turn_res {
@@ -531,7 +545,7 @@ pub fn run_agent_request(
             working_history.push(ChatMessage {
                 session_id: sid,
                 role: .Tool,
-                content: out.body.clone(),
+                content: format_tool_result_for_model(out),
                 tool_name: tc.name.clone(),
                 tool_call_id: tc.id.clone(),
             })

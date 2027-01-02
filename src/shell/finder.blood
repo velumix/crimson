@@ -344,6 +344,15 @@ priv fn sort_ranked_hits(mut hits: Vec<RankedHit>, catalog: Vec<CommandCandidate
     }
 }
 
+priv fn finder_fuzzy_score(mut matcher: fuzzy.Matcher, needle: str, hay: str) -> Option<i64> {
+    if needle.is_empty() { return .Some(0i64) }
+    let nb = std.bytes.Bytes.new()
+    nb.push_str(needle)
+    let hb = std.bytes.Bytes.new()
+    hb.push_str(hay)
+    matcher.score_only(nb.view_of(), hb.view_of())
+}
+
 /// Ranks `catalog` candidates for `query`, returning matched indices into `catalog`.
 pub fn rank_command_candidates(catalog: Vec<CommandCandidate>, query: str) -> Vec<u64> {
     let q_raw = query.trim()
@@ -351,6 +360,7 @@ pub fn rank_command_candidates(catalog: Vec<CommandCandidate>, query: str) -> Ve
     let query_has_path = q_low.contains("/") || q_low.contains("\\") || q_low.contains(":")
     let lower_names: Vec<str> = []
     let hits: Vec<RankedHit> = []
+    let matcher = fuzzy.Matcher.new(.Smart)
 
     for i in 0..catalog.len() {
         let c = catalog[i]
@@ -366,12 +376,12 @@ pub fn rank_command_candidates(catalog: Vec<CommandCandidate>, query: str) -> Ve
                 hits.push(RankedHit { cand_idx: i, tier: 0u8, origin_prio: prio, score: 0i64 })
             } else if name_low.starts_with(q_low) || label_low.starts_with(q_low) || (match_ins && ins_low.starts_with(q_low)) {
                 hits.push(RankedHit { cand_idx: i, tier: 1u8, origin_prio: prio, score: 0i64 })
-            } else if best_opt_i64(tui.fuzzy_score(q_raw, c.name), tui.fuzzy_score(q_raw, c.insert_text)) is .Some(sc2) {
+            } else if best_opt_i64(finder_fuzzy_score(mut matcher, q_raw, c.name), finder_fuzzy_score(mut matcher, q_raw, c.insert_text)) is .Some(sc2) {
                 hits.push(RankedHit { cand_idx: i, tier: 2u8, origin_prio: prio, score: sc2 })
             } else {
                 let s3 = best_opt_i64(
-                    best_opt_i64(tui.fuzzy_score(q_raw, c.display_label), tui.fuzzy_score(q_raw, c.origin)),
-                    tui.fuzzy_score(q_raw, c.detail),
+                    best_opt_i64(finder_fuzzy_score(mut matcher, q_raw, c.display_label), finder_fuzzy_score(mut matcher, q_raw, c.origin)),
+                    finder_fuzzy_score(mut matcher, q_raw, c.detail),
                 )
                 if s3 is .Some(sc3) { hits.push(RankedHit { cand_idx: i, tier: 3u8, origin_prio: prio, score: sc3 }) }
             }

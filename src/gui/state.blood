@@ -120,6 +120,7 @@ pub enum GuiMsg {
     OpenModelPicker
     ToggleModelPicker
     CloseModelPicker
+    RefreshModels
     SelectModelProvider { provider: str }
     CycleModelProvider { delta: i64 }
     SetModelQuery { query: str }
@@ -897,11 +898,15 @@ pub fn gui_filtered_sessions(s: GuiState) -> Vec<SessionSummary> {
     if q.is_empty() {
         return s.app.sessions.clone()
     }
-    let out: Vec<SessionSummary> = []
+    let lines: Vec<str> = []
     for item in s.app.sessions {
-        if tui.fuzzy_score(q, item.title) is .Some(_) || tui.fuzzy_score(q, item.model) is .Some(_) {
-            out.push(item.clone())
-        }
+        lines.push("${item.title} ${item.model}")
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let ranked = matcher.rank_lines(q, lines.view_of(), 0u64, .Fuzzy)
+    let out: Vec<SessionSummary> = []
+    for r in ranked {
+        out.push(s.app.sessions[r.index].clone())
     }
     out
 }

@@ -56,6 +56,190 @@ priv struct DurableIdRow {
     id: i64
 }
 
+/// Default resilient SQLite open options for Crimson (WAL + 2 readers on POSIX + 10s busy timeout).
+pub fn durable_sqlite_open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions {
+        readers: 2u64,
+        busy_ms: 10_000u64,
+    }
+}
+
+/// Dedicated short-lived SQLite path for the Pi-Durable task graph (`.crimson/tasks.db`).
+/// Keeping tasks separate from `.crimson/sessions.db` guarantees Crimson's long-lived GUI/TUI
+/// session store never blocks Blood Code Mode (`task_list`/`task_create`/`task_update`) or
+/// concurrent `crimson task` CLI processes with `Error.Busy`.
+pub fn durable_tasks_db_path(workspace: str) -> str {
+    let flavor = std.path.host_flavor()
+    let ws = workspace.trim()
+    if ws.is_empty() || ws == "." {
+        ".crimson/tasks.db"
+    } else {
+        std.path.join_in(flavor, ws, ".crimson/tasks.db")
+    }
+}
+
+priv fn durable_tasks_ensure_table() needs { sql.Db } fails { sql.Error } {
+    // Check sqlite_master with a pure read first so read-only calls like `task_list()`
+    // never acquire a SQLite write lock once the schema exists.
+    let existing = sql.query_one<DurableIdRow>(
+        "SELECT COUNT(*) AS id FROM sqlite_master WHERE type = 'table' AND name = 'durable_tasks'",
+        [],
+    )?
+    if existing.id > 0i64 {
+        return
+    }
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS durable_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    depends_on TEXT NOT NULL DEFAULT '',
+    assigned_cli TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    result_summary TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+""")?
+}
+
+/// Native Blood `schedule.Schedule` for SQLite `Error.Busy` contention retries:
+/// exponential backoff starting at 20 ms, capped at 350 ms, equal jitter, up to 11 retries (12 total attempts).
+pub fn durable_busy_retry_schedule() -> schedule.Schedule {
+    let base = schedule.exponential(schedule.ms(20u64))
+    let capped = base.capped(schedule.ms(350u64)) ?? base
+    let jittered = capped.jittered(.Equal) ?? capped
+    jittered.with_recurs(11u64) ?? jittered
+}
+
+priv fn durable_busy_entropy() -> u64 needs { std.sys.Random } {
+    let rb = std.sys.Random.bytes(8u64) ?? []
+    let acc: u64 = 0x9E37_79B9_7F4A_7C15u64
+    for b in rb {
+        acc = (acc << 8u64) ^ b.to_u64()
+    }
+    acc
+}
+
+priv fn durable_busy_step_sleep(mut driver: schedule.Driver) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let step = driver.step(std.sys.Clock.now(), durable_busy_entropy(), .None)
+    match step {
+        .Continue { delay_ns, .. } => {
+            if delay_ns > 0u64 {
+                let capped_ns = if delay_ns > 5_000_000_000u64 { 5_000_000_000u64 } else { delay_ns }
+                std.sys.Clock.sleep(std.time.nanos(capped_ns))
+            }
+            true
+        }
+        .Done => false
+    }
+}
+
+/// Opens `db_path` briefly (WAL + 10s busy_timeout + native `schedule` backoff/jitter retry on `Error.Busy`),
+/// lists durable tasks, and closes the pool cleanly on return.
+pub fn durable_list_tasks_at(db_path: str) -> Vec<DurableTask> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let driver = durable_busy_retry_schedule().start_at(std.sys.Clock.now())
+    loop {
+        let res: Result<Vec<DurableTask>, sql.Error> = try {
+            provide { sql.sqlite.Open(db_path, durable_sqlite_open_options()) } {
+                durable_tasks_ensure_table()?
+                durable_list_tasks()?
+            }
+        }
+        match res {
+            .Ok(tasks) => return tasks.clone()
+            .Err(sql.Error.Busy) => {
+                if !durable_busy_step_sleep(mut driver) {
+                    fail sql.Error.Busy
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Opens `db_path` briefly (WAL + 10s busy_timeout + native `schedule` backoff/jitter retry on `Error.Busy`),
+/// inserts one durable task, and closes the pool cleanly on return.
+pub fn durable_create_task_at(
+    db_path: str,
+    spec: NewDurableTask,
+    now_s: i64,
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let driver = durable_busy_retry_schedule().start_at(std.sys.Clock.now())
+    loop {
+        let res: Result<i64, sql.Error> = try {
+            provide { sql.sqlite.Open(db_path, durable_sqlite_open_options()) } {
+                durable_tasks_ensure_table()?
+                durable_create_task(spec, now_s)?
+            }
+        }
+        match res {
+            .Ok(id) => return id
+            .Err(sql.Error.Busy) => {
+                if !durable_busy_step_sleep(mut driver) {
+                    fail sql.Error.Busy
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Opens `db_path` briefly (WAL + 10s busy_timeout + native `schedule` backoff/jitter retry on `Error.Busy`),
+/// updates one durable task status, and closes the pool cleanly on return.
+pub fn durable_update_task_status_at(
+    db_path: str,
+    task_id: i64,
+    status: str,
+    result_summary: str,
+    bump_attempt: bool,
+    now_s: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let driver = durable_busy_retry_schedule().start_at(std.sys.Clock.now())
+    loop {
+        let res: Result<(), sql.Error> = try {
+            provide { sql.sqlite.Open(db_path, durable_sqlite_open_options()) } {
+                durable_tasks_ensure_table()?
+                durable_update_task_status(task_id, status, result_summary, bump_attempt, now_s)?
+            }
+        }
+        match res {
+            .Ok(_) => return
+            .Err(sql.Error.Busy) => {
+                if !durable_busy_step_sleep(mut driver) {
+                    fail sql.Error.Busy
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Opens `db_path` briefly and recovers interrupted `running` tasks after a crash.
+pub fn durable_recover_interrupted_at(db_path: str, now_s: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let driver = durable_busy_retry_schedule().start_at(std.sys.Clock.now())
+    loop {
+        let res: Result<u64, sql.Error> = try {
+            provide { sql.sqlite.Open(db_path, durable_sqlite_open_options()) } {
+                durable_tasks_ensure_table()?
+                durable_recover_interrupted(now_s)?
+            }
+        }
+        match res {
+            .Ok(n) => return n
+            .Err(sql.Error.Busy) => {
+                if !durable_busy_step_sleep(mut driver) {
+                    fail sql.Error.Busy
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
 /// Creates tree-session and durable-task tables in SQLite alongside legacy `sessions`/`messages`.
 pub fn init_durable_db() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""

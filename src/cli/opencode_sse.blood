@@ -220,7 +220,14 @@ pub fn process_opencode_sse_payload(
             vec_push_unique_str(mut st.reasoning_part_ids, pid)
         } else if ptype == "text" {
             if vec_has_str(st.assistant_msg_ids, mid) {
+                let had_pid = vec_has_str(st.text_part_ids, pid)
                 vec_push_unique_str(mut st.text_part_ids, pid)
+                // Fallback when OpenCode sends complete text in `part.text` without delta frames
+                let ptxt = part.str_or("text", "") ?? ""
+                if !ptxt.is_empty() && st.full_text.is_empty() && !had_pid {
+                    st.full_text.push(ptxt)
+                    on_delta(ptxt)
+                }
             }
         } else if ptype == "step-finish" {
             let tok_opt = part.opt_field("tokens") ?? .None

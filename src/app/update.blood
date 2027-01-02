@@ -27,7 +27,17 @@ pub struct UpdateRelease {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-fn update_read_part(v: str, start: u64) -> (u64, u64) {
+priv fn strip_leading_v(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() > 0u64 && (t.byte(0u64) == 'v' || t.byte(0u64) == 'V') {
+        let rest: view str = t[1u64..]
+        rest.to_owned()
+    } else {
+        t
+    }
+}
+
+priv fn update_read_part(v: str, start: u64) -> (u64, u64) {
     let j = start
     let n = 0u64
     while j < v.len() {
@@ -42,23 +52,36 @@ fn update_read_part(v: str, start: u64) -> (u64, u64) {
     (n, j)
 }
 
-/// Parses the leading numeric `major.minor.patch` of a tag like `v0.3.1-rc1`.
+/// Parses a tag like `v0.3.1` or `0.3.1-rc.1` using Blood's native `semver.Version.parse`
+/// (with a lenient numeric fallback for non-SemVer tags like `v1.2`).
 pub fn update_version_tuple(v: str) -> (u64, u64, u64) {
-    let i = if v.len() > 0 && v.byte(0) == 118u8 { 1u64 } else { 0u64 } // leading 'v'
-    let (a, j1) = update_read_part(v, i)
-    let k = if j1 < v.len() && v.byte(j1) == 46u8 { j1 + 1u64 } else { j1 }
-    let (b, j2) = update_read_part(v, k)
-    let k2 = if j2 < v.len() && v.byte(j2) == 46u8 { j2 + 1u64 } else { j2 }
-    let (c, _j3) = update_read_part(v, k2)
+    let s = strip_leading_v(v)
+    if (try semver.Version.parse(s)) is .Ok(ver) {
+        return (ver.major, ver.minor, ver.patch)
+    }
+    let (a, j1) = update_read_part(s, 0u64)
+    let k = if j1 < s.len() && s.byte(j1) == 46u8 { j1 + 1u64 } else { j1 }
+    let (b, j2) = update_read_part(s, k)
+    let k2 = if j2 < s.len() && s.byte(j2) == 46u8 { j2 + 1u64 } else { j2 }
+    let (c, _j3) = update_read_part(s, k2)
     (a, b, c)
 }
 
+/// Returns `true` when `latest` has strictly greater SemVer 2.0.0 precedence than `current`
+/// (powered by Blood's native `semver` package, including pre-release ordering and build-metadata rules).
 pub fn update_is_newer(latest: str, current: str) -> bool {
-    let (la, lb, lc) = update_version_tuple(latest)
-    let (ca, cb, cc) = update_version_tuple(current)
-    if la != ca { return la > ca }
-    if lb != cb { return lb > cb }
-    lc > cc
+    let ls = strip_leading_v(latest)
+    let cs = strip_leading_v(current)
+    match (try semver.Version.parse(ls), try semver.Version.parse(cs)) {
+        (.Ok(lv), .Ok(cv)) => semver.Version.cmp_precedence(lv, cv) == .Greater
+        _ => {
+            let (la, lb, lc) = update_version_tuple(latest)
+            let (ca, cb, cc) = update_version_tuple(current)
+            if la != ca { return la > ca }
+            if lb != cb { return lb > cb }
+            lc > cc
+        }
+    }
 }
 
 pub fn update_hex(bytes: [u8]) -> str {
@@ -391,6 +414,12 @@ test "update semver comparison and checksum parsing" {
     assert update_is_newer("0.4.0", "0.3.9")
     assert !update_is_newer("0.3.0", "0.3.0")
     assert !update_is_newer("v0.2.9", "0.3.0")
+    // SemVer 2.0.0 §11 pre-release & build metadata precedence via Blood native `semver`
+    assert update_is_newer("v0.3.1", "0.3.1-rc.1")
+    assert update_is_newer("0.3.1-rc.2", "0.3.1-rc.1")
+    assert !update_is_newer("0.3.1-alpha.1", "0.3.1")
+    assert !update_is_newer("0.3.1+build.42", "0.3.1+build.1")
+    assert update_version_tuple("v1.2.3-beta.1+sha") == (1u64, 2u64, 3u64)
     let sums = "a1b2c3  crimson.exe\n99ff00 *crsh.exe\n"
     assert update_expected_hash(sums, "crimson.exe") == "a1b2c3"
     assert update_expected_hash(sums, "crsh.exe") == "99ff00"

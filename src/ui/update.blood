@@ -7,7 +7,7 @@ pub fn handle_app_msg(
     dispatch: (move WorkerJob) -> (),
     on_approve: bool -> (),
     on_cancel: u64 -> (),
-) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+) -> tui.Action needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
     match msg {
         .QuitApp => .Quit
         .NewSession => {
@@ -356,7 +356,7 @@ pub fn handle_app_msg(
                     })
                 }
                 if s.cfg.provider == .CliMuse {
-                    dispatch_muse_quota_refresh(mut s, dispatch)
+                    dispatch_muse_quota_refresh(mut s, false, dispatch)
                 }
                 let lbl = cli_display_name(provider_label(s.cfg.provider))
                 let cli_ready = cli_is_installed_in_list(s.detected_clis, preset)
@@ -420,8 +420,15 @@ pub fn handle_app_msg(
             s.show_model_picker = true
             s.model_query = ""
             s.model_selected = 0
-            // Lazily fetch OpenCode's full model list once per picker session.
-            if s.opencode_models.is_empty() && !s.models_loading {
+            let muse_installed = cli_is_installed_in_list(s.detected_clis, "muse")
+            let has_muse_models = for m in s.opencode_models {
+                if std.text.ascii_lower_str(m.provider) == "muse" { break true }
+            } else {
+                false
+            }
+            // Fetch live CLI & local models if not yet loaded, or if Muse is installed
+            // and has not populated any discovered models yet.
+            if (s.opencode_models.is_empty() || (muse_installed && !has_muse_models)) && !s.models_loading {
                 s.models_loading = true
                 s.models_request_id = s.next_request_id
                 s.next_request_id += 1
@@ -431,8 +438,30 @@ pub fn handle_app_msg(
                     base_env: s.shell.base_env.clone(),
                 })
             }
-            if s.cfg.provider == .CliMuse {
-                dispatch_muse_quota_refresh(mut s, dispatch)
+            if s.cfg.provider == .CliMuse || (muse_installed && !s.muse_quota.available) {
+                dispatch_muse_quota_refresh(mut s, true, dispatch)
+            }
+            .Redraw
+        }
+        .RefreshModelsNow => {
+            if !s.models_loading {
+                s.models_loading = true
+                s.models_request_id = s.next_request_id
+                s.next_request_id += 1
+                dispatch(.RefreshModels {
+                    request_id: s.models_request_id,
+                    workspace: s.cfg.workspace.clone(),
+                    base_env: s.shell.base_env.clone(),
+                })
+            }
+            if s.cfg.provider == .CliMuse || cli_is_installed_in_list(s.detected_clis, "muse") {
+                dispatch_muse_quota_refresh(mut s, true, dispatch)
+            }
+            .Redraw
+        }
+        .RefreshMuseQuotaNow => {
+            if s.cfg.provider == .CliMuse || cli_is_installed_in_list(s.detected_clis, "muse") {
+                dispatch_muse_quota_refresh(mut s, true, dispatch)
             }
             .Redraw
         }
@@ -457,7 +486,7 @@ pub fn handle_app_msg(
                     })
                 }
                 if s.cfg.provider == .CliMuse {
-                    dispatch_muse_quota_refresh(mut s, dispatch)
+                    dispatch_muse_quota_refresh(mut s, false, dispatch)
                 }
                 let needs_key = !is_cli_provider(s.cfg.provider)
                     && !s.cfg.explicit_local
@@ -476,7 +505,11 @@ pub fn handle_app_msg(
         }
         .ShowTasks => {
             s.show_palette = false
-            let tasks = durable_list_tasks() ?? []
+            let tasks = if s.tasks_use_file_db {
+                durable_list_tasks_at(durable_tasks_db_path(s.cfg.workspace)) ?? []
+            } else {
+                durable_list_tasks() ?? []
+            }
             persist_message(mut s, ChatMessage { role: .System, content: format_durable_tasks(tasks) })
             s.notice = "Displayed durable task graph (${tasks.len()} tasks)."
             .Redraw

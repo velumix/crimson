@@ -182,7 +182,7 @@ pub fn fs_list(path: str = ".", recursive: bool = false, max_entries: u64 = 200)
     b.push_str(",\"max_entries\":")
     b.push_u64(max_entries)
     b.push_byte('}')
-    sdk_call("list_files", b.to_str() ?? "{}")
+    sdk_call("fs_list", b.to_str() ?? "{}")
 }
 
 pub fn fs_glob(pattern: str, path: str = ".") -> ToolResp needs { std.sys.Net, std.sys.Env } {
@@ -192,7 +192,7 @@ pub fn fs_glob(pattern: str, path: str = ".") -> ToolResp needs { std.sys.Net, s
     b.push_str(",\"path\":")
     std.json.push_str(mut b, path)
     b.push_byte('}')
-    sdk_call("glob_files", b.to_str() ?? "{}")
+    sdk_call("fs_glob", b.to_str() ?? "{}")
 }
 
 pub fn fs_read(path: str, start_line: u64 = 1, end_line: u64 = 0) -> ToolResp needs { std.sys.Net, std.sys.Env } {
@@ -204,7 +204,7 @@ pub fn fs_read(path: str, start_line: u64 = 1, end_line: u64 = 0) -> ToolResp ne
     b.push_str(",\"end_line\":")
     b.push_u64(end_line)
     b.push_byte('}')
-    sdk_call("read_file", b.to_str() ?? "{}")
+    sdk_call("fs_read", b.to_str() ?? "{}")
 }
 
 pub fn fs_search(query: str, is_regex: bool = false, file_pattern: str = "", path: str = ".") -> ToolResp needs { std.sys.Net, std.sys.Env } {
@@ -218,7 +218,7 @@ pub fn fs_search(query: str, is_regex: bool = false, file_pattern: str = "", pat
     b.push_str(",\"path\":")
     std.json.push_str(mut b, path)
     b.push_byte('}')
-    sdk_call("search_files", b.to_str() ?? "{}")
+    sdk_call("fs_search", b.to_str() ?? "{}")
 }
 
 pub fn fs_write(path: str, content: str) -> ToolResp needs { std.sys.Net, std.sys.Env } {
@@ -228,7 +228,7 @@ pub fn fs_write(path: str, content: str) -> ToolResp needs { std.sys.Net, std.sy
     b.push_str(",\"content\":")
     std.json.push_str(mut b, content)
     b.push_byte('}')
-    sdk_call("write_file", b.to_str() ?? "{}")
+    sdk_call("fs_write", b.to_str() ?? "{}")
 }
 
 pub fn fs_edit(path: str, target: str, replacement: str, replace_all: bool = false) -> ToolResp needs { std.sys.Net, std.sys.Env } {
@@ -242,7 +242,7 @@ pub fn fs_edit(path: str, target: str, replacement: str, replace_all: bool = fal
     b.push_str(",\"replace_all\":")
     b.push_str(if replace_all { "true" } else { "false" })
     b.push_byte('}')
-    sdk_call("edit_file", b.to_str() ?? "{}")
+    sdk_call("fs_edit", b.to_str() ?? "{}")
 }
 
 pub fn fs_delete(path: str) -> ToolResp needs { std.sys.Net, std.sys.Env } {
@@ -250,7 +250,7 @@ pub fn fs_delete(path: str) -> ToolResp needs { std.sys.Net, std.sys.Env } {
     b.push_str("{\"path\":")
     std.json.push_str(mut b, path)
     b.push_byte('}')
-    sdk_call("delete_file", b.to_str() ?? "{}")
+    sdk_call("fs_delete", b.to_str() ?? "{}")
 }
 
 pub fn shell(command: str, timeout_sec: u64 = 45) -> ToolResp needs { std.sys.Net, std.sys.Env } {
@@ -260,7 +260,7 @@ pub fn shell(command: str, timeout_sec: u64 = 45) -> ToolResp needs { std.sys.Ne
     b.push_str(",\"timeout_sec\":")
     b.push_u64(timeout_sec)
     b.push_byte('}')
-    sdk_call("run_command", b.to_str() ?? "{}")
+    sdk_call("shell", b.to_str() ?? "{}")
 }
 
 pub fn git_status(show_diff: bool = false) -> ToolResp needs { std.sys.Net, std.sys.Env } {

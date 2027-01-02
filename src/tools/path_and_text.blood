@@ -145,6 +145,25 @@ priv fn should_skip_dir(name: str) -> bool {
     name == ".git" || name == ".crimson" || name == "target" || name == "node_modules" || name == ".blood" || name == "dist" || name == ".venv"
 }
 
+/// Heavy VCS/build/dependency directories skipped by `fs_glob` unless explicitly targeted in
+/// the pattern. Keeps `.crimson` and small hidden config dirs (e.g. `.crimson/codemode/*.blood`,
+/// `.github/...`) discoverable by default.
+priv fn should_skip_glob_dir(name: str, pattern_lower: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    let is_heavy = low == ".git" || low == "target" || low == "node_modules" || low == ".blood" || low == "dist" || low == ".venv"
+    if !is_heavy { return false }
+    // Allow traversing a heavy directory when the caller explicitly names it in the pattern
+    if pattern_lower == low || pattern_lower.starts_with("${low}/") || pattern_lower.contains("/${low}/") || pattern_lower.ends_with("/${low}") {
+        return false
+    }
+    true
+}
+
+priv fn is_sqlite_transient_file(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".db-wal") || low.ends_with(".db-shm") || low.ends_with(".db-journal")
+}
+
 priv fn is_likely_binary_name(name: str) -> bool {
     let low = std.text.ascii_lower_str(name)
     low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".pdb") || low.ends_with(".obj")
@@ -166,12 +185,12 @@ priv fn trunc_output(text: str, max_bytes: u64) -> str {
     "${head}\n... [truncated, ${text.len()} total bytes]"
 }
 
-/// Simple wildcard matcher (`*`, `?`) for glob_files and file_pattern filtering.
-pub fn glob_match(pattern: str, text: str) -> bool {
+/// Single-segment wildcard matcher (`*` and `?`, case-insensitive, does not cross `/`).
+priv fn glob_match_segment(pattern: str, text: str) -> bool {
     let p_bytes = std.bytes.Bytes.new()
-    p_bytes.push_str(std.text.ascii_lower_str(pattern))
+    p_bytes.push_str(pattern)
     let t_bytes = std.bytes.Bytes.new()
-    t_bytes.push_str(std.text.ascii_lower_str(text))
+    t_bytes.push_str(text)
     let p = p_bytes.view_of()
     let t = t_bytes.view_of()
 
@@ -202,6 +221,78 @@ pub fn glob_match(pattern: str, text: str) -> bool {
     pi == p.len()
 }
 
+priv fn glob_match_segments_rec(p_segs: Vec<str>, pi: u64, t_segs: Vec<str>, ti: u64) -> bool {
+    if pi == p_segs.len() {
+        return ti == t_segs.len()
+    }
+    if p_segs[pi] == "**" {
+        // Skip consecutive "**" segments cleanly
+        let next_pi = pi + 1u64
+        while next_pi < p_segs.len() && p_segs[next_pi] == "**" {
+            next_pi += 1u64
+        }
+        if next_pi == p_segs.len() {
+            return true
+        }
+        // `**` matches 0 or more path segments
+        let try_ti = ti
+        while try_ti <= t_segs.len() {
+            if glob_match_segments_rec(p_segs, next_pi, t_segs, try_ti) {
+                return true
+            }
+            try_ti += 1u64
+        }
+        return false
+    }
+    if ti >= t_segs.len() {
+        return false
+    }
+    if !glob_match_segment(p_segs[pi], t_segs[ti]) {
+        return false
+    }
+    glob_match_segments_rec(p_segs, pi + 1u64, t_segs, ti + 1u64)
+}
+
+priv fn normalize_glob_str(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim().replace("\\", "/"))
+    while s.starts_with("./") {
+        let rest: view str = s[2u64..]
+        s = rest.to_owned()
+    }
+    while s.starts_with("/") && s.len() > 1u64 {
+        let rest: view str = s[1u64..]
+        s = rest.to_owned()
+    }
+    s
+}
+
+/// Glob matcher supporting `*`, `?`, and recursive `**` path segments:
+/// - Bare patterns without `/` (e.g. `*.blood`, `*test*`) match recursively against both the
+///   file's basename and full relative path.
+/// - Path-qualified patterns containing `/` (e.g. `**/*.blood`, `.crimson/codemode/*.blood`,
+///   `src/**/*.blood`) match segment-by-segment where `**` spans 0 or more directories and `*`
+///   matches within a single path segment.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p_norm = normalize_glob_str(pattern)
+    let t_norm = normalize_glob_str(text)
+    if p_norm.is_empty() { return false }
+
+    if !p_norm.contains("/") {
+        if glob_match_segment(p_norm, t_norm) {
+            return true
+        }
+        let segs = t_norm.split("/")
+        if !segs.is_empty() {
+            return glob_match_segment(p_norm, segs[segs.len() - 1u64])
+        }
+        return false
+    }
+
+    let p_segs = p_norm.split("/")
+    let t_segs = t_norm.split("/")
+    glob_match_segments_rec(p_segs, 0u64, t_segs, 0u64)
+}
+
 /// Counts non-overlapping occurrences of `needle` in `haystack`.
 priv fn count_occurrences(haystack: str, needle: str) -> u64 {
     if needle.is_empty() { return 0 }
@@ -218,10 +309,9 @@ priv fn count_occurrences(haystack: str, needle: str) -> u64 {
     count
 }
 
-/// Builds a compact colorizable unified diff preview between `old_text` and `new_text`.
+/// Builds a compact colorizable unified diff preview between `old_text` and `new_text`
+/// using Blood's native `diff` package (multi-hunk optimal edit script + unified renderer).
 pub fn format_inline_diff(rel_path: str, old_text: str, new_text: str) -> str {
-    let old_lines = old_text.lines()
-    let new_lines = new_text.lines()
     let out = std.bytes.Bytes.new()
     out.push_str("--- a/")
     out.push_str(rel_path)
@@ -229,70 +319,31 @@ pub fn format_inline_diff(rel_path: str, old_text: str, new_text: str) -> str {
     out.push_str(rel_path)
     out.push_byte('\n')
 
-    // Find first and last differing line bounds
-    let prefix: u64 = 0
-    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
-        prefix += 1
-    }
-    let old_end = old_lines.len()
-    let new_end = new_lines.len()
-    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
-        old_end -= 1
-        new_end -= 1
-    }
+    let old_b = std.bytes.Bytes.new()
+    old_b.push_str(old_text)
+    let new_b = std.bytes.Bytes.new()
+    new_b.push_str(new_text)
+    let a = old_b.view_of()
+    let b = new_b.view_of()
 
-    if prefix == old_end && prefix == new_end {
+    let cmp = diff.compare(a, b, diff.Options {}, 2u64)
+    if !cmp.changed(a, b) {
         out.push_str("(no textual changes)\n")
         return out.to_str() ?? ""
     }
 
-    let ctx_start = if prefix >= 2 { prefix - 2 } else { 0 }
-    let old_ctx_end = if old_end + 2 <= old_lines.len() { old_end + 2 } else { old_lines.len() }
-    let new_ctx_end = if new_end + 2 <= new_lines.len() { new_end + 2 } else { new_lines.len() }
-
-    out.push_str("@@ -")
-    out.push_u64(ctx_start + 1)
-    out.push_byte(',')
-    out.push_u64(old_ctx_end - ctx_start)
-    out.push_str(" +")
-    out.push_u64(ctx_start + 1)
-    out.push_byte(',')
-    out.push_u64(new_ctx_end - ctx_start)
-    out.push_str(" @@\n")
-
-    let emitted: u64 = 0
-    for i in ctx_start..prefix {
-        out.push_str(" ")
-        out.push_str(old_lines[i])
-        out.push_byte('\n')
-        emitted += 1
-    }
-    for i in prefix..old_end {
-        if emitted >= 40 {
+    let at: u64 = 0u64
+    let byte_limit: u64 = 4096u64
+    while cmp.next(a, b, 2u64, mut at) is .Some(sec) {
+        let u = diff.Unified.new()
+        if !u.push(mut out, a, b, cmp, sec, 0u64, diff.Presentation {}, byte_limit) {
             out.push_str("... [diff truncated]\n")
             return out.to_str() ?? ""
         }
-        out.push_str("-")
-        out.push_str(old_lines[i])
-        out.push_byte('\n')
-        emitted += 1
-    }
-    for i in prefix..new_end {
-        if emitted >= 40 {
+        if out.len() >= byte_limit {
             out.push_str("... [diff truncated]\n")
             return out.to_str() ?? ""
         }
-        out.push_str("+")
-        out.push_str(new_lines[i])
-        out.push_byte('\n')
-        emitted += 1
-    }
-    for i in old_end..old_ctx_end {
-        if emitted >= 44 { break }
-        out.push_str(" ")
-        out.push_str(old_lines[i])
-        out.push_byte('\n')
-        emitted += 1
     }
     out.to_str() ?? ""
 }
@@ -319,10 +370,49 @@ priv fn collect_files_rec(
     }
 }
 
-/// Collects up to `max_files` workspace-relative file paths for Ctrl+P picker and glob_files.
+/// Collects up to `max_files` workspace-relative file paths for Ctrl+P picker.
 pub fn collect_workspace_files(workspace: str, max_files: u64) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     collect_files_rec(workspace, "", 0, max_files, mut out)
+    out
+}
+
+priv fn collect_glob_files_rec(
+    dir: str,
+    prefix: str,
+    pattern_lower: str,
+    depth: u64,
+    max_files: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 8 || out.len() >= max_files { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if out.len() >= max_files { return }
+        let full = std.path.join(dir, e.name)
+        let shown = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => {
+                if should_skip_glob_dir(e.name, pattern_lower) { continue }
+                collect_glob_files_rec(full, shown, pattern_lower, depth + 1, max_files, mut out)
+            }
+            .File => {
+                if is_sqlite_transient_file(e.name) { continue }
+                out.push(shown)
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Recursively collects candidate file paths for `fs_glob`/`glob_files`.
+/// Includes `.crimson` and hidden config dirs (`.crimson/codemode/*.blood`, etc.), while
+/// skipping heavy VCS/build dirs (`.git`, `target`, `node_modules`, `.blood`, `dist`, `.venv`)
+/// unless explicitly named in `pattern`.
+pub fn collect_glob_files(workspace: str, pattern: str, max_files: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let p_low = normalize_glob_str(pattern)
+    collect_glob_files_rec(workspace, "", p_low, 0, max_files, mut out)
     out
 }
 

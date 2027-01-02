@@ -243,31 +243,31 @@ pub fn ensure_codemode_sdk_files(codemode_dir: str, tools: Vec<McpToolDef>) -> R
     .Ok(())
 }
 
-/// Returns a super-compact typed Blood SDK reference (for LLM `sdk_docs` tool and CLI `crimson codemode sdk`).
+/// Returns a super-compact typed Blood SDK reference (for LLM `sdk_docs` tool and CLI `crimson codemode sdk`),
+/// generated directly from `codemode_builtin_registry()` + synced MCP tools so docs never drift from execution.
 pub fn format_sdk_docs(tools: Vec<McpToolDef>, servers: Vec<McpServerConfig>, filter: str) -> str {
-    let q = std.text.ascii_lower_str(filter.trim())
+    let q = filter.trim()
     let out = std.bytes.Bytes.new()
     out.push_str("Crimson Blood Code Mode SDK (namespace codemode, sandboxed caps: [.Net, .Stdio, .Env])\n")
-    out.push_str("Every function returns `ToolResp { ok: bool, summary: str, body: str }`.\n\n")
+    out.push_str("Every callable SDK function returns `ToolResp { ok: bool, summary: str, body: str }`.\n\n")
 
-    if q.is_empty() || "builtin fs shell git web mcp cli opencode antigravity agy muse chatgpt codex".contains(q) || "fs_read fs_write fs_edit fs_delete fs_list fs_glob fs_search shell git_status web_fetch cli_list cli_run".contains(q) {
-        out.push_str("Built-in Workspace, Shell & Multi-CLI SDK:\n")
-        out.push_str("  fs_list(path: str = \".\", recursive: bool = false, max_entries: u64 = 200) -> ToolResp\n")
-        out.push_str("  fs_glob(pattern: str, path: str = \".\") -> ToolResp\n")
-        out.push_str("  fs_read(path: str, start_line: u64 = 1, end_line: u64 = 0) -> ToolResp\n")
-        out.push_str("  fs_search(query: str, is_regex: bool = false, file_pattern: str = \"\", path: str = \".\") -> ToolResp\n")
-        out.push_str("  fs_write(path: str, content: str) -> ToolResp  // BUILD mode\n")
-        out.push_str("  fs_edit(path: str, target: str, replacement: str, replace_all: bool = false) -> ToolResp  // BUILD mode\n")
-        out.push_str("  fs_delete(path: str) -> ToolResp  // BUILD mode\n")
-        out.push_str("  shell(command: str, timeout_sec: u64 = 45) -> ToolResp  // Crimson crsh shell, BUILD mode\n")
-        out.push_str("  git_status(show_diff: bool = false) -> ToolResp\n")
-        out.push_str("  web_fetch(url: str) -> ToolResp\n")
-        out.push_str("  cli_list() -> ToolResp  // Detects installed CLIs: opencode, antigravity (agy), muse, chatgpt (codex)\n")
-        out.push_str("  cli_run(cli: str, prompt: str, model: str = \"\", timeout_sec: u64 = 120) -> ToolResp  // Delegate to any installed CLI\n")
-        out.push_str("  search_tools(query: str, limit: u64 = 10) -> ToolResp  // Okapi BM25 ranked tool discovery\n")
-        out.push_str("  task_list() / task_create(title, prompt, depends_on, assigned_cli) / task_update(task_id, status, summary) -> ToolResp\n")
-        out.push_str("  mcp_call(server: str, tool: str, args_json: str = \"{}\") -> ToolResp\n")
-        out.push_str("  println(s: str) / print(s: str) / json_quote(s: str) -> str\n")
+    let builtins = codemode_builtin_registry()
+    if q.is_empty() {
+        out.push_str("Built-in Workspace, Shell, Multi-CLI & Durable Task SDK (${builtins.len()} functions):\n")
+        for spec in builtins {
+            out.push_str("  ${spec.signature}  // ${spec.doc}\n")
+        }
+        out.push_str("  // Local stdout/JSON helpers: println(s: str) / print(s: str) / json_quote(s: str) -> str\n")
+    } else {
+        let builtin_docs = codemode_build_search_docs([])
+        let ranked_b = rank_codemode_tools(q, builtin_docs, builtins.len())
+        if !ranked_b.is_empty() {
+            out.push_str("Built-in SDK Matches (BM25 ranked for '$q'):\n")
+            for bi in ranked_b {
+                let spec = builtins[bi]
+                out.push_str("  ${spec.signature}  // ${spec.doc}\n")
+            }
+        }
     }
 
     out.push_str("\nConfigured MCP Servers (${servers.len()}):")

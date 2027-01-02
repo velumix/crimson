@@ -658,3 +658,53 @@ test "gui onboarding start animates at 60fps even with existing messages and tra
     let _ = gui_step_animations(mut s, t)
     assert s.ob_step_idx == 0u8 && s.ob_progress == 0.0
 }
+
+test "gui muse category refreshes missing live models and progressive ModelsLoaded populates immediately" {
+    let s = GuiState.new(Config {})
+    s.app.show_model_picker = true
+    s.app.models_loading = false
+    s.app.opencode_models = []
+
+    // Selecting Muse before live CLI models arrive queues RefreshModelsNow
+    let _ = gui_apply_msg(mut s, .SelectModelProvider { provider: "muse" })
+    assert s.model_provider_filter == "muse"
+    assert s.pending_app_msgs.len() == 1
+    assert s.pending_app_msgs[0] is .RefreshModelsNow
+    s.pending_app_msgs = []
+
+    // Progressive ModelsLoaded (done=false) populates Muse models immediately while HTTP scan finishes
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, sql.sqlite.Memory } {
+        s.app.models_loading = true
+        s.app.models_request_id = 7u64
+        let partial: Vec<ModelEntry> = [
+            ModelEntry { id: "muse-wonder-1.0", provider: "muse", base_url: "cli://muse", reasoning: true },
+            ModelEntry { id: "muse-spark-1.3", provider: "muse", base_url: "cli://muse", reasoning: true },
+        ]
+        let _ = handle_app_msg(
+            mut s.app,
+            .ModelsLoaded { request_id: 7u64, entries: partial.clone(), done: false },
+            { move _ => () },
+            { _ => () },
+            { _ => () },
+        )
+        assert s.app.models_loading
+        let muse_rows = model_picker_filtered_by_provider(s.app.opencode_models, s.app.model_catalog, "muse", "")
+        assert muse_rows.len() >= 3
+        assert muse_rows[0].id == "muse-wonder-1.0"
+
+        // Final ModelsLoaded (done=true) clears loading indicator cleanly
+        let _ = handle_app_msg(
+            mut s.app,
+            .ModelsLoaded { request_id: 7u64, entries: partial, done: true },
+            { move _ => () },
+            { _ => () },
+            { _ => () },
+        )
+        assert !s.app.models_loading
+    }
+
+    // Now that Muse models are loaded, clicking Muse with unavailable quota fetches quota cleanly
+    let _ = gui_apply_msg(mut s, .SelectModelProvider { provider: "muse" })
+    assert s.pending_app_msgs.len() == 1
+    assert s.pending_app_msgs[0] is .RefreshMuseQuotaNow
+}

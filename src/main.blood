@@ -320,7 +320,8 @@ pub fn main() -> u8 {
         }
 
         try {
-            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            provide { sql.sqlite.Open(db_path, durable_sqlite_open_options()) } {
+                state.tasks_use_file_db = true
                 run_tui_with_db(mut state)
             }
         } catch {

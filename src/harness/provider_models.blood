@@ -5,16 +5,20 @@ namespace crimson
 // Every fetch fails soft to an empty list so the picker never breaks offline.
 
 fn pm_env(base_env: Vec<ShellEnvVar>, key: str) -> str {
+    let is_win = std.os.target() is .Windows
+    let key_low = if is_win { std.text.ascii_lower_str(key) } else { "" }
     for e in base_env {
-        if e.key == key {
+        let same = if is_win { std.text.ascii_lower_str(e.key) == key_low } else { e.key == key }
+        if same {
             return e.value.clone()
         }
     }
     ""
 }
 
-fn pm_http_get_json(url: str, bearer: str, x_api_key: str) -> Result<str, str> needs { http.Client } {
+fn pm_http_get_json(url: str, bearer: str, x_api_key: str, timeout: http.ClientTimeout) -> Result<str, str> needs { http.Client } {
     let req0 = http.ClientRequest.get(url)
+    req0.timeout = timeout
     let req = try {
         req0.with_header("User-Agent", "crimson")?
     } catch {
@@ -118,18 +122,44 @@ pub fn pm_parse_gemini_models(json: str, base_url: str) -> Vec<ModelEntry> {
     out
 }
 
-fn pm_openai_compat(base_url: str, provider: str, key: str) -> Vec<ModelEntry> needs { http.Client } {
-    let url = "${base_url}/models"
-    let json = match pm_http_get_json(url, key, "") {
+fn pm_local_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 350u64,
+        headers_ms: 800u64,
+        total_ms: 1_200u64,
+        idle_ms: 800u64,
+    }
+}
+
+fn pm_cloud_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 3_000u64,
+        headers_ms: 5_000u64,
+        total_ms: 8_000u64,
+        idle_ms: 5_000u64,
+    }
+}
+
+priv struct PmEndpoint {
+    probe_base_url: str
+    display_base_url: str
+    provider: str
+    key: str = ""
+    timeout: http.ClientTimeout
+}
+
+fn pm_openai_compat(ep: PmEndpoint) -> Vec<ModelEntry> needs { http.Client } {
+    let url = "${ep.probe_base_url}/models"
+    let json = match pm_http_get_json(url, ep.key, "", ep.timeout) {
         .Ok(s) => s,
         .Err(_) => return [],
     }
-    pm_parse_openai_models(json, provider, base_url)
+    pm_parse_openai_models(json, ep.provider, ep.display_base_url)
 }
 
 fn pm_anthropic(key: str) -> Vec<ModelEntry> needs { http.Client } {
     let base = "https://api.anthropic.com/v1"
-    let json = match pm_http_get_json("${base}/models", "", key) {
+    let json = match pm_http_get_json("${base}/models", "", key, pm_cloud_timeout()) {
         .Ok(s) => s,
         .Err(_) => return [],
     }
@@ -139,51 +169,104 @@ fn pm_anthropic(key: str) -> Vec<ModelEntry> needs { http.Client } {
 fn pm_gemini(key: str) -> Vec<ModelEntry> needs { http.Client } {
     let base = "https://generativelanguage.googleapis.com/v1beta"
     let url = "${base}/models?key=${key}"
-    let json = match pm_http_get_json(url, "", "") {
+    let json = match pm_http_get_json(url, "", "", pm_cloud_timeout()) {
         .Ok(s) => s,
         .Err(_) => return [],
     }
     pm_parse_gemini_models(json, base)
 }
 
-/// Discovers live models from local OpenAI-compatible servers (no key) and any
-/// cloud provider whose API key is present in the snapshotted shell environment.
-pub fn discover_http_models(base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { http.Client } {
-    let all: Vec<ModelEntry> = []
+/// Discovers live models from local OpenAI-compatible servers (fast parallel 350ms loopback
+/// probes so offline ports never stall discovery) and any cloud provider whose API key is set.
+pub fn discover_http_models(base_env: Vec<ShellEnvVar>) -> Vec<ModelEntry> needs { http.Client, std.tasks.Tasks } {
+    let local_to = pm_local_timeout()
+    let cloud_to = pm_cloud_timeout()
+    let ollama_list: Vec<ModelEntry> = []
+    let lms_list: Vec<ModelEntry> = []
+    let llama_list: Vec<ModelEntry> = []
 
-    // Local inference servers — unauthenticated, fail fast when not running.
-    for m in pm_openai_compat("http://localhost:11434/v1", "ollama", "") {
-        all.push(m.clone())
+    // Probe all three local loopback ports concurrently via 127.0.0.1 (avoids Windows ::1 stall)
+    scope {
+        let t_ol = fork {
+            pm_openai_compat(PmEndpoint {
+                probe_base_url: "http://127.0.0.1:11434/v1",
+                display_base_url: "http://localhost:11434/v1",
+                provider: "ollama",
+                timeout: local_to,
+            })
+        }
+        let t_lm = fork {
+            pm_openai_compat(PmEndpoint {
+                probe_base_url: "http://127.0.0.1:1234/v1",
+                display_base_url: "http://localhost:1234/v1",
+                provider: "lmstudio",
+                timeout: local_to,
+            })
+        }
+        let t_lc = fork {
+            pm_openai_compat(PmEndpoint {
+                probe_base_url: "http://127.0.0.1:8080/v1",
+                display_base_url: "http://localhost:8080/v1",
+                provider: "llamacpp",
+                timeout: local_to,
+            })
+        }
+        ollama_list = std.tasks.Task.join_ok(move t_ol)
+        lms_list = std.tasks.Task.join_ok(move t_lm)
+        llama_list = std.tasks.Task.join_ok(move t_lc)
     }
-    for m in pm_openai_compat("http://localhost:1234/v1", "lmstudio", "") {
-        all.push(m.clone())
-    }
-    for m in pm_openai_compat("http://localhost:8080/v1", "llamacpp", "") {
-        all.push(m.clone())
-    }
+
+    let all: Vec<ModelEntry> = []
+    for m in ollama_list { all.push(m.clone()) }
+    for m in lms_list { all.push(m.clone()) }
+    for m in llama_list { all.push(m.clone()) }
 
     // Keyed OpenAI-compatible cloud providers.
     let openai_key = pm_env(base_env, "OPENAI_API_KEY")
     if !openai_key.is_empty() {
-        for m in pm_openai_compat("https://api.openai.com/v1", "openai", openai_key) {
+        for m in pm_openai_compat(PmEndpoint {
+            probe_base_url: "https://api.openai.com/v1",
+            display_base_url: "https://api.openai.com/v1",
+            provider: "openai",
+            key: openai_key,
+            timeout: cloud_to,
+        }) {
             all.push(m.clone())
         }
     }
     let groq_key = pm_env(base_env, "GROQ_API_KEY")
     if !groq_key.is_empty() {
-        for m in pm_openai_compat("https://api.groq.com/openai/v1", "groq", groq_key) {
+        for m in pm_openai_compat(PmEndpoint {
+            probe_base_url: "https://api.groq.com/openai/v1",
+            display_base_url: "https://api.groq.com/openai/v1",
+            provider: "groq",
+            key: groq_key,
+            timeout: cloud_to,
+        }) {
             all.push(m.clone())
         }
     }
     let xai_key = pm_env(base_env, "XAI_API_KEY")
     if !xai_key.is_empty() {
-        for m in pm_openai_compat("https://api.x.ai/v1", "xai", xai_key) {
+        for m in pm_openai_compat(PmEndpoint {
+            probe_base_url: "https://api.x.ai/v1",
+            display_base_url: "https://api.x.ai/v1",
+            provider: "xai",
+            key: xai_key,
+            timeout: cloud_to,
+        }) {
             all.push(m.clone())
         }
     }
     let or_key = pm_env(base_env, "OPENROUTER_API_KEY")
     if !or_key.is_empty() {
-        for m in pm_openai_compat("https://openrouter.ai/api/v1", "openrouter", or_key) {
+        for m in pm_openai_compat(PmEndpoint {
+            probe_base_url: "https://openrouter.ai/api/v1",
+            display_base_url: "https://openrouter.ai/api/v1",
+            provider: "openrouter",
+            key: or_key,
+            timeout: cloud_to,
+        }) {
             all.push(m.clone())
         }
     }

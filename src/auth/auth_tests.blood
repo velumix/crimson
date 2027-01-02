@@ -35,3 +35,11 @@ test "oauth callback parser and auth store roundtrip" {
         assert loaded[0].access_token == "sk-or-test-123"
     }
 }
+
+test "oauth callback html escapes untrusted markup via blood native html.Buffer" {
+    let page = callback_html_page(false, "Sign-In <Failed>", "Err: <script>alert('xss')</script> & \"bad\"")
+    assert page.contains("HTTP/1.1 400 Bad Request")
+    assert page.contains("Sign-In &lt;Failed&gt;")
+    assert page.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt; &amp; &quot;bad&quot;")
+    assert !page.contains("<script>")
+}
